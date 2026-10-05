@@ -1,0 +1,1 @@
+[line 5] Error at 'c': Expected 'then' after if condition. Note: 'x<y>' is a dict lookup; write a comparison chain as 'a < b and b > c'.

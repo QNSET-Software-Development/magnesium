@@ -1,0 +1,24 @@
+[1, "a", null, true, [2, [3]], []]
+&< name = "Ada", age = 36 >	&<>
+Point { x = 1, y = -2.5 }	Tag {}
+<struct Point>	<fn named>	<fn>	<native print>	<native sqrt>
+say "hi"	now
+
+["say \"hi\"\tnow\n", "back\\slash", "nul\0"]
+&< plain = 1, _under = 2, "with space" = 3, "if" = 4, "9lives" = 5, "" = 6 >
+&< _under = 2, "with space" = 3, "if" = 4, "9lives" = 5, "" = 6, plain = 7 >
+[1, [...]]
+&< name = "d", me = &<...> >
+Point { x = Point {...}, y = 0 }
+[[1], [1]]
+67	[[[...]]]]]
+[1, "two", &< three = 3 >]
+values: [1, "two", &< three = 3 >] point: Point { x = 1, y = -2.5 }
+raw	["[1]"]
+[0.5, -0, inf, 7]
+nan	nan	nan	[nan]	nan
+error[ParseError]: bad input
+  at tests/test_value_format.mg:67 in script
+  hint: check the file
+true
+[error[ParseError]: bad input]

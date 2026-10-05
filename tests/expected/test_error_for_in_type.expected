@@ -1,0 +1,5 @@
+3
+2
+A for loop expected an array or a dict, got string.
+[line 4] in count_items()
+[line 12] in tests/test_error_for_in_type.mg()

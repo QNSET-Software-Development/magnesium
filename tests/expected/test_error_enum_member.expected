@@ -1,0 +1,7 @@
+[line 5] Error at 'Rde': Enum 'Color' has no member 'Rde'.
+[line 6] Error at 'Purple': Enum 'Color' has no member 'Purple'.
+[line 7] Error at 'Yellow': Enum 'Color' has no member 'Yellow'.
+[line 8] Error at 'Pink': Enum 'Color' has no member 'Pink'.
+[line 14] Error at 'Grene': Enum 'Color' has no member 'Grene'.
+[line 16] Error at 'Bleu': Enum 'Color' has no member 'Bleu'.
+[line 20] Error at 'Teal': Enum 'Color' has no member 'Teal'.
