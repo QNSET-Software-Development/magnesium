@@ -1,0 +1,2 @@
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+[line 1] in tests/test_error_type.mg()

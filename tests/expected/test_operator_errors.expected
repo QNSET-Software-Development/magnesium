@@ -1,0 +1,30 @@
+-- arithmetic
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic expected numbers, got string. To join text, use + with two strings.
+-- two wrong types, either order
+Arithmetic expected numbers, got null and string. To join text, use + with two strings.
+Arithmetic expected numbers, got null and string. To join text, use + with two strings.
+Arithmetic expected numbers, got array and null.
+-- comparison
+Comparison expected numbers, got string.
+Comparison expected numbers, got string.
+Comparison expected numbers, got string.
+Comparison expected numbers, got string.
+Comparison expected numbers, got string.
+-- unary minus names its operator
+Unary '-' expected a number, got string.
+-- an int modulo a literal 0 is nan
+nan
+nan
+not equal
+not equal

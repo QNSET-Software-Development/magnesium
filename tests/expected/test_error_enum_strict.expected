@@ -1,0 +1,2 @@
+[line 7] Error at 'Rde': Enum 'Color' has no member 'Rde'.
+[line 8] Error at 'Red': Enum 'Color' is read-only: its members cannot be assigned.

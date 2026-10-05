@@ -1,0 +1,7 @@
+[line 5] Error at 'Red': Enum 'Color' is read-only: its members cannot be assigned.
+[line 6] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
+[line 7] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
+[line 8] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
+[line 9] Error at 'Red': Enum 'Color' is read-only: its members cannot be assigned.
+[line 10] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
+[line 13] Error at 'Blue': Enum 'Color' is read-only: its members cannot be assigned.

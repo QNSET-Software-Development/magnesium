@@ -1,0 +1,4 @@
+null	null	null
+2
+Cannot set field 'size': only structs and dicts have fields, got array.
+[line 8] in tests/test_error_field_write.mg()

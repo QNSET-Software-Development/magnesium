@@ -1,0 +1,10 @@
+tab:	end
+line1
+line2
+quote: "q" backslash: \
+3	1	1
+brace: {name} value: Ada
+escaped "quote" and	tab Ada
+continued line
+13	0	10
+c

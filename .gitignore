@@ -1,0 +1,55 @@
+# Misc
+/md
+vm_papers_md/
+
+# Binaries and build outputs
+/magnesium
+/mt
+magnesium_test_switch
+/tests/test_runtime_api
+/tests/test_runtime_api_asan
+/tests/test_runtime_api_ubsan
+*.o
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.profraw
+*.tmp*
+
+# Bytecode (rebuilt by `magnesium build` and the benchmark runners)
+*.mgc
+*.luac
+*.luajit
+luac.out
+__pycache__/
+*.pyc
+
+# Virtual Environments
+.venv/
+venv/
+ENV/
+
+# Documentation build
+site/
+docs/book/
+
+# IDEs
+.vscode/
+.idea/
+build/
+
+# VS Code extension build
+node_modules/
+*.vsix
+lsp/magnesium-vscode/out/
+
+# Rust
+bindings/rust/target/
+**/*.rs.bk
+Cargo.lock
+
+# .NET / C# build output
+bindings/**/bin/
+bindings/**/obj/
