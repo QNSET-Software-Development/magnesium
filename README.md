@@ -2,6 +2,9 @@
 
 ![Magnesium Header](docs/src/assets/images/MagnesiumMainHeader.png)
 
+> [!NOTE]
+> As of version 1.2.0, Magnesium is maintained under QNSET Software Development. This repository is the canonical public repository for future development and releases.
+
 Magnesium is an embeddable scripting language implemented from scratch in C11: lexer, recursive-descent parser, register-bytecode compiler, type checker, generational garbage collector, computed-goto VM, bytecode serializer with a static verifier, language server, VS Code extension, and safe bindings for Rust, C++, and C#. It has no runtime dependencies beyond libc, libm, libdl, and pthreads.
 
 It is at **v1.2.0**, and ships with an exact-output regression suite that runs every `tests/test_*.mg` plus command-line edge cases, a native C API test, malformed-bytecode tests for the loader, a strict 16-benchmark cross-language gate (Magnesium vs. Lua 5.4 and CPython), and an end-to-end LSP smoke test that sends every request the server answers.
