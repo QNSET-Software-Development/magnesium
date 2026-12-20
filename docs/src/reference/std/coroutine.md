@@ -30,6 +30,7 @@ print(code)    // 20
 When the coroutine cannot run, `resume` returns `null` and an error:
 
 - resuming a finished coroutine gives a `StateError` ("This coroutine has finished.");
+- a coroutine can resume another one, up to 100 inside each other; one more gives a `StateError`;
 - if the coroutine's code fails with a runtime error, `resume` returns that error, with its kind (such as `RuntimeError`, or `MemoryError` when the host's memory limit stopped it), and the coroutine is dead.
 
 ```magnesium

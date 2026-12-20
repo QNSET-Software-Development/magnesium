@@ -476,6 +476,10 @@ defer cleanup()
 
 A deferred call runs when the block it appears in ends, including through `return`, `break` or `continue`. Several deferred calls run in reverse order. They do not run when a runtime error stops the script.
 
+- The call, with its arguments, is evaluated when the block ends. It sees the names declared before the `defer`, with the values they have by then.
+- The values of a `return` are fixed before the deferred calls run, so a deferred call cannot change them.
+- A `?` is allowed, as in `defer fs.remove(path)?`. When it fails, the other deferred calls still run, and then the error goes to the `catch` around the `defer`, or the function returns `null` and the error. If the block is being left because of another error, that one is kept.
+
 ## Enums
 
 ```mg
@@ -502,6 +506,9 @@ An enum is a read-only dict of numbers counting from 0: `Status.Ok` is `0` and `
 | Values a function returns | 255 |
 | Fields in a struct | 255 |
 | Nested calls | 255, then a stack overflow error |
+| Coroutines resumed inside each other | 100, then a `StateError` |
+| Levels of nested code (blocks, functions, brackets, unary operators, types) | 200 |
+| Files importing each other in a chain | 200 |
 | Instructions an `if`, loop or error check can jump over | 32,767 |
 | String length | 2,147,483,647 bytes |
 

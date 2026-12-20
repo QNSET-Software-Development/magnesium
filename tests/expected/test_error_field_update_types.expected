@@ -1,0 +1,6 @@
+error[RuntimeError]: Arithmetic needs numbers, but got a string ("Ada").
+ --> tests/test_error_field_update_types.mg:4:13
+  |
+4 | p.hp = p.hp + p.name
+  |             ^
+  = hint: To join text, turn the other value into a string with tostring(x).

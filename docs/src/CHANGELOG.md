@@ -1,9 +1,125 @@
 # Changelog
 
-## Unreleased
+## v1.3.1 - 2026-12-20
+
+1.3.1 fixes bugs in 1.3.0 and adds no new syntax. The most serious one gave wrong values when a function returned several variables in another order than it declared them, and another let a lookup in a small dict run forever. It also fixes crashes on import circles, deeply nested code, coroutines inside coroutines and `?` in a deferred call, lets a function hold any number of loops, keeps dicts used as queues small, no longer lets a closure use the freed memory of a coroutine, and removes four cases where the time grew with the square of the size. Ordinary programs run about 18 to 23% faster (see Performance), and the benchmarks are fairer to Lua and CPython (see Benchmarks). The bytecode format is now 1.18, so `.mgc` files built by 1.3.0 must be rebuilt.
+
+### Compatibility
+
+- `.mgc` files built by 1.3.0 are rejected, with a message that names both formats, and must be rebuilt: the bytecode format is now 1.18 (magic `0x4D470112`). It has seven new instructions, and 1.3.0 compiled its bugs in `return` and deferred calls into the files, which would go on giving wrong values.
+- A function that returned several variables in another order than it declared them, as in `return a, c, b`, gave wrong values. Code that worked around it must be updated (see Fixes).
+- A deferred call sees only the names declared before its `defer`. `defer print(y)` followed by `let y = 1` used to compile and is now an `Undefined variable` error.
+- Code nested more than 200 levels deep is a compile error. 1.3.0 had no limit and crashed, at a depth that depended on the code and the platform.
+- Coroutines that resume each other more than 100 levels deep get a `StateError` from `coroutine.resume`. In 1.3.0 this crashed at about 54 levels on Windows.
+- A `//[[` comment without its `]]` is a compile error. It used to hide the rest of the file without a message.
+- `ObjString` in `magnesium.h` has a new `is_interned` field, and its `hash` is `0` until something needs it. The struct's size is unchanged, and the Rust mirror follows. Native code that reads `hash` directly must call `string_hash(string)`, and code that compares strings by their address must call `values_equal`, since equal texts made while running can be different objects. The `VM` struct has new fields, so native code that reads or writes VM fields directly must be recompiled. So must code that uses the fields of `ObjCoroutine`, `ObjDict` or `ObjNative`, which changed too.
+- The calls and loop iterations of a coroutine count as ticks (`vm_ticks`, `vm_set_hook`). 1.3.0 lost most of them each time the coroutine yielded, so a script with coroutines uses more of a tick budget now.
+
+### Fixes
+
+- `return` with several values could give the wrong ones. It wrote each value where the next one belonged before reading it, so when the values were variables in another order than their declarations, a later one was read after it was overwritten: with `a = 1`, `b = 2` and `c = 3`, `return a, c, b` gave `1 3 3`, and `return b, a, c` from `fn f(a, b, c)` gave `2 1 1`. A deferred call that read one of those variables got the wrong value too.
+- A `?` in a deferred call, as in `defer fs.remove(path)?`, crashed the compiler inside a function or a `try`. It now works. When it fails, the other deferred calls still run, and then the error goes where a `?` beside the `defer` would send it: to the `catch`, or back to the caller. If the block was already being left because of an error, that first error is kept.
+- A deferred call used a variable declared after it when the two had the same name. `defer print(x)` printed an inner `x` that was in scope at the `return` or `break`.
+- After a `return`, a deferred call did not see what a closure in another deferred call had changed, and a deferred closure could change the value being returned. The returned values are now fixed before any deferred call runs.
+- Looking for a missing key in a small dict could run forever, past any deadline or cancellation, when keys had been added and deleted until no slot of the dict was unused.
+- A file that imports itself, or files that import each other in a circle, crashed the compiler. This is now a compile error that names the files in the circle. Imports nested more than 200 files deep are an error too.
+- Deeply nested code crashed the compiler and the language server: about 40 functions inside each other, 230 loops, or 1,600 parentheses. So did very long chains, such as 1,750 times `+ x` or 8,100 `elseif` branches. Nesting now has a limit with its own message, a chain that is too long is reported, and an `if` can have any number of `elseif` branches.
+- Coroutines resumed inside each other overflowed the C stack.
+- A closure that uses a variable of a suspended coroutine read and wrote freed memory once nothing else referred to the coroutine. It now keeps the coroutine alive. A value that such a closure stored in the variable could also be freed while it was still in use. Any script could do this, also in a sandbox, so hosts that run scripts they do not trust should update.
+- Adding to the front of a string that was built with about 22,000 or more `+=`, as in `"x" + text`, crashed.
+- A function could run out of registers because of statements that had already ended. Each `for` loop, deferred call and `if` with an inlined call in its condition kept one or more until the function ended, so about 120 loops in one function gave `This function uses more than 256 registers.` Every statement now gives its registers back. A module can also export about 250 names instead of 127.
+- A file that starts with a UTF-8 byte order mark, which some Windows editors write, did not compile.
+- A dict that keys keep entering and leaving, such as a queue, grew for as long as it was used, and so did the VM's table of strings. Both now keep the size their contents need: four million keys in and out take 5 MB instead of 59 MB, and four million short-lived strings 15 MB instead of 89 MB.
+- `x + 1e308` and other arithmetic with a number literal too large for an `int` relied on undefined behavior in the compiler.
+
+### Performance
+
+Compared with the same code before these changes, eleven ordinary programs that are not among the benchmarks run 23% faster on Windows and 18% faster on Linux on average, without the time to launch. They include a chess puzzle, a game of life, a tokenizer, a sort, a matrix product and bank accounts, and five of them were written after the work, to check the result. Before, three of the eleven were slower than in Lua 5.4 on Windows and six on Linux. Now none is, but on Linux one is level with Lua and three are only 3 to 7% ahead. The benchmark programs run about 10% faster.
+
+- A condition compiles straight to jumps. `and`, `or` and `not` no longer build a value that is then tested, and each part jumps as soon as it settles the condition: `if not a and not b` is two instructions instead of six, and when `a` is true only the first one runs.
+- Comparing two variables in a condition and jumping, as in `while i < j`, is one instruction, like comparing with a small number already was (`EQ_TEST`, `NEQ_TEST`, `LT_TEST`, `LE_TEST` and `TRUEJMP`).
+- The VM no longer looks ahead in the bytecode for pairs of instructions it could run together. Those checks cost more than they saved in most programs. Only the compiler decides which instructions to combine now.
+- `obj.field = obj.field + value`, also with `-`, `+=` and `-=`, is combined by the compiler for every object (`UPDATEFIELD` and `UPDATEFIELD_IDX`).
+- Calling a function and returning one value or none do less bookkeeping, also when some other function's variables are captured by a closure.
+- `for item in list` reads the next item directly.
+- Text made while running, by `tostring` of a number, formatting, `string.repeat`, `string.replace`, `input` and `fs.read`, is no longer entered in the table that keeps one copy of each text. Looking it up there, adding it and removing it again cost more than making it. Filling a dict with 250,000 such keys and reading them back takes 21% less time. Short text is also kept in the same block of memory as its string, which saves an allocation for each.
+- `let x = list[i]` and `let x = obj.field` write the variable without a copy in between.
+- `coroutine.resume` and `coroutine.yield` change from one stack to the other in the running dispatch loop, instead of starting a second loop for each resume. One resume and yield take about a third less time than in 1.3.0.
+- A new coroutine takes memory only for the registers and calls it uses. Creating and finishing one is 7 times faster on Windows and 4 times on Linux, and 10,000 suspended ones take 11 MB instead of 218 MB.
+- A dict remembers the last two keys that were read or set instead of one. Using two of its fields in turn, as in `math.floor(math.sqrt(x))`, finds both without a search.
+- Arithmetic and comparisons check for ordinary numbers before whole-number results such as `len()`, since most values are ordinary numbers.
+- Reading a string that was built with `+=` one character at a time, with `text[i]`, `string.at` or `string.byte`, took time proportional to the square of its length. So did comparing two such strings. Both are now linear. A loop that adds to a string and also reads its start or middle on every pass is much faster too: 20,000 passes take 5 ms instead of 520.
+- Storing new objects in many long-lived ones, such as updating a field of every entity each frame, took time proportional to the square of their number. Each store now takes the same time however many there are.
+- A minor collection no longer walks the whole table of strings, so its cost depends on the young objects and not on how many strings the program holds.
+
+### Benchmarks
+
+The 16 benchmarks were reviewed for fairness. Several gave Magnesium an advantage that had nothing to do with its speed, so 26 of the 48 files changed. The changes and their reasons:
+
+- `call_loop` is described as 10 million function calls, but the Magnesium compiler inlined the function, so its version made none. The function now has a variable of its own in all three languages, which keeps it from being inlined.
+- `fib35`, `binary_trees`, `sieve` and `mandelbrot` used a global function in Lua, which looks the name up in a table on every call. They now use `local function`, as Lua code normally does. `fib35` runs 18% faster in Lua that way. Its Magnesium version now tests `n < 2` like the other two, instead of `n <= 1`.
+- The 12 benchmarks whose CPython version ran its loop at the top level of the file now run it inside a function. CPython reads local variables faster than global ones, which made the six that were measured separately 31% to 44% faster.
+- `dict_bench` used the numbers from 0 to 249,999 as text keys. Magnesium keeps the text of whole numbers below 262,144, so its second loop did not have to make the keys again. The keys now start at 1,000,000.
+- `array_loop` and `gc_alloc` count from 1 in Lua, which saves it an addition on every step.
+- `binary_trees` uses `__slots__` in CPython, as `object_fields` already did.
+- `string_concat` now reads the text it builds. Magnesium joins the pieces of a string when it is first read, and the benchmark never did.
+
+How many times faster than Lua 5.4 and CPython Magnesium was before and after the changes, both measured with the same build on Windows, before the speed changes above (medians of 15 runs, with the time to launch the program included):
+
+| Benchmark | Lua, source | Lua, bytecode | CPython, source | CPython, bytecode |
+| --- | --- | --- | --- | --- |
+| `arith_loop` | 1.31 -> 1.17 | 1.42 -> 1.37 | 7.99 -> 5.31 | 8.42 -> 5.39 |
+| `array_loop` | 1.39 -> 1.33 | 1.55 -> 1.72 | 5.84 -> 3.67 | 5.25 -> 4.53 |
+| `binary_trees` | 2.16 -> 2.17 | 2.31 -> 2.34 | 5.77 -> 5.38 | 5.72 -> 5.36 |
+| `call_loop` | 1.58 -> 1.08 | 1.61 -> 1.11 | 7.66 -> 3.82 | 7.43 -> 3.83 |
+| `closure_loop` | 1.29 -> 1.28 | 1.36 -> 1.32 | 4.39 -> 3.25 | 4.41 -> 3.07 |
+| `control_flow` | 1.06 -> 1.16 | 1.18 -> 1.16 | 5.32 -> 3.82 | 5.25 -> 3.86 |
+| `coroutine_switch` | 4.51 -> 4.35 | 4.51 -> 4.43 | 2.04 -> 1.85 | 2.13 -> 1.87 |
+| `dict_bench` | 1.56 -> 1.34 | 1.55 -> 1.32 | 1.78 -> 1.38 | 1.80 -> 1.24 |
+| `fallible_lookup` | 1.23 -> 1.22 | 1.46 -> 1.15 | 5.05 -> 3.30 | 5.28 -> 3.35 |
+| `fib35` | 2.00 -> 1.58 | 2.01 -> 1.59 | 3.13 -> 3.05 | 3.17 -> 3.06 |
+| `gc_alloc` | 1.63 -> 1.39 | 1.69 -> 1.54 | 3.64 -> 2.31 | 3.64 -> 2.44 |
+| `mandelbrot` | 1.01 -> 1.02 | 1.13 -> 1.18 | 4.14 -> 3.93 | 3.90 -> 4.37 |
+| `native_len` | 1.91 -> 1.98 | 2.16 -> 2.08 | 5.76 -> 3.48 | 6.11 -> 3.34 |
+| `object_fields` | 1.08 -> 1.24 | 1.23 -> 1.23 | 2.45 -> 2.49 | 2.42 -> 2.40 |
+| `sieve` | 1.07 -> 1.24 | 1.11 -> 1.13 | 2.13 -> 2.47 | 2.25 -> 2.34 |
+| `string_concat` | 2.93 -> 2.95 | 3.20 -> 3.42 | 1.92 -> 1.77 | 2.56 -> 2.56 |
+
+Most leads are smaller. The largest changes are `call_loop` and `fib35` against Lua, and the loops against CPython. Small differences are noise: `fallible_lookup` from bytecode moved from 1.46 to 1.15 against Lua although neither version of it changed.
+
+How many times faster than Lua 5.4 and CPython the finished 1.3.1 is, with the speed changes, from source / from bytecode (medians of 15 runs, with the time to launch the program included). Windows has CPython 3.12 and Linux 3.14:
+
+| Benchmark | Lua, Windows | CPython, Windows | Lua, Linux | CPython, Linux |
+| --- | --- | --- | --- | --- |
+| `arith_loop` | 1.38 / 1.30 | 5.08 / 4.82 | 1.44 / 1.53 | 5.34 / 5.32 |
+| `array_loop` | 1.34 / 1.32 | 3.08 / 3.01 | 1.89 / 1.86 | 4.40 / 4.11 |
+| `binary_trees` | 2.14 / 1.97 | 4.92 / 4.52 | 2.28 / 2.47 | 5.01 / 5.27 |
+| `call_loop` | 1.20 / 1.24 | 4.11 / 4.25 | 1.39 / 1.40 | 3.69 / 3.62 |
+| `closure_loop` | 1.33 / 1.37 | 3.05 / 3.14 | 1.59 / 1.64 | 3.07 / 3.07 |
+| `control_flow` | 1.17 / 1.19 | 3.44 / 3.14 | 1.21 / 1.16 | 3.09 / 3.18 |
+| `coroutine_switch` | 4.31 / 4.17 | 1.71 / 1.72 | 1.57 / 1.58 | 1.45 / 1.26 |
+| `dict_bench` | 1.53 / 1.67 | 1.46 / 1.52 | 1.65 / 1.71 | 1.12 / 1.15 |
+| `fallible_lookup` | 1.31 / 1.20 | 3.12 / 3.52 | 1.54 / 1.55 | 3.97 / 4.32 |
+| `fib35` | 1.75 / 1.83 | 3.10 / 3.49 | 1.77 / 1.81 | 2.93 / 2.93 |
+| `gc_alloc` | 1.36 / 1.39 | 2.21 / 2.13 | 1.79 / 1.88 | 2.04 / 2.10 |
+| `mandelbrot` | 1.30 / 1.10 | 4.15 / 3.60 | 1.33 / 1.37 | 4.49 / 4.14 |
+| `native_len` | 1.93 / 1.93 | 2.92 / 3.06 | 2.68 / 2.91 | 3.26 / 3.56 |
+| `object_fields` | 1.30 / 1.24 | 2.13 / 2.51 | 1.71 / 1.78 | 2.18 / 2.26 |
+| `sieve` | 1.21 / 1.28 | 2.33 / 2.45 | 1.39 / 1.50 | 2.11 / 2.08 |
+| `string_concat` | 2.77 / 2.87 | 2.13 / 1.91 | 3.36 / 4.04 | 2.37 / 2.59 |
+
+On average, from source, Magnesium is 1.59 times as fast as Lua on Windows and 1.72 times on Linux, and 2.88 and 2.90 times as fast as CPython. It wins all 128 comparisons.
+
+Starting the program is part of these times: about 55 ms for Magnesium and Lua and 95 ms for CPython on Windows, and about 11 and 22 ms on Linux. Timed without it, Magnesium is faster in all 16 benchmarks too. The closest is `coroutine_switch` against CPython on Linux, at 1.05 to 1.1 times.
+
+### Versions
+
+- The interpreter, `mt`, the language server, `magnesium.pc` and the Rust, C++ and C# bindings are version 1.3.1. The VS Code extension did not change and stays at 3.8.0.
 
 ### Documentation
 
+- The README describes how the benchmarks are kept fair, what the time to start a program does to the results and why the benchmarks changed, the current opcode count, the fixed limits, where a coroutine's saved context lives and how the remembered set works, and `llms.html` lists what changed since 1.3.0.
+- The syntax reference lists the new limits, and the chapters on functions, modules and coroutines describe what a deferred call sees, `?` in a `defer`, import circles and the depth limit.
 - The book's front page says it describes Magnesium 1.3 instead of 1.2, and its list of chapters names `while`.
 - The book's syntax highlighter knows `while`, `step` after a range, the `bit` module, and hexadecimal, exponent and `_`-separated numbers.
 - The variables chapter shows the new number forms and how to swap two variables.
@@ -12,6 +128,14 @@
 
 - The workflows use current versions of GitHub's actions, which run on Node.js 24.
 - The docs workflow deploys the book only from the public repository. In a copy without a Pages site, the deploy step always failed.
+
+### Validation
+
+- On Windows with LLVM-MinGW clang 22: the source and CLI suite 147 of 147, the malformed-bytecode suite 17 of 17 and the native C API tests (61 test functions) passed, and so did the same suites built with UndefinedBehaviorSanitizer, and the source suite and native tests built with AddressSanitizer.
+- Rust on `x86_64-pc-windows-gnu`: 205 tests passed (7 host API, 58 integration, 114 `.mg`, 26 raw FFI), and `rust_call` ran; clippy and rustfmt report nothing. C++: 67 of 67. C#: 67 of 67.
+- The native test for bytecode nested too deeply wrote a file of an old format, which the loader refused for that reason. It now writes the current format, and checks that a file with one level less loads.
+- The release benchmark gate passed on Windows and on Linux (Ubuntu with GCC 15.2, Lua 5.4.8 and CPython 3.14) with 15 runs per workload: Magnesium beat Lua 5.4 and CPython in all 64 comparisons on each. The closest margins on Windows were against Lua for `mandelbrot` (1.10x from bytecode, 1.30x from source) and `control_flow` (1.17x from source), and on Linux against CPython for `dict_bench` (1.12x from source, 1.15x from bytecode). Two earlier results led to changes above: `dict_bench` from bytecode lost to CPython on Linux (0.97x) before text made from numbers was left out of the string table, and without the time to start the program `coroutine_switch` lost to CPython (0.75x on Linux) before the dispatch loop switched coroutines itself.
+- On Linux, `make test` passed.
 
 ## v1.3.0 - 2026-12-20
 

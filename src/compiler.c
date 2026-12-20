@@ -126,7 +126,22 @@ typedef enum {
 typedef struct {
     ASTNode *expr;   /* the deferred call expression */
     int depth;       /* scope depth when defer was declared */
+    int local_count; /* locals declared before it: the names it can use */
+    bool can_fail;   /* it has a `?` that can fail */
 } DeferEntry;
+
+/* Where a failing `?` inside a try goes: it leaves the scopes deeper than
+   `depth`, puts the error in `reg` and jumps to the catch. */
+typedef struct ErrorHandler {
+    struct ErrorHandler *outer;
+    int reg;
+    int depth;
+    int first_reg;      /* the first register the try can use */
+    int capture_count;  /* Compiler.capture_count when the try started */
+    int *jumps;         /* patch list */
+    int jump_count;
+    int jump_capacity;
+} ErrorHandler;
 
 typedef struct {
     Token name;
@@ -143,6 +158,13 @@ typedef struct {
     bool is_plain_jump;
 } JumpPatch;
 
+/* Jumps that all go to the same place, patched once it is known. */
+typedef struct {
+    JumpPatch *items;
+    int count;
+    int capacity;
+} JumpList;
+
 struct Compiler {
     Compiler *enclosing;
     ObjFunction *function;
@@ -152,6 +174,12 @@ struct Compiler {
 
     Local locals[MAX_LOCALS];
     int local_count;
+    /* Locals in [hidden_from, hidden_to) cannot be named. A deferred call is
+       compiled where its block ends, but sees only the names declared before
+       the defer. */
+    int hidden_from;
+    int hidden_to;
+    int capture_count;   /* times a local was captured by a closure */
     int scope_depth;
     int next_reg;        /* next free register */
     int max_reg;         /* high watermark */
@@ -210,16 +238,15 @@ struct Compiler {
     int continue_count;
     int continue_capacity;
 
-    int error_handler_reg;
-    int error_handler_depth;
-    int *error_jumps;
-    int error_jump_count;
-    int error_jump_capacity;
+    ErrorHandler *handler;   /* the innermost try being compiled, or NULL */
 
-    /* Defer tracking */
+    /* Defer tracking. Entries in [defer_skip_from, defer_skip_to) are not
+       pending: their calls have run, or are being compiled right now. */
     DeferEntry *defers;
     int defer_count;
     int defer_capacity;
+    int defer_skip_from;
+    int defer_skip_to;
 
     bool had_error;
 };
@@ -365,11 +392,6 @@ static int emit_asbx_jump(OpCode op, int a, int line) {
     return current_chunk()->count - 1;
 }
 
-static int emit_immediate_test_jump(OpCode op, int reg, int imm, int line) {
-    emit(ENCODE_ABC(op, reg, imm & 0xff, 0), line);
-    return emit_jump(OP_JMP, line);
-}
-
 /* TESTJMP, TESTERRJMP and the FORLOOP family hold a 16-bit jump. */
 static bool asbx_jump_fits(int jump, int offset) {
     if (jump >= -0x8000 && jump <= 0x7FFF) return true;
@@ -483,7 +505,7 @@ static void compile_try_catch(ASTNode *node);
 static void compile_propagate_error(int err_reg, int line);
 static void compile_fused_error_path(int err_reg, int line);
 static bool error_path_is_plain(void);
-static void add_error_jump(int offset);
+static void leave_scopes(int target_depth, int line, bool failing);
 static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
                                          bool module_mode,
                                          const char *name,
@@ -497,38 +519,10 @@ static void begin_scope(void) {
 }
 
 static void end_scope(int line) {
-    /* Close upvalues BEFORE executing defers so that defer closures
-       see closed upvalue values. The scope's own locals are at
-       scope_depth until it is decremented below. */
-    int close_from = current->local_count;
-    while (close_from > 0 &&
-           current->locals[close_from - 1].depth >= current->scope_depth) {
-        Local *local = &current->locals[close_from - 1];
-        if (local->is_captured) {
-            emit(ENCODE_ABx(OP_CLOSE_UPVAL, local->reg, 0), line);
-        }
-        close_from--;
-    }
-
-    /* Execute defers for this scope in LIFO order.  Their result registers are
-       temporary to the cleanup path and must not keep the lexical scope's
-       registers reserved afterward. */
-    int cleanup_next_reg = current->next_reg;
-    for (int i = current->defer_count - 1; i >= 0; i--) {
-        if (current->defers[i].depth == current->scope_depth) {
-            compile_node(current->defers[i].expr);
-        }
-    }
-    current->next_reg = cleanup_next_reg;
-    /* Remove all defers at this depth */
-    {
-        int write = 0;
-        for (int i = 0; i < current->defer_count; i++) {
-            if (current->defers[i].depth != current->scope_depth) {
-                current->defers[write++] = current->defers[i];
-            }
-        }
-        current->defer_count = write;
+    leave_scopes(current->scope_depth - 1, line, false);
+    while (current->defer_count > 0 &&
+           current->defers[current->defer_count - 1].depth >= current->scope_depth) {
+        current->defer_count--;
     }
 
     current->scope_depth--;
@@ -540,29 +534,6 @@ static void end_scope(int line) {
             current->next_reg--;
         }
     }
-}
-
-/*
- * Emit the runtime work needed when control leaves lexical scopes without
- * flowing through their normal end_scope() instruction sequence.
- * This does not mutate compiler bookkeeping because the normal path still
- * needs its own cleanup instructions.
- */
-static void emit_scope_exit_cleanup(int target_depth, int line) {
-    int cleanup_next_reg = current->next_reg;
-    for (int i = current->local_count - 1; i >= 0; i--) {
-        Local *local = &current->locals[i];
-        if (local->depth <= target_depth) break;
-        if (local->is_captured) {
-            emit(ENCODE_ABx(OP_CLOSE_UPVAL, local->reg, 0), line);
-        }
-    }
-    for (int i = current->defer_count - 1; i >= 0; i--) {
-        if (current->defers[i].depth > target_depth) {
-            compile_node(current->defers[i].expr);
-        }
-    }
-    current->next_reg = cleanup_next_reg;
 }
 
 static Local *add_local(Token name, int reg, bool is_const) {
@@ -686,22 +657,19 @@ static void register_vm_globals(void) {
     }
 }
 
-static int resolve_local(Compiler *compiler, Token *name) {
-    for (int i = compiler->local_count - 1; i >= 0; i--) {
-        if (identifiers_equal(name, &compiler->locals[i].name)) {
-            return compiler->locals[i].reg;
-        }
-    }
-    return -1;
-}
-
 static Local *resolve_local_entry(Compiler *compiler, Token *name) {
     for (int i = compiler->local_count - 1; i >= 0; i--) {
+        if (i >= compiler->hidden_from && i < compiler->hidden_to) continue;
         if (identifiers_equal(name, &compiler->locals[i].name)) {
             return &compiler->locals[i];
         }
     }
     return NULL;
+}
+
+static int resolve_local(Compiler *compiler, Token *name) {
+    Local *local = resolve_local_entry(compiler, name);
+    return local ? local->reg : -1;
 }
 
 static bool is_push_name(Token *name) {
@@ -765,6 +733,7 @@ static int resolve_upvalue(Compiler *compiler, Token *name) {
     Local *local = resolve_local_entry(compiler->enclosing, name);
     if (local != NULL) {
         local->is_captured = true;
+        compiler->enclosing->capture_count++;
         return add_upvalue(compiler, local->reg, true);
     }
 
@@ -780,7 +749,10 @@ static int resolve_upvalue(Compiler *compiler, Token *name) {
 /* ========================================================================
  * Compiler Init
  * ======================================================================== */
-static void compiler_init(Compiler *compiler, VM *vm, FunctionType type, Token *name) {
+/* The state for compiling one function, which becomes the current one. It is
+   large, and functions and imports nest, so it lives on the heap. */
+static Compiler *new_compiler(VM *vm, FunctionType type, Token *name) {
+    Compiler *compiler = (Compiler *)mg_xmalloc(sizeof(Compiler));
     compiler->enclosing = current;
     compiler->vm = vm;
     compiler->type = type;
@@ -807,14 +779,15 @@ static void compiler_init(Compiler *compiler, VM *vm, FunctionType type, Token *
     compiler->continue_capacity = 0;
     compiler->break_count = 0;
     compiler->break_capacity = 0;
-    compiler->error_handler_reg = -1;
-    compiler->error_handler_depth = -1;
-    compiler->error_jumps = NULL;
-    compiler->error_jump_count = 0;
-    compiler->error_jump_capacity = 0;
+    compiler->handler = NULL;
+    compiler->hidden_from = 0;
+    compiler->hidden_to = 0;
+    compiler->capture_count = 0;
     compiler->defers = NULL;
     compiler->defer_count = 0;
     compiler->defer_capacity = 0;
+    compiler->defer_skip_from = 0;
+    compiler->defer_skip_to = 0;
     compiler->had_error = false;
     compiler->globals = NULL;
     compiler->global_count = 0;
@@ -860,6 +833,19 @@ static void compiler_init(Compiler *compiler, VM *vm, FunctionType type, Token *
         Token self_token = {TOKEN_IDENTIFIER, "", 0, 0};
         add_local(self_token, alloc_reg(), false);
     }
+    return compiler;
+}
+
+static void free_compiler_owned_strings(Compiler *compiler);
+
+static void free_compiler(Compiler *compiler) {
+    free(compiler->break_jumps);
+    free(compiler->defers);
+    free(compiler->inline_candidates);
+    free(compiler->constant_index);
+    free(compiler->struct_decls);
+    free_compiler_owned_strings(compiler);
+    free(compiler);
 }
 
 /* ========================================================================
@@ -1017,9 +1003,11 @@ static void hoist_scan(ASTNode *node, HoistList *list) {
             hoist_scan(node->as.var_decl.initializer, list);
             break;
         case NODE_IF:
-            hoist_scan(node->as.if_stmt.condition, list);
-            hoist_scan(node->as.if_stmt.then_branch, list);
-            hoist_scan(node->as.if_stmt.else_branch, list);
+            for (; node && node->type == NODE_IF; node = node->as.if_stmt.else_branch) {
+                hoist_scan(node->as.if_stmt.condition, list);
+                hoist_scan(node->as.if_stmt.then_branch, list);
+            }
+            hoist_scan(node, list);
             break;
         case NODE_LOOP:
             hoist_scan(node->as.loop_stmt.condition, list);
@@ -1278,10 +1266,9 @@ static bool number_fits_i8(ASTNode *node, int *out) {
     double value = node->as.number.value;
     /* An integer immediate cannot carry the sign of -0.0. */
     if (value == 0.0 && signbit(value)) return false;
+    if (!(value >= -128 && value <= 127)) return false;
     int int_value = (int)value;
-    if ((double)int_value != value || int_value < -128 || int_value > 127) {
-        return false;
-    }
+    if ((double)int_value != value) return false;
     *out = int_value;
     return true;
 }
@@ -1471,7 +1458,7 @@ static bool compile_binary_into_body(ASTNode *node, int dest) {
     }
 
     /* Fuse (a - b) + c into SUBADD or (a + b) - c into ADDSUB */
-    if (current->error_handler_reg < 0 &&
+    if (!current->handler &&
         node->as.binary.op == TOKEN_PLUS &&
         node->as.binary.left->type == NODE_BINARY &&
         node->as.binary.left->as.binary.op == TOKEN_MINUS) {
@@ -1485,7 +1472,7 @@ static bool compile_binary_into_body(ASTNode *node, int dest) {
         free_temp(a_reg);
         return true;
     }
-    if (current->error_handler_reg < 0 &&
+    if (!current->handler &&
         node->as.binary.op == TOKEN_MINUS &&
         node->as.binary.left->type == NODE_BINARY &&
         node->as.binary.left->as.binary.op == TOKEN_PLUS) {
@@ -1501,7 +1488,7 @@ static bool compile_binary_into_body(ASTNode *node, int dest) {
     }
 
     /* Fuse (a * b) + c into MULADD or (a * b) - c into MULSUB */
-    if (current->error_handler_reg < 0 &&
+    if (!current->handler &&
         (node->as.binary.op == TOKEN_PLUS || node->as.binary.op == TOKEN_MINUS) &&
         node->as.binary.left->type == NODE_BINARY &&
         node->as.binary.left->as.binary.op == TOKEN_STAR) {
@@ -1644,92 +1631,153 @@ static int compile_logical(ASTNode *node) {
     return dest;
 }
 
-static JumpPatch compile_condition_jump(ASTNode *condition, int line) {
-    if (condition->type == NODE_BINARY &&
-        (condition->as.binary.op == TOKEN_EQUAL_EQUAL ||
-         condition->as.binary.op == TOKEN_BANG_EQUAL) &&
-        condition->as.binary.left->type == NODE_BINARY &&
-        condition->as.binary.left->as.binary.op == TOKEN_PERCENT) {
+static void add_jump(JumpList *list, int offset, bool is_plain_jump) {
+    if (list->count == list->capacity) {
+        list->capacity = list->capacity < 4 ? 4 : list->capacity * 2;
+        list->items = mg_xrealloc(list->items, sizeof(JumpPatch) * (size_t)list->capacity);
+    }
+    list->items[list->count++] = (JumpPatch){offset, is_plain_jump};
+}
+
+/* Makes the jumps of a list go to the next instruction. */
+static void patch_jumps(JumpList *list) {
+    for (int i = 0; i < list->count; i++) {
+        if (list->items[i].is_plain_jump) patch_jump(list->items[i].offset);
+        else patch_test_jump(list->items[i].offset);
+    }
+    free(list->items);
+    *list = (JumpList){0};
+}
+
+/* A test instruction and its jump. A test takes its jump when it is false;
+   to jump when it is true, that jump goes past a second one. */
+static void emit_test_branch(Instruction test, bool jump_if, JumpList *jumps, int line) {
+    emit(test, line);
+    int when_false = emit_jump(OP_JMP, line);
+    if (!jump_if) {
+        add_jump(jumps, when_false, true);
+        return;
+    }
+    int when_true = emit_jump(OP_JMP, line);
+    patch_jump(when_false);
+    add_jump(jumps, when_true, true);
+}
+
+/* The test that compares a register with a small number. OP_COUNT when the
+   operator is not a comparison. */
+static OpCode immediate_test(MgTokenType op, bool *jump_if) {
+    switch (op) {
+        case TOKEN_EQUAL_EQUAL:
+        case TOKEN_BANG_EQUAL: {
+            /* Either of the two can stand for the other, the jump reversed. */
+            bool equal = (op == TOKEN_EQUAL_EQUAL) != *jump_if;
+            *jump_if = false;
+            return equal ? OP_EQI_TEST : OP_NEQI_TEST;
+        }
+        case TOKEN_LESS:          return OP_LTI_TEST;
+        case TOKEN_LESS_EQUAL:    return OP_LEI_TEST;
+        case TOKEN_GREATER:       return OP_GTI_TEST;
+        case TOKEN_GREATER_EQUAL: return OP_GEI_TEST;
+        default:                  return OP_COUNT;
+    }
+}
+
+/* Compiles a comparison as a test and a jump. Returns false, with nothing
+   compiled, when the expression is not one. */
+static bool compile_comparison_branch(ASTNode *node, bool jump_if, JumpList *jumps, int line) {
+    if (node->type != NODE_BINARY) return false;
+    MgTokenType op = node->as.binary.op;
+    ASTNode *left = node->as.binary.left;
+    ASTNode *right = node->as.binary.right;
+    int imm;
+    if (number_fits_i8(right, &imm)) {
+        bool equality = op == TOKEN_EQUAL_EQUAL || op == TOKEN_BANG_EQUAL;
         int divisor;
-        int expected;
-        ASTNode *mod_expr = condition->as.binary.left;
-        if (number_fits_i8(mod_expr->as.binary.right, &divisor) &&
-            number_fits_i8(condition->as.binary.right, &expected)) {
-            int value = compile_node(mod_expr->as.binary.left);
-            int jump = emit_immediate_test_jump(
-                condition->as.binary.op == TOKEN_EQUAL_EQUAL ? OP_MODI_EQI_TEST : OP_MODI_NEQI_TEST,
-                value,
-                divisor,
-                line);
-            current_chunk()->code[current_chunk()->count - 2] |= ((uint32_t)(expected & 0xff)) << 24;
-            free_temp(value);
-            return (JumpPatch){jump, true};
+        /* x % n == m */
+        if (equality && left->type == NODE_BINARY && left->as.binary.op == TOKEN_PERCENT &&
+            number_fits_i8(left->as.binary.right, &divisor)) {
+            int value = compile_node(left->as.binary.left);
+            bool equal = (op == TOKEN_EQUAL_EQUAL) != jump_if;
+            emit_test_branch(ENCODE_ABC(equal ? OP_MODI_EQI_TEST : OP_MODI_NEQI_TEST, value,
+                                        divisor & 0xff, imm & 0xff), false, jumps, line);
+            return true;
         }
+        /* a + b > n and a - b > n */
+        if ((op == TOKEN_GREATER || op == TOKEN_GREATER_EQUAL) && !current->handler &&
+            left->type == NODE_BINARY &&
+            (left->as.binary.op == TOKEN_PLUS || left->as.binary.op == TOKEN_MINUS)) {
+            bool adds = left->as.binary.op == TOKEN_PLUS;
+            OpCode test = op == TOKEN_GREATER ? (adds ? OP_ADD_GT_TEST : OP_SUB_GT_TEST)
+                                              : (adds ? OP_ADD_GE_TEST : OP_SUB_GE_TEST);
+            int a = compile_node(left->as.binary.left);
+            int b = compile_node(left->as.binary.right);
+            emit_test_branch(ENCODE_ABC(test, a, b, imm & 0xff), jump_if, jumps, line);
+            return true;
+        }
+        OpCode test = immediate_test(op, &jump_if);
+        if (test == OP_COUNT) return false;
+        int value = compile_node(left);
+        emit_test_branch(ENCODE_ABC(test, value, imm & 0xff, 0), jump_if, jumps, line);
+        return true;
     }
 
-    /* Fuse (a + b) > N or (a - b) > N into single test instruction */
-    if (condition->type == NODE_BINARY &&
-        condition->as.binary.left->type == NODE_BINARY &&
-        (condition->as.binary.left->as.binary.op == TOKEN_PLUS ||
-         condition->as.binary.left->as.binary.op == TOKEN_MINUS) &&
-        condition->as.binary.right->type == NODE_NUMBER &&
-        current->error_handler_reg < 0) {
-        int imm;
-        if (number_fits_i8(condition->as.binary.right, &imm)) {
-            bool is_add = (condition->as.binary.left->as.binary.op == TOKEN_PLUS);
-            OpCode op = OP_COUNT;
-            if (is_add && condition->as.binary.op == TOKEN_GREATER)       op = OP_ADD_GT_TEST;
-            else if (is_add && condition->as.binary.op == TOKEN_GREATER_EQUAL) op = OP_ADD_GE_TEST;
-            else if (!is_add && condition->as.binary.op == TOKEN_GREATER) op = OP_SUB_GT_TEST;
-            else if (!is_add && condition->as.binary.op == TOKEN_GREATER_EQUAL) op = OP_SUB_GE_TEST;
-            if (op != OP_COUNT) {
-                int a = compile_node(condition->as.binary.left->as.binary.left);
-                int b = compile_node(condition->as.binary.left->as.binary.right);
-                emit(ENCODE_ABC(op, a, b, imm & 0xff), line);
-                int jump = emit_jump(OP_JMP, line);
-                free_temp(b);
-                free_temp(a);
-                return (JumpPatch){jump, true};
-            }
-        }
+    OpCode test;
+    bool swap = false;
+    switch (op) {
+        case TOKEN_EQUAL_EQUAL:
+        case TOKEN_BANG_EQUAL:
+            test = (op == TOKEN_EQUAL_EQUAL) != jump_if ? OP_EQ_TEST : OP_NEQ_TEST;
+            jump_if = false;
+            break;
+        case TOKEN_LESS:          test = OP_LT_TEST; break;
+        case TOKEN_LESS_EQUAL:    test = OP_LE_TEST; break;
+        case TOKEN_GREATER:       test = OP_LT_TEST; swap = true; break;
+        case TOKEN_GREATER_EQUAL: test = OP_LE_TEST; swap = true; break;
+        default: return false;
     }
-
-    if (condition->type == NODE_BINARY &&
-        condition->as.binary.right->type == NODE_NUMBER) {
-        int imm;
-        if (number_fits_i8(condition->as.binary.right, &imm)) {
-            OpCode op;
-            switch (condition->as.binary.op) {
-                case TOKEN_EQUAL_EQUAL:   op = OP_EQI_TEST; break;
-                case TOKEN_BANG_EQUAL:    op = OP_NEQI_TEST; break;
-                case TOKEN_LESS:          op = OP_LTI_TEST; break;
-                case TOKEN_LESS_EQUAL:    op = OP_LEI_TEST; break;
-                case TOKEN_GREATER:       op = OP_GTI_TEST; break;
-                case TOKEN_GREATER_EQUAL: op = OP_GEI_TEST; break;
-                default:                  op = OP_COUNT; break;
-            }
-            if (op != OP_COUNT) {
-                int left = compile_node(condition->as.binary.left);
-                int jump = emit_immediate_test_jump(op, left, imm, line);
-                free_temp(left);
-                return (JumpPatch){jump, true};
-            }
-        }
-    }
-
-    int cond = compile_node(condition);
-    int jump = emit_test_jump(cond, line);
-    free_temp(cond);
-    return (JumpPatch){jump, false};
+    int a = compile_operand(left);
+    int b = compile_operand(right);
+    emit_test_branch(ENCODE_ABC(test, swap ? b : a, swap ? a : b, 0), jump_if, jumps, line);
+    return true;
 }
 
-static void patch_condition_jump(JumpPatch jump) {
-    if (jump.is_plain_jump) {
-        patch_jump(jump.offset);
-    } else {
-        patch_test_jump(jump.offset);
+/*
+ * Compiles a condition as jumps: when its truth equals `jump_if`, the code
+ * jumps, and the jump is added to `jumps`; otherwise it goes on with the next
+ * instruction. `and`, `or` and `not` need no value of their own this way, and
+ * each part jumps as soon as it settles the condition.
+ */
+static void compile_branch(ASTNode *node, bool jump_if, JumpList *jumps, int line) {
+    ASTNode *saved_focus = focus_node;
+    if (node->start) focus_node = node;
+    int next_reg = current->next_reg;
+
+    if (node->type == NODE_UNARY && node->as.unary.op == TOKEN_BANG) {
+        compile_branch(node->as.unary.operand, !jump_if, jumps, line);
+    } else if (node->type == NODE_LOGICAL) {
+        /* The value of the left side that settles the whole condition. */
+        bool settles = node->as.logical.op == TOKEN_OR;
+        if (settles == jump_if) {
+            compile_branch(node->as.logical.left, jump_if, jumps, line);
+            compile_branch(node->as.logical.right, jump_if, jumps, line);
+        } else {
+            JumpList settled = {0};
+            compile_branch(node->as.logical.left, settles, &settled, line);
+            compile_branch(node->as.logical.right, jump_if, jumps, line);
+            patch_jumps(&settled);
+        }
+    } else if (node->type == NODE_BOOL || node->type == NODE_NULL) {
+        bool truth = node->type == NODE_BOOL && node->as.boolean.value;
+        if (truth == jump_if) add_jump(jumps, emit_jump(OP_JMP, line), true);
+    } else if (!compile_comparison_branch(node, jump_if, jumps, line)) {
+        int value = compile_node(node);
+        add_jump(jumps, emit_asbx_jump(jump_if ? OP_TRUEJMP : OP_TESTJMP, value, line), false);
     }
+
+    current->next_reg = next_reg;
+    focus_node = saved_focus;
 }
+
 
 static bool inline_name_is_param(ASTNode *fn_decl, Token *name) {
     for (int i = 0; i < fn_decl->as.fn_decl.param_count; i++) {
@@ -1942,7 +1990,7 @@ static bool expr_references_name(ASTNode *expr, Token *name) {
 
 static bool compile_local_update_fused_term(ASTNode *expr, MgTokenType update_op,
                                             int target_reg) {
-    if (expr && expr->type == NODE_CALL && current->error_handler_reg < 0 &&
+    if (expr && expr->type == NODE_CALL && !current->handler &&
         (update_op == TOKEN_PLUS || update_op == TOKEN_MINUS) &&
         expr->as.call.args.count == 1 &&
         expr->as.call.callee->type == NODE_IDENTIFIER &&
@@ -2062,7 +2110,7 @@ static bool local_update_rhs_is_safe(ASTNode *expr, Token *target, bool first_te
        `?` in a later term would let catch see a half-done update. As the
        first term it is fine: the fused instruction writes only on success. */
     if (!expr || expr->type != NODE_TRY ||
-        (current->error_handler_reg >= 0 && !first_term)) {
+        (current->handler && !first_term)) {
         return false;
     }
     ASTNode *inner = expr->as.try_expr.expr;
@@ -2150,6 +2198,7 @@ static bool writes_only_a(OpCode op) {
         case OP_EQ: case OP_NEQ: case OP_LT: case OP_LE:
         case OP_EQI: case OP_NEQI: case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
         case OP_NOT: case OP_NEWARRAY: case OP_NEWDICT:
+        case OP_GETINDEX: case OP_GETFIELD:
             return true;
         default:
             return false;
@@ -2157,16 +2206,18 @@ static bool writes_only_a(OpCode op) {
 }
 
 /* Compiles node into dest, such as a call's argument slot, at this point in
-   the evaluation order. An arithmetic, comparison or `not` expression, or an
-   empty array or dict literal, ends with the one instruction that writes its
-   result, and nothing jumps past it, so that instruction writes dest
-   directly instead of a temporary that is then copied. */
+   the evaluation order. An arithmetic, comparison or `not` expression, the
+   read of an item or a field, or an empty array or dict literal, ends with the
+   one instruction that writes its result, and nothing jumps past it, so that
+   instruction writes dest directly instead of a temporary that is then
+   copied. */
 static void compile_node_to(ASTNode *node, int dest) {
     if (compile_simple_into(node, dest)) return;
     int reg = compile_node(node);
     if (reg == dest) return;
     Chunk *chunk = current_chunk();
     if ((node->type == NODE_BINARY || node->type == NODE_UNARY ||
+         node->type == NODE_INDEX || node->type == NODE_FIELD_GET ||
          node->type == NODE_ARRAY_LITERAL || node->type == NODE_DICT_LITERAL) &&
         reg == current->next_reg - 1 && is_temp_reg(reg) && chunk->count > 0) {
         Instruction last = chunk->code[chunk->count - 1];
@@ -2518,22 +2569,29 @@ static int compile_propagating_field_lookup(ASTNode *node) {
     return dest;
 }
 
+/* The last pending defer before index `i`, or -1. */
+static int pending_defer_before(int i) {
+    i--;
+    if (i >= current->defer_skip_from && i < current->defer_skip_to) {
+        i = current->defer_skip_from - 1;
+    }
+    return i;
+}
+
 /* Whether a `?` here leaves without cleanup: no captured local to close and
    no defer to run on the way to where the error goes (the same walk as
-   emit_scope_exit_cleanup). Then the error path fits the fused `?`
-   instructions (see compile_fused_error_path). */
+   leave_scopes). Then the error path fits the fused `?` instructions (see
+   compile_fused_error_path). */
 static bool error_path_is_plain(void) {
-    if (current->error_handler_reg < 0 && current->type == FUNC_SCRIPT) return true;
-    int target_depth = current->error_handler_reg >= 0 ? current->error_handler_depth : -1;
+    if (!current->handler && current->type == FUNC_SCRIPT) return true;
+    int target_depth = current->handler ? current->handler->depth : -1;
     for (int i = current->local_count - 1; i >= 0; i--) {
         Local *local = &current->locals[i];
         if (local->depth <= target_depth) break;
         if (local->is_captured) return false;
     }
-    for (int i = current->defer_count - 1; i >= 0; i--) {
-        if (current->defers[i].depth > target_depth) return false;
-    }
-    return true;
+    int defer = pending_defer_before(current->defer_count);
+    return defer < 0 || current->defers[defer].depth <= target_depth;
 }
 
 static void compile_error_path(int err_reg, int line, bool fused);
@@ -2551,14 +2609,149 @@ static void compile_fused_error_path(int err_reg, int line) {
     compile_error_path(err_reg, line, true);
 }
 
+static void add_error_jump(ErrorHandler *handler, int offset) {
+    if (handler->jump_count >= handler->jump_capacity) {
+        handler->jump_capacity = handler->jump_capacity < 4 ? 4 : handler->jump_capacity * 2;
+        handler->jumps = mg_xrealloc(handler->jumps,
+                                     sizeof(int) * (size_t)handler->jump_capacity);
+    }
+    handler->jumps[handler->jump_count++] = offset;
+}
+
+/* Starts a part of the code whose failing `?`s put their error in `reg` and
+   jump to the place of the matching end_error_handler(). */
+static void begin_error_handler(ErrorHandler *handler, int reg) {
+    handler->outer = current->handler;
+    handler->reg = reg;
+    handler->depth = current->scope_depth;
+    handler->first_reg = current->next_reg;
+    handler->capture_count = current->capture_count;
+    handler->jumps = NULL;
+    handler->jump_count = 0;
+    handler->jump_capacity = 0;
+    current->handler = handler;
+}
+
+static void end_error_handler(ErrorHandler *handler, int line) {
+    for (int i = 0; i < handler->jump_count; i++) {
+        patch_jump(handler->jumps[i]);
+    }
+    /* A `?` in a loop can run after a closure further down captured a local
+       of the try, which was not known where the `?` was compiled. */
+    if (handler->jump_count > 0 && current->capture_count != handler->capture_count) {
+        emit(ENCODE_ABx(OP_CLOSE_UPVAL, handler->first_reg, 0), line);
+    }
+    free(handler->jumps);
+    current->handler = handler->outer;
+}
+
+/* Compiles pending deferred call `index`, with the names that were declared
+   when it was deferred. A `?` in it that fails puts its error in error_reg,
+   unless an earlier error is there, and goes on after the call. With an
+   error_reg of -1 it stops the script, as any `?` at the top level does. */
+static void compile_deferred_call(int index, int error_reg, int line) {
+    DeferEntry entry = current->defers[index];
+    int hidden_from = current->hidden_from;
+    int hidden_to = current->hidden_to;
+    int skip_from = current->defer_skip_from;
+    int skip_to = current->defer_skip_to;
+    int next_reg = current->next_reg;
+    current->hidden_from = entry.local_count;
+    current->hidden_to = current->local_count;
+    current->defer_skip_from = index;
+    current->defer_skip_to = current->defer_count;
+
+    if (entry.can_fail && error_reg >= 0) {
+        int failure_reg = alloc_reg();
+        ErrorHandler handler;
+        begin_error_handler(&handler, failure_reg);
+        compile_node(entry.expr);
+        int done_jump = emit_jump(OP_JMP, line);
+        end_error_handler(&handler, line);
+        int first_error = emit_error_test_jump(error_reg, line);
+        int keep_jump = emit_jump(OP_JMP, line);
+        patch_test_jump(first_error);
+        emit(ENCODE_ABC(OP_MOVE, error_reg, failure_reg, 0), line);
+        patch_jump(keep_jump);
+        patch_jump(done_jump);
+    } else {
+        compile_node(entry.expr);
+    }
+
+    current->next_reg = next_reg;
+    current->hidden_from = hidden_from;
+    current->hidden_to = hidden_to;
+    current->defer_skip_from = skip_from;
+    current->defer_skip_to = skip_to;
+}
+
+/*
+ * Emits what leaving every scope deeper than target_depth takes: running
+ * the pending deferred calls, the last one first, and closing the captured
+ * locals. The compiler's own state does not change, since the code after a
+ * return, break or continue still belongs to those scopes.
+ *
+ * A `?` that fails in a deferred call acts where its `defer` was written:
+ * the other deferred calls up to there run, and then the error goes to the
+ * try around the defer, or the function returns it. When the scopes are
+ * left because of an error already (`failing`), that first error wins.
+ */
+static void leave_scopes(int target_depth, int line, bool failing) {
+    ErrorHandler *innermost = current->handler;
+    int skip_from = current->defer_skip_from;
+    int skip_to = current->defer_skip_to;
+    int next_reg = current->next_reg;
+
+    int defer = pending_defer_before(current->defer_count);
+    for (ErrorHandler *handler = innermost;
+         defer >= 0 && current->defers[defer].depth > target_depth;
+         handler = handler->outer) {
+        /* The defers inside this handler's try, or all that are left. */
+        int floor = handler && handler->depth > target_depth ? handler->depth : target_depth;
+        current->handler = handler;
+
+        int error_reg = -1;
+        if (handler || current->type != FUNC_SCRIPT) {
+            for (int i = defer; i >= 0 && current->defers[i].depth > floor;
+                 i = pending_defer_before(i)) {
+                if (current->defers[i].can_fail && error_reg < 0) {
+                    error_reg = alloc_reg();
+                    emit(ENCODE_ABC(OP_LOADNIL, error_reg, 0, 0), line);
+                }
+            }
+        }
+        while (defer >= 0 && current->defers[defer].depth > floor) {
+            compile_deferred_call(defer, error_reg, line);
+            defer = pending_defer_before(defer);
+        }
+        current->defer_skip_from = defer + 1;
+        current->defer_skip_to = current->defer_count;
+        if (error_reg >= 0 && !failing) compile_propagate_error(error_reg, line);
+        if (floor == target_depth) break;
+    }
+
+    current->handler = innermost;
+    current->defer_skip_from = skip_from;
+    current->defer_skip_to = skip_to;
+    current->next_reg = next_reg;
+
+    for (int i = current->local_count - 1; i >= 0; i--) {
+        Local *local = &current->locals[i];
+        if (local->depth <= target_depth) break;
+        if (local->is_captured) {
+            emit(ENCODE_ABx(OP_CLOSE_UPVAL, local->reg, 0), line);
+        }
+    }
+}
+
 static void compile_error_path(int err_reg, int line, bool fused) {
     int saved_next = current->next_reg;
     int no_err_jump = emit_error_test_jump(err_reg, line);
 
-    if (current->error_handler_reg >= 0) {
-        emit_scope_exit_cleanup(current->error_handler_depth, line);
-        emit(ENCODE_ABC(OP_MOVE, current->error_handler_reg, err_reg, 0), line);
-        add_error_jump(emit_jump(OP_JMP, line));
+    if (current->handler) {
+        leave_scopes(current->handler->depth, line, true);
+        emit(ENCODE_ABC(OP_MOVE, current->handler->reg, err_reg, 0), line);
+        add_error_jump(current->handler, emit_jump(OP_JMP, line));
     } else if (current->type == FUNC_SCRIPT) {
         /* Top-level code has no caller to hand the error to, so the error
            stops the script like an uncaught runtime error, printing its
@@ -2574,7 +2767,7 @@ static void compile_error_path(int err_reg, int line, bool fused) {
         int out_err_reg = alloc_reg();
         emit(ENCODE_ABC(OP_LOADNIL, nil_reg, 0, 0), line);
         emit(ENCODE_ABC(OP_MOVE, out_err_reg, err_reg, 0), line);
-        emit_scope_exit_cleanup(-1, line);
+        leave_scopes(-1, line, true);
         emit(ENCODE_ABC(OP_RETURN, nil_reg, 2, 0), line);
     }
 
@@ -2788,9 +2981,8 @@ static int compile_function(ASTNode *node, FunctionType type) {
                           type == FUNC_FUNCTION &&
                           !node->as.fn_decl.is_method &&
                           node->as.fn_decl.name.length > 0;
-    Compiler compiler;
-    compiler_init(&compiler, current->vm, type, &node->as.fn_decl.name);
-    compiler.self_call_safe = self_call_safe;
+    Compiler *compiler = new_compiler(current->vm, type, &node->as.fn_decl.name);
+    compiler->self_call_safe = self_call_safe;
 
     begin_scope();
 
@@ -2804,50 +2996,36 @@ static int compile_function(ASTNode *node, FunctionType type) {
         if (param && i == 0 && node->as.fn_decl.is_method) {
             param->struct_decl = find_struct_decl(&node->as.fn_decl.method_struct);
         }
-        compiler.function->arity++;
+        compiler->function->arity++;
     }
 
     /* Compile body */
     compile_block(node->as.fn_decl.body);
-
-    /* Execute remaining defers in LIFO before implicit return */
-    for (int i = compiler.defer_count - 1; i >= 0; i--) {
-        compile_node(compiler.defers[i].expr);
-    }
-    compiler.defer_count = 0;
+    if (compiler->defer_count > 0) leave_scopes(-1, node->line, false);
 
     /* Implicit return null: RETURN with no values writes null to its own
        register. */
     int nil_reg = alloc_reg();
     emit(ENCODE_ABC(OP_RETURN, nil_reg, 0, 0), node->line);
 
-    ObjFunction *fn = compiler.function;
-    fn->reg_count = compiler.max_reg;  /* actual register count for stack sizing */
-    UpvalueInfo *upvals = compiler.upvalues;
-    int upval_count = fn->upvalue_count;
-
-    /* Restore enclosing compiler */
-    current = compiler.enclosing;
-    if (compiler.had_error) current->had_error = true;
-    free(compiler.break_jumps);
-    free(compiler.error_jumps);
-    free(compiler.defers);
-    release_compiler_globals(&compiler);
-    free(compiler.inline_candidates);
-    free(compiler.constant_index);
-    free_compiler_owned_strings(&compiler);
+    ObjFunction *fn = compiler->function;
+    fn->reg_count = compiler->max_reg;  /* actual register count for stack sizing */
 
     /* Emit closure instruction in the enclosing scope */
+    current = compiler->enclosing;
+    if (compiler->had_error) current->had_error = true;
+    release_compiler_globals(compiler);
     int dest = alloc_reg();
     int k = make_constant(OBJ_VAL(fn));
-    vm_unroot_value(compiler.vm, compiler.function_root);
-    compiler.function_root = NULL;
+    vm_unroot_value(compiler->vm, compiler->function_root);
     emit(ENCODE_ABx(OP_CLOSURE, dest, k), node->line);
 
     /* Emit upvalue capture info: one pseudo-instruction per upvalue */
-    for (int i = 0; i < upval_count; i++) {
-        emit(ENCODE_ABC(upvals[i].is_local ? 1 : 0, upvals[i].index, 0, 0), node->line);
+    for (int i = 0; i < fn->upvalue_count; i++) {
+        UpvalueInfo *upvalue = &compiler->upvalues[i];
+        emit(ENCODE_ABC(upvalue->is_local ? 1 : 0, upvalue->index, 0, 0), node->line);
     }
+    free_compiler(compiler);
 
     return dest;
 }
@@ -2902,9 +3080,8 @@ static int compile_node_body(ASTNode *node) {
 /* The local `name` refers to, searching outward from `compiler`, or NULL. */
 static Local *find_local_in_chain(Compiler *compiler, Token *name) {
     for (Compiler *c = compiler; c != NULL; c = c->enclosing) {
-        for (int i = c->local_count - 1; i >= 0; i--) {
-            if (identifiers_equal(name, &c->locals[i].name)) return &c->locals[i];
-        }
+        Local *local = resolve_local_entry(c, name);
+        if (local) return local;
     }
     return NULL;
 }
@@ -3117,7 +3294,98 @@ static void compile_assign(ASTNode *node) {
     }
 }
 
+/* Whether evaluating an expression does nothing but give its value, so that
+   no one can tell whether it ran before or after reading a field. */
+static bool only_reads(ASTNode *node) {
+    if (!node) return false;
+    switch (node->type) {
+        case NODE_NUMBER:
+        case NODE_STRING:
+        case NODE_BOOL:
+        case NODE_NULL:
+        case NODE_IDENTIFIER:
+        case NODE_REGISTER:
+            return true;
+        case NODE_UNARY:
+            return only_reads(node->as.unary.operand);
+        case NODE_BINARY:
+            return only_reads(node->as.binary.left) && only_reads(node->as.binary.right);
+        case NODE_FIELD_GET:
+            return only_reads(node->as.field_get.object);
+        case NODE_INDEX:
+            return only_reads(node->as.index_expr.object) &&
+                   only_reads(node->as.index_expr.index);
+        default:
+            return false;
+    }
+}
+
+/* Whether two expressions are the same local variable. */
+static bool same_local(ASTNode *a, ASTNode *b) {
+    if (a->type != NODE_IDENTIFIER || b->type != NODE_IDENTIFIER ||
+        a->as.identifier.is_global || b->as.identifier.is_global) {
+        return false;
+    }
+    int reg = resolve_local(current, &a->as.identifier.name);
+    return reg >= 0 && reg == resolve_local(current, &b->as.identifier.name);
+}
+
+/* obj.field = obj.field + value, or with a minus, written out or as += and
+   -=. The value is read first, so that the read of the field, the sum and the
+   write follow each other and UPDATEFIELD can do all three. Returns false,
+   with nothing compiled, for any other assignment. */
+static bool compile_field_update(ASTNode *node) {
+    ASTNode *object = node->as.field_set.object;
+    Token *name = &node->as.field_set.name;
+    ASTNode *value = node->as.field_set.value;
+    if (!value || value->type != NODE_BINARY ||
+        (value->as.binary.op != TOKEN_PLUS && value->as.binary.op != TOKEN_MINUS)) {
+        return false;
+    }
+    ASTNode *read = value->as.binary.left;
+    ASTNode *amount = value->as.binary.right;
+    if (read->type != NODE_FIELD_GET || !identifiers_equal(&read->as.field_get.name, name) ||
+        (read->as.field_get.object != object && !same_local(read->as.field_get.object, object)) ||
+        !only_reads(amount)) {
+        return false;
+    }
+    int k = identifier_constant(current->vm, name);
+    int slot = typed_field_slot(object, name);
+    if (slot < 0 && k > UINT8_MAX) return false;
+
+    bool adds = value->as.binary.op == TOKEN_PLUS;
+    int obj = compile_node(object);
+    int imm = 0;
+    bool immediate = number_fits_i8(amount, &imm);
+    int operand = immediate ? 0 : compile_operand(amount);
+    int sum = alloc_reg();
+
+    ASTNode *saved_focus = focus_node;
+    if (read->start) focus_node = read;
+    if (slot >= 0) {
+        emit(ENCODE_ABC(OP_UPDATEFIELD_IDX, sum, obj, slot), node->line);
+        emit(ENCODE_ABx(OP_AUX, 0, k), node->line);
+    } else {
+        emit(ENCODE_ABC(OP_UPDATEFIELD, sum, obj, k), node->line);
+    }
+    if (value->start) focus_node = value;
+    if (immediate) {
+        emit(ENCODE_ABC(adds ? OP_ADDI : OP_SUBI, sum, sum, imm & 0xff), value->line);
+    } else {
+        emit(ENCODE_ABC(adds ? OP_ADD : OP_SUB, sum, sum, operand), value->line);
+    }
+    focus_node = saved_focus;
+    if (slot >= 0) {
+        emit(ENCODE_ABC(OP_SETFIELD_IDX, obj, sum, slot), node->line);
+        emit(ENCODE_ABx(OP_AUX, 0, k), node->line);
+    } else {
+        emit(ENCODE_ABC(OP_SETFIELD, obj, k, sum), node->line);
+    }
+    return true;
+}
+
 static void compile_field_set(ASTNode *node) {
+    if (compile_field_update(node)) return;
     ASTNode *value = node->as.field_set.value;
     if (value && value->type == NODE_BINARY &&
         value->as.binary.left &&
@@ -3363,13 +3631,13 @@ static void compile_var_decl(ASTNode *node) {
     } else {
         int reg = alloc_reg();
         if (node->as.var_decl.initializer) {
-            if (current->error_handler_reg < 0 &&
+            if (!current->handler &&
                 compile_node_into_reg(node->as.var_decl.initializer, reg)) {
                 Local *local = add_local(*name, reg, is_const);
                 if (local) local->struct_decl = likely_struct(node->as.var_decl.initializer);
                 return;
             }
-            if (current->error_handler_reg < 0) {
+            if (!current->handler) {
                 compile_node_to(node->as.var_decl.initializer, reg);
             } else {
                 int val = compile_node(node->as.var_decl.initializer);
@@ -3387,26 +3655,42 @@ static void compile_var_decl(ASTNode *node) {
 }
 
 static void compile_if(ASTNode *node) {
-    JumpPatch then_jump = compile_condition_jump(node->as.if_stmt.condition, node->line);
+    int next_reg = current->next_reg;
+    int *end_jumps = NULL;
+    int end_count = 0;
+    int end_capacity = 0;
+    for (;;) {
+        JumpList otherwise = {0};
+        compile_branch(node->as.if_stmt.condition, false, &otherwise, node->line);
+        current->next_reg = next_reg;
 
-    begin_scope();
-    compile_block(node->as.if_stmt.then_branch);
-    end_scope(node->line);
-
-    if (node->as.if_stmt.else_branch) {
-        int else_jump = emit_jump(OP_JMP, node->line);
-        patch_condition_jump(then_jump);
         begin_scope();
-        if (node->as.if_stmt.else_branch->type == NODE_IF) {
-            compile_if(node->as.if_stmt.else_branch);
-        } else {
-            compile_block(node->as.if_stmt.else_branch);
-        }
+        compile_block(node->as.if_stmt.then_branch);
         end_scope(node->line);
-        patch_jump(else_jump);
-    } else {
-        patch_condition_jump(then_jump);
+
+        ASTNode *rest = node->as.if_stmt.else_branch;
+        if (!rest) {
+            patch_jumps(&otherwise);
+            break;
+        }
+        if (end_count == end_capacity) {
+            end_capacity = end_capacity < 8 ? 8 : end_capacity * 2;
+            end_jumps = mg_xrealloc(end_jumps, sizeof(int) * (size_t)end_capacity);
+        }
+        end_jumps[end_count++] = emit_jump(OP_JMP, node->line);
+        patch_jumps(&otherwise);
+        if (rest->type != NODE_IF) {
+            begin_scope();
+            compile_block(rest);
+            end_scope(node->line);
+            break;
+        }
+        node = rest;
     }
+    for (int i = 0; i < end_count; i++) {
+        patch_jump(end_jumps[i]);
+    }
+    free(end_jumps);
 }
 
 static void add_break_jump(int offset) {
@@ -3425,15 +3709,6 @@ static void add_continue_jump(int offset) {
                                               sizeof(int) * current->continue_capacity);
     }
     current->continue_jumps[current->continue_count++] = offset;
-}
-
-static void add_error_jump(int offset) {
-    if (current->error_jump_count >= current->error_jump_capacity) {
-        current->error_jump_capacity = current->error_jump_capacity < 4 ? 4 : current->error_jump_capacity * 2;
-        current->error_jumps = mg_xrealloc(current->error_jumps,
-                                       sizeof(int) * current->error_jump_capacity);
-    }
-    current->error_jumps[current->error_jump_count++] = offset;
 }
 
 static bool node_contains_call(ASTNode *node) {
@@ -3486,9 +3761,13 @@ static bool node_contains_call(ASTNode *node) {
             }
             return false;
         case NODE_IF:
-            return node_contains_call(node->as.if_stmt.condition) ||
-                   node_contains_call(node->as.if_stmt.then_branch) ||
-                   node_contains_call(node->as.if_stmt.else_branch);
+            for (; node && node->type == NODE_IF; node = node->as.if_stmt.else_branch) {
+                if (node_contains_call(node->as.if_stmt.condition) ||
+                    node_contains_call(node->as.if_stmt.then_branch)) {
+                    return true;
+                }
+            }
+            return node_contains_call(node);
         case NODE_LOOP:
             return node_contains_call(node->as.loop_stmt.condition) ||
                    node_contains_call(node->as.loop_stmt.body);
@@ -3581,9 +3860,13 @@ static bool node_calls_tostring_of_name(ASTNode *node, Token *name) {
             }
             return false;
         case NODE_IF:
-            return node_calls_tostring_of_name(node->as.if_stmt.condition, name) ||
-                   node_calls_tostring_of_name(node->as.if_stmt.then_branch, name) ||
-                   node_calls_tostring_of_name(node->as.if_stmt.else_branch, name);
+            for (; node && node->type == NODE_IF; node = node->as.if_stmt.else_branch) {
+                if (node_calls_tostring_of_name(node->as.if_stmt.condition, name) ||
+                    node_calls_tostring_of_name(node->as.if_stmt.then_branch, name)) {
+                    return true;
+                }
+            }
+            return node_calls_tostring_of_name(node, name);
         case NODE_LOOP:
             return node_calls_tostring_of_name(node->as.loop_stmt.condition, name) ||
                    node_calls_tostring_of_name(node->as.loop_stmt.body, name);
@@ -3613,6 +3896,7 @@ static bool takes_inline_jump(OpCode op) {
         case OP_EQI_TEST: case OP_NEQI_TEST: case OP_LTI_TEST: case OP_LEI_TEST:
         case OP_GTI_TEST: case OP_GEI_TEST: case OP_MODI_EQI_TEST: case OP_MODI_NEQI_TEST:
         case OP_ADD_GT_TEST: case OP_ADD_GE_TEST: case OP_SUB_GT_TEST: case OP_SUB_GE_TEST:
+        case OP_EQ_TEST: case OP_NEQ_TEST: case OP_LT_TEST: case OP_LE_TEST:
         case OP_TESTSET:
             return true;
         default:
@@ -3629,6 +3913,7 @@ static bool branch_reaches(Chunk *chunk, int start, int end) {
         Instruction inst = chunk->code[i];
         switch (GET_OPCODE(inst)) {
             case OP_TESTJMP:
+            case OP_TRUEJMP:
             case OP_TESTERRJMP:
                 if (i + 1 + GET_AsBx_sBx(inst) == end) return true;
                 break;
@@ -3716,9 +4001,9 @@ static void compile_loop(ASTNode *node) {
     current->break_capacity = 0;
 
     /* A while loop leaves when its condition is false. */
-    JumpPatch exit_jump = {-1, false};
+    JumpList exits = {0};
     if (node->as.loop_stmt.condition) {
-        exit_jump = compile_condition_jump(node->as.loop_stmt.condition, node->line);
+        compile_branch(node->as.loop_stmt.condition, false, &exits, node->line);
     }
 
     begin_scope();
@@ -3727,7 +4012,7 @@ static void compile_loop(ASTNode *node) {
 
     emit_loop_back(current->loop_start, node->line);
 
-    if (exit_jump.offset >= 0) patch_condition_jump(exit_jump);
+    patch_jumps(&exits);
 
     /* Patch breaks */
     for (int i = 0; i < current->break_count; i++) {
@@ -3943,23 +4228,26 @@ static void compile_return(ASTNode *node) {
         mg_diag_hint("Return an array or dict that holds the values instead.");
         return;
     }
+    ASTNode **values = node->as.return_stmt.values.nodes;
+    int first;
     if (count == 0) {
-        int reg = alloc_reg();
-        emit_scope_exit_cleanup(-1, node->line);
-        emit(ENCODE_ABC(OP_RETURN, reg, 0, 0), node->line);
+        first = alloc_reg();
+    } else if (count == 1 && pending_defer_before(current->defer_count) < 0) {
+        first = compile_node(values[0]);
     } else {
-        int first = compile_node(node->as.return_stmt.values.nodes[0]);
-        for (int i = 1; i < count; i++) {
-            int r = compile_node(node->as.return_stmt.values.nodes[i]);
-            int expected = first + i;
-            while (current->next_reg <= expected) alloc_reg();
-            if (r != expected) {
-                emit(ENCODE_ABC(OP_MOVE, expected, r, 0), node->line);
-            }
+        /* The values go side by side into registers of their own. They are
+           copies, so a deferred call that runs before the function returns
+           cannot change them. */
+        first = current->next_reg;
+        for (int i = 0; i < count; i++) alloc_reg();
+        if (first + count > MAX_REGISTERS) return;
+        for (int i = 0; i < count; i++) {
+            compile_node_to(values[i], first + i);
+            current->next_reg = first + count;
         }
-        emit_scope_exit_cleanup(-1, node->line);
-        emit(ENCODE_ABC(OP_RETURN, first, count, 0), node->line);
     }
+    leave_scopes(-1, node->line, false);
+    emit(ENCODE_ABC(OP_RETURN, first, count, 0), node->line);
 }
 
 /* ========================================================================
@@ -4206,11 +4494,9 @@ static void resolve_enum_members(ASTNode *node) {
             resolve_enum_members(node->as.multi_assign.values);
             break;
         case NODE_IF:
-            resolve_enum_members(node->as.if_stmt.condition);
             /* An elseif's condition is compiled with this statement. */
-            if (node->as.if_stmt.else_branch &&
-                node->as.if_stmt.else_branch->type == NODE_IF) {
-                resolve_enum_members(node->as.if_stmt.else_branch);
+            for (; node && node->type == NODE_IF; node = node->as.if_stmt.else_branch) {
+                resolve_enum_members(node->as.if_stmt.condition);
             }
             break;
         case NODE_LOOP:
@@ -4270,17 +4556,8 @@ static int compile_try_block(ASTNode *node) {
     emit(ENCODE_ABC(OP_LOADNIL, result_reg, 0, 0), node->line);
     emit(ENCODE_ABC(OP_LOADNIL, err_reg, 0, 0), node->line);
 
-    int outer_handler = current->error_handler_reg;
-    int outer_handler_depth = current->error_handler_depth;
-    int *outer_jumps = current->error_jumps;
-    int outer_jump_count = current->error_jump_count;
-    int outer_jump_capacity = current->error_jump_capacity;
-
-    current->error_handler_reg = err_reg;
-    current->error_handler_depth = current->scope_depth;
-    current->error_jumps = NULL;
-    current->error_jump_count = 0;
-    current->error_jump_capacity = 0;
+    ErrorHandler handler;
+    begin_error_handler(&handler, err_reg);
 
     begin_scope();
     compile_block_to_value(node->as.try_block.body, result_reg, node->line);
@@ -4289,18 +4566,8 @@ static int compile_try_block(ASTNode *node) {
     emit(ENCODE_ABC(OP_LOADNIL, err_reg, 0, 0), node->line);
     int done_jump = emit_jump(OP_JMP, node->line);
 
-    for (int i = 0; i < current->error_jump_count; i++) {
-        patch_jump(current->error_jumps[i]);
-    }
-    free(current->error_jumps);
-
+    end_error_handler(&handler, node->line);
     emit(ENCODE_ABC(OP_LOADNIL, result_reg, 0, 0), node->line);
-
-    current->error_handler_reg = outer_handler;
-    current->error_handler_depth = outer_handler_depth;
-    current->error_jumps = outer_jumps;
-    current->error_jump_count = outer_jump_count;
-    current->error_jump_capacity = outer_jump_capacity;
 
     patch_jump(done_jump);
     return result_reg;
@@ -4309,17 +4576,8 @@ static int compile_try_block(ASTNode *node) {
 static void compile_try_catch(ASTNode *node) {
     int err_reg = alloc_reg();
 
-    int outer_handler = current->error_handler_reg;
-    int outer_handler_depth = current->error_handler_depth;
-    int *outer_jumps = current->error_jumps;
-    int outer_jump_count = current->error_jump_count;
-    int outer_jump_capacity = current->error_jump_capacity;
-
-    current->error_handler_reg = err_reg;
-    current->error_handler_depth = current->scope_depth;
-    current->error_jumps = NULL;
-    current->error_jump_count = 0;
-    current->error_jump_capacity = 0;
+    ErrorHandler handler;
+    begin_error_handler(&handler, err_reg);
 
     begin_scope();
     compile_block(node->as.try_catch.body);
@@ -4327,16 +4585,7 @@ static void compile_try_catch(ASTNode *node) {
 
     int done_jump = emit_jump(OP_JMP, node->line);
 
-    for (int i = 0; i < current->error_jump_count; i++) {
-        patch_jump(current->error_jumps[i]);
-    }
-    free(current->error_jumps);
-
-    current->error_handler_reg = outer_handler;
-    current->error_handler_depth = outer_handler_depth;
-    current->error_jumps = outer_jumps;
-    current->error_jump_count = outer_jump_count;
-    current->error_jump_capacity = outer_jump_capacity;
+    end_error_handler(&handler, node->line);
 
     begin_scope();
     Local *caught = add_local(node->as.try_catch.err_name, err_reg, true);
@@ -4347,6 +4596,51 @@ static void compile_try_catch(ASTNode *node) {
     patch_jump(done_jump);
 }
 
+/* Whether a `?` in an expression can send its error out of it. One inside a
+   function or a try of its own does not. */
+static bool has_failing_try(ASTNode *node) {
+    if (!node) return false;
+    switch (node->type) {
+        case NODE_TRY:
+            return true;
+        case NODE_UNARY:
+            return has_failing_try(node->as.unary.operand);
+        case NODE_BINARY:
+            return has_failing_try(node->as.binary.left) ||
+                   has_failing_try(node->as.binary.right);
+        case NODE_LOGICAL:
+            return has_failing_try(node->as.logical.left) ||
+                   has_failing_try(node->as.logical.right);
+        case NODE_CALL:
+            for (int i = 0; i < node->as.call.args.count; i++) {
+                if (has_failing_try(node->as.call.args.nodes[i])) return true;
+            }
+            return has_failing_try(node->as.call.callee);
+        case NODE_INDEX:
+            return has_failing_try(node->as.index_expr.object) ||
+                   has_failing_try(node->as.index_expr.index);
+        case NODE_FIELD_GET:
+            return has_failing_try(node->as.field_get.object);
+        case NODE_ARRAY_LITERAL:
+            for (int i = 0; i < node->as.array_literal.items.count; i++) {
+                if (has_failing_try(node->as.array_literal.items.nodes[i])) return true;
+            }
+            return false;
+        case NODE_DICT_LITERAL:
+            for (int i = 0; i < node->as.dict_literal.entries.count; i++) {
+                if (has_failing_try(node->as.dict_literal.entries.pairs[i].value)) return true;
+            }
+            return false;
+        case NODE_STRUCT_LITERAL:
+            for (int i = 0; i < node->as.struct_literal.fields.count; i++) {
+                if (has_failing_try(node->as.struct_literal.fields.pairs[i].value)) return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
 static void compile_defer(ASTNode *node) {
     /* Store the deferred call expression for emission at scope exit */
     if (current->defer_count >= current->defer_capacity) {
@@ -4354,9 +4648,12 @@ static void compile_defer(ASTNode *node) {
         current->defers = mg_xrealloc(current->defers,
             sizeof(DeferEntry) * current->defer_capacity);
     }
-    current->defers[current->defer_count].expr = node->as.defer_stmt.call;
-    current->defers[current->defer_count].depth = current->scope_depth;
-    current->defer_count++;
+    current->defers[current->defer_count++] = (DeferEntry){
+        node->as.defer_stmt.call,
+        current->scope_depth,
+        current->local_count,
+        has_failing_try(node->as.defer_stmt.call)
+    };
 }
 
 static void compile_fn_decl(ASTNode *node) {
@@ -4625,6 +4922,256 @@ static void bind_import_alias(Token *alias, bool is_global, int alias_reg,
     }
 }
 
+/* An import without `as` is named after the file: "a/b.mg" is b. */
+static MG_NOINLINE bool name_import_after_file(Token *path, Token *alias) {
+    const char *start = path->start + 1;
+    const char *end = path->start + path->length - 1;
+    for (const char *p = start; p < end; p++) {
+        if (*p == '/') start = p + 1;
+    }
+    const char *dot = end;
+    for (const char *p = start; p < end; p++) {
+        if (*p == '.') dot = p;
+    }
+    int length = (int)(dot - start);
+    char *name = (char *)mg_xmalloc((size_t)length + 1);
+    memcpy(name, start, (size_t)length);
+    name[length] = '\0';
+    if (!compiler_own_string(name)) {
+        free(name);
+        error_at(path, "Out of memory creating import alias.");
+        return false;
+    }
+    *alias = (Token){TOKEN_IDENTIFIER, name, length, path->line};
+    return true;
+}
+
+/* Whether two source names are the same file. An imported file has its full
+   path; the main script has the name the host gave it. */
+static bool same_source(const char *name, const char *resolved) {
+    if (strcmp(name, resolved) == 0) return true;
+    char full[4096];
+    size_t length = strlen(name);
+    if (length >= sizeof(full)) return false;
+    memcpy(full, name, length + 1);
+    canonicalize_import_path(full, (int)sizeof(full));
+#ifdef _WIN32
+    return _stricmp(full, resolved) == 0;
+#else
+    return strcmp(full, resolved) == 0;
+#endif
+}
+
+/* Importing a file that is still being compiled would never end, and each
+   import inside an import takes C stack. Reports either and returns false. */
+static MG_NOINLINE bool import_can_nest(Token *path, const char *resolved) {
+    const char *chain[4];    /* the importing file, the one importing it, ... */
+    int between = 0;
+    int depth = 0;
+    const MgDiagSource *first = NULL;
+    for (const MgDiagSource *file = mg_diag_innermost(); file; file = file->outer) {
+        if (!first) {
+            if (between < 4) chain[between] = file->file;
+            if (same_source(file->file, resolved)) first = file;
+            else between++;
+        }
+        depth++;
+    }
+    if (first) {
+        if (between == 0) {
+            error_at(path, "This file imports itself.");
+            mg_diag_hint("Remove the import. A file can use its own names directly.");
+            return false;
+        }
+        error_at(path, "These imports go in a circle.");
+        char text[1024];
+        int used = snprintf(text, sizeof(text), "%s", mg_display_path(chain[between < 4 ? between : 3]));
+        if (between < 4) {
+            for (int i = between - 1; i >= -1 && used > 0 && used < (int)sizeof(text); i--) {
+                used += snprintf(text + used, sizeof(text) - (size_t)used, "%simports %s",
+                                 i == between - 1 ? " " : ", which ",
+                                 mg_display_path(i >= 0 ? chain[i] : resolved));
+            }
+            for (char *p = text; *p; p++) {
+                if (*p == '\\') *p = '/';
+            }
+            mg_diag_label("%s", text);
+        } else {
+            mg_diag_label("leads back here through %d files", between);
+        }
+        mg_diag_hint("Move what the files share into another file that they all import.");
+        return false;
+    }
+    if (depth > MG_MAX_NESTING) {
+        char message[96];
+        snprintf(message, sizeof(message), "Imports are nested more than %d files deep.",
+                 MG_MAX_NESTING);
+        error_at(path, message);
+        return false;
+    }
+    return true;
+}
+
+/* Finds and reads the file of an import. Returns its full path, which the
+   compiler owns, or NULL after reporting an error. */
+static MG_NOINLINE char *find_import(Token *path, char **source) {
+    char resolved[4096];
+    if (!read_import_file(path, resolved, (int)sizeof(resolved), source)) return NULL;
+    if (!import_can_nest(path, resolved)) {
+        free(*source);
+        return NULL;
+    }
+    size_t length = strlen(resolved);
+    char *copy = (char *)mg_xmalloc(length + 1);
+    memcpy(copy, resolved, length + 1);
+    if (!compiler_own_string(copy)) {
+        free(copy);
+        free(*source);
+        error_at(path, "Out of memory importing a module.");
+        return NULL;
+    }
+    return copy;
+}
+
+/* import "path" [as alias]
+   Compiles the module now, and loads or caches the dict it returns at run
+   time. */
+static MG_NOINLINE void compile_import(ASTNode *node) {
+    int saved_reg = current->next_reg;
+    Token *path = &node->as.import_stmt.path;
+    Token alias_token;
+    if (node->as.import_stmt.has_alias) {
+        alias_token = node->as.import_stmt.alias;
+    } else if (!name_import_after_file(path, &alias_token)) {
+        return;
+    }
+    Token *alias = &alias_token;
+    bool alias_is_global = false;
+    int alias_reg = reserve_import_alias(alias, &alias_is_global);
+
+    char *source = NULL;
+    char *resolved_path = find_import(path, &source);
+    if (!resolved_path) return;
+
+    int cache_k = string_constant(current->vm, "@modules", 8);
+    int cache_reg = alloc_reg();
+    emit(ENCODE_ABx(OP_GETGLOBAL, cache_reg, cache_k), node->line);
+
+    int path_k = string_constant(current->vm, resolved_path, (int)strlen(resolved_path));
+    int path_reg = alloc_reg();
+    emit(ENCODE_ABx(OP_LOADK, path_reg, path_k), node->line);
+
+    int result_reg = alloc_reg();
+    emit(ENCODE_ABC(OP_GETINDEX, result_reg, cache_reg, path_reg), node->line);
+    int cache_miss_jump = emit_test_jump(result_reg, node->line);
+    int cache_hit_done_jump = emit_jump(OP_JMP, node->line);
+    patch_test_jump(cache_miss_jump);
+
+    int len = (int)strlen(resolved_path);
+    bool is_header = (len > 2 && resolved_path[len - 2] == '.' && resolved_path[len - 1] == 'h');
+
+    if (is_header) {
+        emit(ENCODE_ABC(OP_NEWDICT, result_reg, 0, 0), node->line);
+
+        char *p = source;
+        while (*p) {
+            while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
+            if (!*p) break;
+            if (strncmp(p, "double ", 7) == 0) {
+                p += 7;
+                while (*p == ' ') p++;
+                char *name_start = p;
+                while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_') p++;
+                int name_len = p - name_start;
+                if (name_len > 0) {
+                    while (*p == ' ') p++;
+                    if (*p == '(') {
+                        p++;
+                        int arity = 0;
+                        while (*p && *p != ')') {
+                            if (strncmp(p, "double", 6) == 0) {
+                                arity++;
+                                p += 6;
+                            } else {
+                                p++;
+                            }
+                        }
+                        /* Call __ffi_bind */
+                        int bind_k = string_constant(current->vm, "__ffi_bind", 10);
+                        int bind_reg = alloc_reg();
+                        emit(ENCODE_ABx(OP_GETGLOBAL, bind_reg, bind_k), node->line);
+
+                        int name_k = string_constant(current->vm, name_start, name_len);
+                        int arg1_reg = alloc_reg();
+                        emit(ENCODE_ABx(OP_LOADK, arg1_reg, name_k), node->line);
+
+                        int arity_k = make_constant(NUMBER_VAL(arity));
+                        int arg2_reg = alloc_reg();
+                        emit(ENCODE_ABx(OP_LOADK, arg2_reg, arity_k), node->line);
+
+                        /* __ffi_bind is native arity 2 */
+                        emit(ENCODE_ABC(OP_CALL, bind_reg, 2, 2), node->line);
+
+                        /* bind_reg now holds the OBJ_FFI. Add to the module export dict. */
+                        int name_reg_dyn = alloc_reg();
+                        emit(ENCODE_ABx(OP_LOADK, name_reg_dyn, name_k), node->line);
+                        emit(ENCODE_ABC(OP_SETINDEX, result_reg, name_reg_dyn, bind_reg), node->line);
+                    }
+                }
+            } else {
+                while (*p && *p != '\n') p++;
+            }
+        }
+        emit(ENCODE_ABC(OP_SETINDEX, cache_reg, path_reg, result_reg), node->line);
+        patch_jump(cache_hit_done_jump);
+        bind_import_alias(alias, alias_is_global, alias_reg, result_reg, node->line);
+        current->next_reg = alias_is_global ? saved_reg : alias_reg + 1;
+        free(source);
+        return;
+    }
+
+    /* Parse and compile the module into an ObjFunction. Its errors
+       point into its own source. */
+    MgDiagSource module_source;
+    int errors_before = mg_diag_count();
+    mg_diag_begin(&module_source, source, resolved_path);
+    bool mod_error = false;
+    ASTNode *mod_ast = parse(source, &mod_error);
+    ObjFunction *mod_fn = NULL;
+    if (!mod_error && mg_typecheck_ast(mod_ast, false)) {
+        optimize_ast(mod_ast);
+        Compiler *saved_compiler = current;
+        ASTNode *saved_focus = focus_node;
+        current = NULL;
+        focus_node = NULL;
+        mod_fn = compile_with_options(saved_compiler->vm, mod_ast, true,
+                                      resolved_path, (int)strlen(resolved_path));
+        current = saved_compiler;
+        focus_node = saved_focus;
+    }
+    mg_diag_end(&module_source);
+    ast_free(mod_ast);
+    free(source);
+    if (!mod_fn) {
+        module_error(path, errors_before);
+        return;
+    }
+
+    /* Emit: create closure from the compiled module function */
+    int mod_k = make_constant(OBJ_VAL(mod_fn));
+    int closure_reg = alloc_reg();
+    emit(ENCODE_ABx(OP_CLOSURE, closure_reg, mod_k), node->line);
+
+    /* Emit: call the module closure (no args, 1 result) */
+    emit(ENCODE_ABC(OP_MOVE, result_reg, closure_reg, 0), node->line);
+    emit(ENCODE_ABC(OP_CALL, result_reg, 0, 2), node->line);
+    emit(ENCODE_ABC(OP_SETINDEX, cache_reg, path_reg, result_reg), node->line);
+
+    patch_jump(cache_hit_done_jump);
+    bind_import_alias(alias, alias_is_global, alias_reg, result_reg, node->line);
+    current->next_reg = alias_is_global ? saved_reg : alias_reg + 1;
+}
+
 /* ========================================================================
  * compile_stmt / compile_block / compile entry point
  * ======================================================================== */
@@ -4637,8 +5184,23 @@ static void compile_stmt(ASTNode *node) {
     focus_node = saved_focus;
 }
 
+/* Whether a statement declares a name, which keeps its register. */
+static bool is_declaration(ASTNode *node) {
+    switch (node->type) {
+        case NODE_LET:
+        case NODE_CONST:
+        case NODE_FN_DECL:
+        case NODE_STRUCT_DECL:
+        case NODE_ENUM_DECL:
+        case NODE_IMPORT:
+        case NODE_EXPORT:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void compile_stmt_body(ASTNode *node) {
-    /* Temporaries a statement allocates are freed when it ends */
     int saved_reg = current->next_reg;
     resolve_enum_members(node);
 
@@ -4656,8 +5218,6 @@ static void compile_stmt_body(ASTNode *node) {
             } else {
                 compile_node(node->as.expr_stmt.expr);
             }
-            /* Reclaim temp registers used by expression statement */
-            current->next_reg = saved_reg;
             break;
         case NODE_LET:
         case NODE_CONST:
@@ -4710,7 +5270,7 @@ static void compile_stmt_body(ASTNode *node) {
                                  "after the call.");
                 }
             } else {
-                emit_scope_exit_cleanup(current->loop_scope_depth, node->line);
+                leave_scopes(current->loop_scope_depth, node->line, false);
                 int jump = emit_jump(OP_JMP, node->line);
                 add_break_jump(jump);
             }
@@ -4723,10 +5283,10 @@ static void compile_stmt_body(ASTNode *node) {
                                  "instead.");
                 }
             } else if (current->continue_forward) {
-                emit_scope_exit_cleanup(current->loop_scope_depth, node->line);
+                leave_scopes(current->loop_scope_depth, node->line, false);
                 add_continue_jump(emit_jump(OP_JMP, node->line));
             } else {
-                emit_scope_exit_cleanup(current->loop_scope_depth, node->line);
+                leave_scopes(current->loop_scope_depth, node->line, false);
                 int loop_offset = current_chunk()->count - current->loop_start + 1;
                 emit(ENCODE_sBx(OP_LOOP, loop_offset), node->line);
             }
@@ -4736,167 +5296,9 @@ static void compile_stmt_body(ASTNode *node) {
             compile_block(node);
             end_scope(node->line);
             break;
-        case NODE_IMPORT: {
-            /* import "path" [as alias]
-               Compile the module now, but load/cache its returned export object at runtime. */
-            Token *path = &node->as.import_stmt.path;
-            Token alias_token;
-
-            if (node->as.import_stmt.has_alias) {
-                alias_token = node->as.import_stmt.alias;
-            } else {
-                char mod_path_raw[1024];
-                snprintf(mod_path_raw, sizeof(mod_path_raw), "%.*s", path->length - 2, path->start + 1);
-                char *last_slash = strrchr(mod_path_raw, '/');
-                char *alias_start = last_slash ? last_slash + 1 : mod_path_raw;
-                int alias_len = (int)strlen(alias_start);
-                char *dot = strrchr(alias_start, '.');
-                if (dot) alias_len = (int)(dot - alias_start);
-                char *alias_buf = (char *)malloc(alias_len + 1);
-                if (!alias_buf) {
-                    error_at(path, "Out of memory creating import alias.");
-                    break;
-                }
-                memcpy(alias_buf, alias_start, alias_len);
-                alias_buf[alias_len] = '\0';
-                if (!compiler_own_string(alias_buf)) {
-                    free(alias_buf);
-                    error_at(path, "Out of memory creating import alias.");
-                    break;
-                }
-                alias_token.start = alias_buf;
-                alias_token.length = alias_len;
-                alias_token.line = path->line;
-            }
-            Token *alias = &alias_token;
-            bool alias_is_global = false;
-            int alias_reg = reserve_import_alias(alias, &alias_is_global);
-
-            char resolved_path[4096];
-            char *source = NULL;
-            if (!read_import_file(path, resolved_path, (int)sizeof(resolved_path), &source)) {
-                break;
-            }
-
-            int cache_k = string_constant(current->vm, "@modules", 8);
-            int cache_reg = alloc_reg();
-            emit(ENCODE_ABx(OP_GETGLOBAL, cache_reg, cache_k), node->line);
-
-            int path_k = string_constant(current->vm, resolved_path, (int)strlen(resolved_path));
-            int path_reg = alloc_reg();
-            emit(ENCODE_ABx(OP_LOADK, path_reg, path_k), node->line);
-
-            int result_reg = alloc_reg();
-            emit(ENCODE_ABC(OP_GETINDEX, result_reg, cache_reg, path_reg), node->line);
-            int cache_miss_jump = emit_test_jump(result_reg, node->line);
-            int cache_hit_done_jump = emit_jump(OP_JMP, node->line);
-            patch_test_jump(cache_miss_jump);
-
-            int len = (int)strlen(resolved_path);
-            bool is_header = (len > 2 && resolved_path[len - 2] == '.' && resolved_path[len - 1] == 'h');
-
-            if (is_header) {
-                emit(ENCODE_ABC(OP_NEWDICT, result_reg, 0, 0), node->line);
-
-                char *p = source;
-                while (*p) {
-                    while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
-                    if (!*p) break;
-                    if (strncmp(p, "double ", 7) == 0) {
-                        p += 7;
-                        while (*p == ' ') p++;
-                        char *name_start = p;
-                        while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_') p++;
-                        int name_len = p - name_start;
-                        if (name_len > 0) {
-                            while (*p == ' ') p++;
-                            if (*p == '(') {
-                                p++;
-                                int arity = 0;
-                                while (*p && *p != ')') {
-                                    if (strncmp(p, "double", 6) == 0) {
-                                        arity++;
-                                        p += 6;
-                                    } else {
-                                        p++;
-                                    }
-                                }
-                                /* Call __ffi_bind */
-                                int bind_k = string_constant(current->vm, "__ffi_bind", 10);
-                                int bind_reg = alloc_reg();
-                                emit(ENCODE_ABx(OP_GETGLOBAL, bind_reg, bind_k), node->line);
-
-                                int name_k = string_constant(current->vm, name_start, name_len);
-                                int arg1_reg = alloc_reg();
-                                emit(ENCODE_ABx(OP_LOADK, arg1_reg, name_k), node->line);
-
-                                int arity_k = make_constant(NUMBER_VAL(arity));
-                                int arg2_reg = alloc_reg();
-                                emit(ENCODE_ABx(OP_LOADK, arg2_reg, arity_k), node->line);
-
-                                /* __ffi_bind is native arity 2 */
-                                emit(ENCODE_ABC(OP_CALL, bind_reg, 2, 2), node->line);
-
-                                /* bind_reg now holds the OBJ_FFI. Add to the module export dict. */
-                                int name_reg_dyn = alloc_reg();
-                                emit(ENCODE_ABx(OP_LOADK, name_reg_dyn, name_k), node->line);
-                                emit(ENCODE_ABC(OP_SETINDEX, result_reg, name_reg_dyn, bind_reg), node->line);
-                            }
-                        }
-                    } else {
-                        while (*p && *p != '\n') p++;
-                    }
-                }
-                emit(ENCODE_ABC(OP_SETINDEX, cache_reg, path_reg, result_reg), node->line);
-                patch_jump(cache_hit_done_jump);
-                bind_import_alias(alias, alias_is_global, alias_reg, result_reg, node->line);
-                current->next_reg = alias_is_global ? saved_reg : alias_reg + 1;
-                free(source);
-                break;
-            }
-
-            /* Parse and compile the module into an ObjFunction. Its errors
-               point into its own source. */
-            MgDiagSource module_source;
-            int errors_before = mg_diag_count();
-            mg_diag_begin(&module_source, source, resolved_path);
-            bool mod_error = false;
-            ASTNode *mod_ast = parse(source, &mod_error);
-            ObjFunction *mod_fn = NULL;
-            if (!mod_error && mg_typecheck_ast(mod_ast, false)) {
-                optimize_ast(mod_ast);
-                Compiler *saved_compiler = current;
-                ASTNode *saved_focus = focus_node;
-                current = NULL;
-                focus_node = NULL;
-                mod_fn = compile_with_options(saved_compiler->vm, mod_ast, true,
-                                              resolved_path, (int)strlen(resolved_path));
-                current = saved_compiler;
-                focus_node = saved_focus;
-            }
-            mg_diag_end(&module_source);
-            ast_free(mod_ast);
-            free(source);
-            if (!mod_fn) {
-                module_error(path, errors_before);
-                break;
-            }
-
-            /* Emit: create closure from the compiled module function */
-            int mod_k = make_constant(OBJ_VAL(mod_fn));
-            int closure_reg = alloc_reg();
-            emit(ENCODE_ABx(OP_CLOSURE, closure_reg, mod_k), node->line);
-
-            /* Emit: call the module closure (no args, 1 result) */
-            emit(ENCODE_ABC(OP_MOVE, result_reg, closure_reg, 0), node->line);
-            emit(ENCODE_ABC(OP_CALL, result_reg, 0, 2), node->line);
-            emit(ENCODE_ABC(OP_SETINDEX, cache_reg, path_reg, result_reg), node->line);
-
-            patch_jump(cache_hit_done_jump);
-            bind_import_alias(alias, alias_is_global, alias_reg, result_reg, node->line);
-            current->next_reg = alias_is_global ? saved_reg : alias_reg + 1;
+        case NODE_IMPORT:
+            compile_import(node);
             break;
-        }
         case NODE_EXPORT: {
             /* export <declaration>
                Module chunks keep exports in a hidden register and return it. */
@@ -4908,6 +5310,7 @@ static void compile_stmt_body(ASTNode *node) {
 
             ASTNode *decl = node->as.export_stmt.declaration;
             compile_stmt(decl);
+            int declared_next = current->next_reg;
 
             /* Get the name of what was exported */
             Token *name = NULL;
@@ -4934,6 +5337,7 @@ static void compile_stmt_body(ASTNode *node) {
                 emit(ENCODE_ABx(OP_LOADK, name_reg, val_k), node->line);
                 emit(ENCODE_ABC(OP_SETINDEX, current->module_exports_reg, name_reg, val_reg), node->line);
             }
+            current->next_reg = declared_next;
             break;
         }
         case NODE_EXTERN_DECL:
@@ -4948,6 +5352,9 @@ static void compile_stmt_body(ASTNode *node) {
             compile_node(node);
             break;
     }
+
+    /* A statement's temporaries are free again when it ends. */
+    if (!is_declaration(node)) current->next_reg = saved_reg;
 }
 
 static void compile_block(ASTNode *node) {
@@ -4965,15 +5372,14 @@ static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
                                          bool module_mode,
                                          const char *name,
                                          int name_len) {
-    Compiler compiler;
     Token script_name;
     if (name && name_len > 0) {
         script_name = (Token){TOKEN_IDENTIFIER, name, name_len, 0};
     } else {
         script_name = (Token){TOKEN_IDENTIFIER, "<script>", 8, 0};
     }
-    compiler_init(&compiler, vm, FUNC_SCRIPT, &script_name);
-    compiler.module_mode = module_mode;
+    Compiler *compiler = new_compiler(vm, FUNC_SCRIPT, &script_name);
+    compiler->module_mode = module_mode;
 
     /* Known globals: the built-ins and whatever the VM already defines, such
        as host natives */
@@ -4982,57 +5388,44 @@ static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
 
     if (module_mode) {
         Token exports_token = {TOKEN_IDENTIFIER, "", 0, 0};
-        compiler.module_exports_reg = alloc_reg();
-        add_local(exports_token, compiler.module_exports_reg, true);
-        emit(ENCODE_ABC(OP_NEWDICT, compiler.module_exports_reg, 0, 0), 0);
+        compiler->module_exports_reg = alloc_reg();
+        add_local(exports_token, compiler->module_exports_reg, true);
+        emit(ENCODE_ABC(OP_NEWDICT, compiler->module_exports_reg, 0, 0), 0);
     }
 
     /* Collect the file's struct declarations for typed field access. */
     if (ast && ast->type == NODE_BLOCK && ast->as.block.stmts.count > 0) {
-        compiler.struct_decls = (ASTNode **)malloc(sizeof(ASTNode *) *
-                                                   (size_t)ast->as.block.stmts.count);
-        for (int i = 0; compiler.struct_decls && i < ast->as.block.stmts.count; i++) {
+        compiler->struct_decls = (ASTNode **)mg_xmalloc(sizeof(ASTNode *) *
+                                                        (size_t)ast->as.block.stmts.count);
+        for (int i = 0; i < ast->as.block.stmts.count; i++) {
             ASTNode *stmt = ast->as.block.stmts.nodes[i];
             if (stmt->type == NODE_EXPORT) stmt = stmt->as.export_stmt.declaration;
             if (stmt && stmt->type == NODE_STRUCT_DECL) {
-                compiler.struct_decls[compiler.struct_decl_count++] = stmt;
+                compiler->struct_decls[compiler->struct_decl_count++] = stmt;
             }
         }
     }
 
     /* Compile top-level block */
     compile_block(ast);
-
-    /* Execute top-level defers in LIFO order before exit */
-    for (int i = compiler.defer_count - 1; i >= 0; i--) {
-        compile_node(compiler.defers[i].expr);
-    }
-    compiler.defer_count = 0;
+    if (compiler->defer_count > 0) leave_scopes(-1, 0, false);
 
     if (module_mode) {
-        emit(ENCODE_ABC(OP_RETURN, compiler.module_exports_reg, 1, 0), 0);
+        emit(ENCODE_ABC(OP_RETURN, compiler->module_exports_reg, 1, 0), 0);
     } else {
         /* Implicit return null at the end of the script */
         int nil_reg = alloc_reg();
         emit(ENCODE_ABC(OP_RETURN, nil_reg, 0, 0), 0);
     }
 
-    ObjFunction *fn = compiler.function;
-    fn->reg_count = compiler.max_reg;  /* actual register count for stack sizing */
-    current = compiler.enclosing;
-    free(compiler.break_jumps);
-    free(compiler.error_jumps);
-    free(compiler.defers);
-    release_compiler_globals(&compiler);
-    free(compiler.inline_candidates);
-    free(compiler.constant_index);
-    free(compiler.struct_decls);
-    free_compiler_owned_strings(&compiler);
-
-    vm_unroot_value(compiler.vm, compiler.function_root);
-    compiler.function_root = NULL;
-    if (compiler.had_error) return NULL;
-    return fn;
+    ObjFunction *fn = compiler->function;
+    fn->reg_count = compiler->max_reg;  /* actual register count for stack sizing */
+    current = compiler->enclosing;
+    release_compiler_globals(compiler);
+    vm_unroot_value(compiler->vm, compiler->function_root);
+    bool had_error = compiler->had_error;
+    free_compiler(compiler);
+    return had_error ? NULL : fn;
 }
 
 ObjFunction *compile(VM *vm, ASTNode *ast) {
@@ -5069,69 +5462,11 @@ static ASTNode *fold_node(ASTNode *node) {
             }
             break;
         }
-        case NODE_BINARY: {
+        case NODE_BINARY:
             node->as.binary.left = fold_node(node->as.binary.left);
             node->as.binary.right = fold_node(node->as.binary.right);
-            ASTNode *l = node->as.binary.left;
-            ASTNode *r = node->as.binary.right;
-
-            /* Fold number op number */
-            if (l->type == NODE_NUMBER && r->type == NODE_NUMBER) {
-                double a = l->as.number.value;
-                double b = r->as.number.value;
-                double result = 0;
-                bool is_bool = false;
-                bool bool_result = false;
-
-                switch (node->as.binary.op) {
-                    case TOKEN_PLUS:          result = a + b; break;
-                    case TOKEN_MINUS:         result = a - b; break;
-                    case TOKEN_STAR:          result = a * b; break;
-                    case TOKEN_SLASH:
-                        if (b == 0) goto no_fold;
-                        result = a / b;
-                        break;
-                    case TOKEN_PERCENT:
-                        if (b == 0) goto no_fold;
-                        result = fmod(a, b);
-                        break;
-                    case TOKEN_EQUAL_EQUAL:   is_bool = true; bool_result = (a == b); break;
-                    case TOKEN_BANG_EQUAL:     is_bool = true; bool_result = (a != b); break;
-                    case TOKEN_LESS:           is_bool = true; bool_result = (a < b); break;
-                    case TOKEN_LESS_EQUAL:     is_bool = true; bool_result = (a <= b); break;
-                    case TOKEN_GREATER:        is_bool = true; bool_result = (a > b); break;
-                    case TOKEN_GREATER_EQUAL:  is_bool = true; bool_result = (a >= b); break;
-                    default: goto no_fold;
-                }
-
-                ast_free(l);
-                ast_free(r);
-                if (is_bool) {
-                    node->type = NODE_BOOL;
-                    node->as.boolean.value = bool_result;
-                } else {
-                    node->type = NODE_NUMBER;
-                    node->as.number.value = result;
-                }
-            }
-            /* Fold string + string */
-            else if (l->type == NODE_STRING && r->type == NODE_STRING &&
-                     node->as.binary.op == TOKEN_PLUS) {
-                int new_len = l->as.string.length + r->as.string.length;
-                char *new_str = (char *)mg_xmalloc(new_len + 1);
-                memcpy(new_str, l->as.string.value, l->as.string.length);
-                memcpy(new_str + l->as.string.length, r->as.string.value, r->as.string.length);
-                new_str[new_len] = '\0';
-
-                ast_free(l);
-                ast_free(r);
-                node->type = NODE_STRING;
-                node->as.string.value = new_str;
-                node->as.string.length = new_len;
-            }
-            no_fold:
+            ast_fold_literals(node);
             break;
-        }
         case NODE_LOGICAL: {
             node->as.logical.left = fold_node(node->as.logical.left);
             node->as.logical.right = fold_node(node->as.logical.right);
@@ -5180,9 +5515,16 @@ static ASTNode *fold_node(ASTNode *node) {
             node->as.var_decl.initializer = fold_node(node->as.var_decl.initializer);
             break;
         case NODE_IF:
-            node->as.if_stmt.condition = fold_node(node->as.if_stmt.condition);
-            node->as.if_stmt.then_branch = fold_node(node->as.if_stmt.then_branch);
-            node->as.if_stmt.else_branch = fold_node(node->as.if_stmt.else_branch);
+            for (ASTNode *part = node;;) {
+                part->as.if_stmt.condition = fold_node(part->as.if_stmt.condition);
+                part->as.if_stmt.then_branch = fold_node(part->as.if_stmt.then_branch);
+                ASTNode *rest = part->as.if_stmt.else_branch;
+                if (!rest || rest->type != NODE_IF) {
+                    part->as.if_stmt.else_branch = fold_node(rest);
+                    break;
+                }
+                part = rest;
+            }
             break;
         case NODE_LOOP:
             node->as.loop_stmt.condition = fold_node(node->as.loop_stmt.condition);
@@ -5284,7 +5626,8 @@ static void print_trailing_word(Chunk *chunk, OpCode op, int word_offset, int in
         print_constant(chunk, GET_Bx(word));
     } else if (op == OP_CLOSURE) {
         printf(GET_OPCODE(word) ? "capture R[%d]" : "capture upvalue %d", GET_A(word));
-    } else if (op == OP_GETFIELD_IDX || op == OP_SETFIELD_IDX) {
+    } else if (op == OP_GETFIELD_IDX || op == OP_SETFIELD_IDX ||
+               op == OP_UPDATEFIELD_IDX) {
         printf("guard ");
         print_constant(chunk, GET_Bx(word));
     } else if (op == OP_GETFIELD_W || op == OP_SETFIELD_W) {
@@ -5330,6 +5673,7 @@ int disassemble_instruction(Chunk *chunk, int offset) {
         case OP_FORPREP_STEP:
         case OP_FORLOOP_STEP:
         case OP_TESTJMP:
+        case OP_TRUEJMP:
         case OP_TESTERRJMP:
             printf("A=%d sBx=%d -> %04d", GET_AsBx_A(inst), GET_AsBx_sBx(inst),
                    offset + 1 + GET_AsBx_sBx(inst));

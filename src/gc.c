@@ -78,20 +78,10 @@ static void mark_table(VM *vm, Table *table) {
     }
 }
 
-static void table_remove_unmarked_strings(Table *table, bool minor) {
-    for (int i = 0; i < table->capacity; i++) {
-        TableEntry *entry = &table->entries[i];
-        if (entry->key == NULL || entry->key == TOMBSTONE_KEY) continue;
-        Obj *string = (Obj *)entry->key;
-        bool collectable = !minor || (!string->is_old && string->gc_age != 0);
-        if (collectable && !string->is_marked) {
-            table_delete(table, entry->key);
-        }
-    }
-}
-
-/* The int-to-string cache is weak like the string table, so it never keeps
-   memory alive: entries whose strings this collection frees are dropped. */
+/* The int-to-string cache is weak, like the string table, so it never keeps
+   memory alive: entries whose strings this collection frees are dropped. The
+   string table needs no pass over its entries, since free_object takes each
+   freed string out of it. */
 static void int_str_cache_remove_unmarked(VM *vm, bool minor) {
     int kept = 0;
     for (int i = 0; i < vm->int_str_cache_used_count; i++) {
@@ -274,9 +264,16 @@ static void blacken_object(VM *vm, Obj *object) {
             }
             break;
 
-        case OBJ_UPVALUE:
-            gc_mark_value(vm, ((ObjUpvalue *)object)->closed);
+        case OBJ_UPVALUE: {
+            /* An open variable of a suspended coroutine is on a stack that is
+               not a root, and that is freed with the coroutine. So it keeps
+               the coroutine, which `closed` names until then, and a value a
+               closure stored in it since the last collection. */
+            ObjUpvalue *upvalue = (ObjUpvalue *)object;
+            gc_mark_value(vm, upvalue->closed);
+            gc_mark_value(vm, *upvalue->location);
             break;
+        }
 
         case OBJ_FUNCTION: {
             ObjFunction *fn = (ObjFunction *)object;
@@ -383,9 +380,6 @@ static void blacken_object(VM *vm, Obj *object) {
             for (ObjUpvalue *upvalue = co->open_upvalues; upvalue; upvalue = upvalue->next) {
                 gc_mark_object(vm, (Obj *)upvalue);
             }
-            for (int i = 0; i < co->yield_count; i++) {
-                gc_mark_value(vm, co->yield_values[i]);
-            }
             break;
         }
     }
@@ -406,7 +400,8 @@ static size_t free_object(VM *vm, Obj *object) {
     switch (object->type) {
         case OBJ_STRING: {
             ObjString *string = (ObjString *)object;
-            if (!string->is_rope) {
+            if (string->is_interned) table_delete(&vm->strings, string);
+            if (!string->is_rope && !string_is_inline(string)) {
                 freed += (size_t)string->length + 1;
                 free(string->chars);
             }
@@ -473,6 +468,8 @@ static size_t free_object(VM *vm, Obj *object) {
             ObjCoroutine *co = (ObjCoroutine *)object;
             freed += sizeof(Value) * (size_t)co->stack_capacity;
             free(co->stack);
+            freed += sizeof(CallFrame) * (size_t)co->frame_capacity;
+            free(co->frames);
             break;
         }
     }
@@ -527,9 +524,9 @@ static void sweep(VM *vm) {
  * Remembered Set
  * ======================================================================== */
 void remembered_set_add(VM *vm, Obj *old_obj) {
-    for (int i = 0; i < vm->remembered_count; i++) {
-        if (vm->remembered_set[i] == old_obj) return;
-    }
+    /* A collection scans every young object anyway. */
+    if (!old_obj->is_old || old_obj->gc_age != 0) return;
+    old_obj->gc_age = 1;
     if (vm->remembered_count >= vm->remembered_capacity) {
         vm->remembered_capacity = vm->remembered_capacity < 16 ? 16 : vm->remembered_capacity * 2;
         vm->remembered_set = realloc(vm->remembered_set, sizeof(Obj *) * vm->remembered_capacity);
@@ -540,9 +537,28 @@ void remembered_set_add(VM *vm, Obj *old_obj) {
     vm->remembered_set[vm->remembered_count++] = old_obj;
 }
 
+static void remembered_set_clear(VM *vm) {
+    for (int i = 0; i < vm->remembered_count; i++) {
+        vm->remembered_set[i]->gc_age = 0;
+    }
+    vm->remembered_count = 0;
+}
+
 /* ========================================================================
  * Public API: Minor Collection
  * ======================================================================== */
+/* The caches are weak: they must not hold an address past a collection, which
+   can free the object and give its memory to another. */
+static void clear_caches(VM *vm) {
+    memset(vm->global_ic, 0, sizeof(vm->global_ic));
+    memset(vm->field_ic, 0, sizeof(vm->field_ic));
+    memset(vm->method_ic, 0, sizeof(vm->method_ic));
+    memset(vm->dict_ic, 0, sizeof(vm->dict_ic));
+    if (vm->upvalue_cache) {
+        memset(vm->upvalue_cache, 0, sizeof(ObjUpvalue *) * (size_t)vm->upvalue_cache_capacity);
+    }
+}
+
 void gc_minor_collect(VM *vm) {
     vm->minor_gc_active = true;
     /* Only collections lower bytes_allocated, so its peak is reached just
@@ -551,18 +567,12 @@ void gc_minor_collect(VM *vm) {
         vm->peak_bytes_allocated = vm->bytes_allocated;
     }
 
-    /* Inline caches are weak accelerators. They must never keep stale
-       addresses to young objects across a collection. */
-    memset(vm->global_ic, 0, sizeof(vm->global_ic));
-    memset(vm->field_ic, 0, sizeof(vm->field_ic));
-    memset(vm->method_ic, 0, sizeof(vm->method_ic));
-    memset(vm->dict_ic, 0, sizeof(vm->dict_ic));
+    clear_caches(vm);
 
     protect_newborn_young(vm);
     trace_references(vm);
     mark_roots_minor(vm);
     trace_references(vm);
-    table_remove_unmarked_strings(&vm->strings, true);
     int_str_cache_remove_unmarked(vm, true);
 
     Obj *previous = NULL;
@@ -612,7 +622,7 @@ void gc_minor_collect(VM *vm) {
 
     vm->young_bytes = remaining_young_bytes;
 
-    vm->remembered_count = 0;
+    remembered_set_clear(vm);
     vm->strings_interned_since_minor = 0;
     vm->minor_gc_active = false;
 }
@@ -625,10 +635,7 @@ void gc_major_collect(VM *vm) {
     if (vm->bytes_allocated > vm->peak_bytes_allocated) {
         vm->peak_bytes_allocated = vm->bytes_allocated;
     }
-    memset(vm->global_ic, 0, sizeof(vm->global_ic));
-    memset(vm->field_ic, 0, sizeof(vm->field_ic));
-    memset(vm->method_ic, 0, sizeof(vm->method_ic));
-    memset(vm->dict_ic, 0, sizeof(vm->dict_ic));
+    clear_caches(vm);
 
     mark_newborn_young(vm);
 
@@ -644,10 +651,9 @@ void gc_major_collect(VM *vm) {
 
     mark_roots(vm);
     trace_references(vm);
-    table_remove_unmarked_strings(&vm->strings, false);
     int_str_cache_remove_unmarked(vm, false);
+    remembered_set_clear(vm);
     sweep(vm);
-    vm->remembered_count = 0;
     vm->next_gc = vm->bytes_allocated * GC_HEAP_GROW_FACTOR;
 }
 

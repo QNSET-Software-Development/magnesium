@@ -20,7 +20,7 @@ namespace Magnesium
         private Func<HookInfo, bool>? _hook;
         private Native.HookDelegate? _hookCallback;
 
-        /// <summary>The version of the runtime this program runs with, such as "1.3.0".</summary>
+        /// <summary>The version of the runtime this program runs with, such as "1.3.1".</summary>
         public static string Version => Marshal.PtrToStringUTF8(Native.mg_version()) ?? "";
 
         /// <summary>The runtime's version as major * 10000 + minor * 100 + patch.</summary>

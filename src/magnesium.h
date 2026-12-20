@@ -29,8 +29,8 @@
 /* Configuration */
 #define MG_VERSION_MAJOR 1
 #define MG_VERSION_MINOR 3
-#define MG_VERSION_PATCH 0
-#define MG_VERSION_STRING "1.3.0"
+#define MG_VERSION_PATCH 1
+#define MG_VERSION_STRING "1.3.1"
 
 #define MAX_REGISTERS   256
 #define MAX_CONSTANTS   65536
@@ -60,6 +60,19 @@ typedef struct Slab {
 #define MG_THREAD_LOCAL __declspec(thread)
 #else
 #define MG_THREAD_LOCAL _Thread_local
+#endif
+
+/* MG_NOINLINE keeps a cold function, or one with a large frame, out of its
+   callers. */
+#if defined(_MSC_VER)
+#define MG_NOINLINE __declspec(noinline)
+#define MG_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define MG_NOINLINE __attribute__((noinline))
+#define MG_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define MG_NOINLINE
+#define MG_ALWAYS_INLINE inline
 #endif
 
 /* Public embedding ABI. Define MG_BUILD_SHARED while building the shared
@@ -233,6 +246,9 @@ typedef struct MgDiagSource {
 
 void mg_diag_begin(MgDiagSource *frame, const char *text, const char *file);
 void mg_diag_end(MgDiagSource *frame);
+/* The file being compiled now; its `outer` is the file importing it, and so
+   on. NULL when nothing is being compiled. */
+const MgDiagSource *mg_diag_innermost(void);
 /* Reports an error at `at`, a pointer into the source being compiled, with
    `length` bytes marked. When `at` is not in that source only `line` is
    known. The label, hint and related place below attach to this error. */
@@ -405,7 +421,8 @@ struct Obj {
     bool is_marked;   /* GC mark bit */
     bool is_old;      /* true = old generation, false = young */
     uint8_t size_class; /* 0 = malloc'd, otherwise slab class index */
-    uint8_t gc_age;   /* nursery collections survived while young */
+    uint8_t gc_age;   /* young: nursery collections survived; old: 1 while in
+                         the remembered set */
     Obj *next;        /* Intrusive linked list for GC tracking */
     size_t alloc_size; /* bytes requested for the object body */
 };
@@ -446,8 +463,9 @@ struct ObjString {
     Obj obj;
     int length;
     int capacity;
-    uint32_t hash;
+    uint32_t hash;    /* 0 until string_hash() computes it */
     bool is_rope;
+    bool is_interned; /* in the VM's string table */
     char *chars;
     ObjString *left;
     ObjString *right;
@@ -501,9 +519,10 @@ struct ObjDict {
     /* An enum's dict: no write may change it, since the compiler turns
        Color.Red into its number. */
     bool read_only;
-    ObjString *mono_cache_key;
-    DictEntry *mono_cache_entry;
-    Value mono_cache_value;
+    /* The last two text keys that were read or set, and their values. Two, as
+       code often uses two fields of a dict or a module in turn. */
+    ObjString *recent_keys[2];
+    Value recent_values[2];
     int32_t *indices;    /* probe table: 0=empty, TOMBSTONE_IDX=deleted, >0=entry index+1 */
     int entry_count;     /* total entries allocated (active + deleted) */
     int entry_capacity;  /* allocated capacity of entries array */
@@ -618,12 +637,17 @@ typedef uint32_t Instruction;
     X(GEI_TEST)            /* A sB + JMP: if R[A] >= sB, skip the JMP, else take it */                \
     X(MODI_EQI_TEST)       /* A sB sC + JMP: if R[A] % sB == sC, skip the JMP, else take it */        \
     X(MODI_NEQI_TEST)      /* A sB sC + JMP: if R[A] % sB != sC, skip the JMP, else take it */        \
+    X(EQ_TEST)             /* A B + JMP: if R[A] == R[B], skip the JMP, else take it */               \
+    X(NEQ_TEST)            /* A B + JMP: if R[A] != R[B], skip the JMP, else take it */               \
+    X(LT_TEST)             /* A B + JMP: if R[A] <  R[B], skip the JMP, else take it */               \
+    X(LE_TEST)             /* A B + JMP: if R[A] <= R[B], skip the JMP, else take it */               \
                                                                                                       \
     /* Logical */                                                                                     \
     X(NOT)                 /* A B: R[A] = not R[B] */                                                 \
     X(TESTSET)             /* A B C + JMP: if truthy(R[B]) == (C != 0), R[A] = R[B] and take the      \
                               JMP, else skip it */                                                    \
     X(TESTJMP)             /* A sBx: if R[A] is false or null, pc += sBx */                           \
+    X(TRUEJMP)             /* A sBx: unless R[A] is false or null, pc += sBx */                       \
     X(TESTERRJMP)          /* A sBx: if R[A] is not an error, pc += sBx */                            \
                                                                                                       \
     /* Strings and lengths */                                                                         \
@@ -689,10 +713,15 @@ typedef uint32_t Instruction;
                               TESTERRJMP and its error path, like ADDLOCAL_FIELD_PROP; when missing,  \
                               R[A] = null, put the error in its register and run it */                \
     X(SETFIELD)            /* A B C: R[A].K[B] = R[C] */                                              \
+    X(UPDATEFIELD)         /* A B C + ADD, SUB, ADDI or SUBI + SETFIELD: GETFIELD for an update of    \
+                              that field; with two doubles it does the next two as well, and skips    \
+                              them */                                                                 \
     X(GETFIELD_IDX)        /* A B C + AUX: R[A] = R[B].fields[C] if field C is named K[AUX.Bx],       \
                               else GETFIELD by that name */                                           \
     X(SETFIELD_IDX)        /* A B C + AUX: R[A].fields[C] = R[B] if field C is named K[AUX.Bx],       \
                               else SETFIELD by that name */                                           \
+    X(UPDATEFIELD_IDX)     /* A B C + AUX + ADD, SUB, ADDI or SUBI + SETFIELD_IDX: UPDATEFIELD for    \
+                              GETFIELD_IDX */                                                         \
                                                                                                       \
     /* Fused three-operand arithmetic */                                                              \
     X(ADDSUB)              /* A B C + AUX: R[A] = R[B] + R[C] - R[AUX.Bx] */                          \
@@ -782,7 +811,8 @@ struct ObjFunction {
 struct ObjUpvalue {
     Obj obj;
     Value *location;     /* pointer to the variable (on stack or closed) */
-    Value closed;        /* storage for closed-over value */
+    Value closed;        /* the value once closed; until then the coroutine
+                            whose variable this is, or null */
     ObjUpvalue *next;    /* linked list for open upvalues */
 };
 
@@ -831,6 +861,8 @@ struct ObjNative {
     ObjString *name;
     int arity;           /* -1 = variadic */
     bool copy_args;      /* host callbacks receive stable, GC-visible arguments */
+    bool switches;       /* coroutine.resume and yield: the dispatch loop can do
+                            their work itself */
     void *userdata;      /* opaque pointer for FFI trampolines */
     void (*userdata_finalizer)(void *);  /* called when GC frees this ObjNative */
 };
@@ -930,11 +962,10 @@ struct ObjCoroutine {
     int stack_size;
     int stack_capacity;
     int stack_top;
-    CallFrame frames[MAX_CALL_FRAMES];
+    CallFrame *frames;   /* the calls it was in when it yielded */
     int frame_count;
+    int frame_capacity;
     ObjUpvalue *open_upvalues;
-    Value yield_values[256];
-    int yield_count;
 };
 
 /* ========================================================================
@@ -1248,8 +1279,20 @@ struct ASTNode {
 };
 
 /* AST allocation / helpers */
+/* Code can be nested this many levels deep: blocks, functions, brackets and
+   unary operators each count one. The parser and the compiler recurse once
+   per level, so the limit keeps source text from overflowing the C stack. */
+#define MG_MAX_NESTING 200
+/* A chain such as a + b + c or a.b.c makes the tree one level deeper per
+   link without nesting. Each link takes a register, and a function has 256,
+   so valid code stays well below this. */
+#define MG_MAX_TREE_DEPTH 500
+
 MG_API ASTNode *ast_alloc(NodeType type, int line);
 MG_API void ast_free(ASTNode *node);
+/* Replaces an operation on two number or two string literals by its result.
+   Returns `node`. */
+ASTNode *ast_fold_literals(ASTNode *node);
 MG_API MgTypeRef *type_ref_alloc(MgTypeKind kind, int line);
 MG_API void type_ref_free(MgTypeRef *type);
 MG_API void node_list_init(NodeList *list);
@@ -1350,6 +1393,8 @@ struct VM {
     Value native_return_values[256];
     int native_return_count;
     SavedVMContext *saved_contexts;
+    struct ContextSlot *free_contexts;  /* contexts ready for reuse (vm.c) */
+    int coroutine_depth;          /* coroutines resumed inside each other */
     atomic_bool cancel_requested;
     uint64_t deadline_ms;         /* monotonic ms; 0 means no deadline */
     int32_t interrupt_counter;    /* calls and back edges left before the next check */
@@ -1510,6 +1555,9 @@ MG_API InterpretResult vm_run_function(VM *vm, ObjFunction *function);
    wants to go on after a failure must call vm_clear_error first, since the
    VM stops a script when a native returns with an error set. */
 #define MG_MAX_HOST_CALL_DEPTH 32
+/* A coroutine can resume another one, which can resume another, this deep.
+   Each level runs the VM's loop again on the C stack. */
+#define MG_MAX_COROUTINE_DEPTH 100
 MG_API InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
                                Value *results, int max_results, int *result_count);
 /* Resumes a coroutine (made with coroutine.create) until it yields, returns
@@ -1722,6 +1770,50 @@ MG_API ObjString *take_string(VM *vm, char *chars, int length);
 MG_API ObjString *concat_strings(VM *vm, ObjString *a, ObjString *b);
 MG_API const char *string_chars(VM *vm, ObjString *string);
 MG_API char string_char_at(ObjString *string, int index);
+/* Forgets the keys in a dict's small cache, after a change to its entries. */
+static inline void dict_forget_recent(ObjDict *dict) {
+    dict->recent_keys[0] = NULL;
+    dict->recent_keys[1] = NULL;
+    dict->recent_values[0] = NULL_VAL;
+    dict->recent_values[1] = NULL_VAL;
+}
+/* Puts a text key that the dict holds, and its value, in the cache. */
+static inline void dict_remember(ObjDict *dict, ObjString *key, Value value) {
+    if (dict->recent_keys[1] == key) {
+        dict->recent_values[1] = value;
+        return;
+    }
+    if (dict->recent_keys[0] != key) {
+        dict->recent_keys[1] = dict->recent_keys[0];
+        dict->recent_values[1] = dict->recent_values[0];
+        dict->recent_keys[0] = key;
+    }
+    dict->recent_values[0] = value;
+}
+/* A string's hash. Joining strings leaves it to the first use, so that
+   building a string piece by piece does not read all of it each time. */
+MG_API uint32_t string_compute_hash(ObjString *string);
+/* A string for text that is most likely the only one of its kind, such as a
+   number's or a file's. copy_string() and take_string() look the text up in
+   the string table and share one ObjString for equal texts, which names need;
+   these leave the table out. new_text() copies `chars`, and take_text() takes
+   over memory from malloc. */
+ObjString *new_text(VM *vm, const char *chars, int length);
+ObjString *take_text(VM *vm, char *chars, int length);
+/* Whether a string's text is in the same block of memory as the string. */
+static inline bool string_is_inline(const ObjString *string) {
+    return string->chars == (const char *)(string + 1);
+}
+static inline uint32_t string_hash(ObjString *string) {
+    return string->hash != 0 ? string->hash : string_compute_hash(string);
+}
+/* Where one byte of a string is, for an index inside it. The last bytes of a
+   string built with += are a few pieces away, so a loop that adds to a string
+   and reads its end does not copy all of it on every pass. For a byte further
+   in, the pieces are joined, which makes later reads direct. */
+const char *string_byte_at(VM *vm, ObjString *string, int index);
+/* Whether two strings have the same text. */
+bool strings_equal(ObjString *a, ObjString *b);
 MG_API ObjFunction *new_function(VM *vm);
 MG_API ObjClosure *new_closure(VM *vm, ObjFunction *function);
 MG_API ObjUpvalue *new_upvalue(VM *vm, Value *slot);

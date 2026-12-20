@@ -31,7 +31,7 @@ public:
     }
 
     int32_t length() const { return raw ? raw->length : 0; }
-    uint32_t hash() const { return raw ? raw->hash : 0; }
+    uint32_t hash() const { return raw ? string_hash(raw) : 0; }
     bool is_rope() const { return raw ? raw->is_rope : false; }
 
     std::optional<char> char_at(int32_t index) const {

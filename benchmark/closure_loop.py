@@ -6,8 +6,11 @@ def make_accumulator(seed):
         return total
     return add
 
-add = make_accumulator(0)
-check = 0
-for i in range(5000000):
-    check = add(i)
-print(check)
+def main():
+    add = make_accumulator(0)
+    check = 0
+    for i in range(5000000):
+        check = add(i)
+    print(check)
+
+main()

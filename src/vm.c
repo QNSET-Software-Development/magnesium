@@ -40,25 +40,15 @@ static Value native_task_run(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_create(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_resume(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_yield(VM *vm, int arg_count, Value *args);
+static Value native_coroutine_yield(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_status(VM *vm, int arg_count, Value *args);
 static inline void ensure_stack(VM *vm, int needed);
-static void clear_upvalue_cache(VM *vm);
 static void close_upvalues(VM *vm, Value *last);
+static void free_context_slots(VM *vm);
 static inline bool dict_get_cached_at(VM *vm, ObjDict *dict, ObjString *key,
                                       uint32_t slot, Value *out);
 static inline bool dict_get_cached(VM *vm, ObjDict *dict, ObjString *key, Value *out);
-static inline bool dict_get_mono_cached(ObjDict *dict, ObjString *key, Value *out);
-
-#if defined(_MSC_VER)
-#define MG_NOINLINE __declspec(noinline)
-#define MG_ALWAYS_INLINE __forceinline
-#elif defined(__GNUC__) || defined(__clang__)
-#define MG_NOINLINE __attribute__((noinline))
-#define MG_ALWAYS_INLINE inline __attribute__((always_inline))
-#else
-#define MG_NOINLINE
-#define MG_ALWAYS_INLINE inline
-#endif
+static inline bool dict_get_field(ObjDict *dict, ObjString *key, Value *out);
 
 /* Calls and loop back edges check for vm.cancel and an expired deadline once
    per this many. */
@@ -390,7 +380,7 @@ static Value formatted_string(VM *vm, Value value) {
         vm_runtime_error(vm, "Value is too large to convert to a string.");
         return NULL_VAL;
     }
-    return OBJ_VAL(take_string(vm, text, (int)length));
+    return OBJ_VAL(take_text(vm, text, (int)length));
 }
 
 static Value value_to_string(VM *vm, Value value) {
@@ -452,12 +442,12 @@ static Value value_to_string(VM *vm, Value value) {
         for (int i = 0; i < len; i++) {
             buf[pos++] = tmp[len - i - 1];
         }
-        return OBJ_VAL(copy_string(vm, buf, pos));
+        return OBJ_VAL(new_text(vm, buf, pos));
     }
     if (IS_NUMBER(value)) {
         int len = format_number(buf, sizeof(buf), AS_NUMBER(value));
         if (len > 0 && (size_t)len < sizeof(buf)) {
-            return OBJ_VAL(copy_string(vm, buf, len));
+            return OBJ_VAL(new_text(vm, buf, len));
         }
     }
     if (IS_STRING(value)) return value;
@@ -1116,7 +1106,7 @@ static Value native_input(VM *vm, int arg_count, Value *args) {
     }
     if (length > 0 && buffer[length - 1] == '\r') length--;
     buffer[length] = '\0';
-    return OBJ_VAL(take_string(vm, buffer, (int)length));
+    return OBJ_VAL(take_text(vm, buffer, (int)length));
 }
 
 static Value native_io_write(VM *vm, int arg_count, Value *args) {
@@ -1539,7 +1529,7 @@ static Value native_string_byte(VM *vm, int arg_count, Value *args) {
         if (index < 0) index = s->length + index + 1;
     }
     if (index < 1 || index > s->length) return NULL_VAL;
-    return INT_VAL((unsigned char)string_char_at(s, index - 1));
+    return INT_VAL((unsigned char)*string_byte_at(vm, s, index - 1));
 }
 
 static Value native_string_char(VM *vm, int arg_count, Value *args) {
@@ -1649,7 +1639,7 @@ static Value native_string_repeat(VM *vm, int arg_count, Value *args) {
         memcpy(out + i * s->length, chars, (size_t)s->length);
     }
     out[len] = '\0';
-    return OBJ_VAL(take_string(vm, out, len));
+    return OBJ_VAL(take_text(vm, out, len));
 }
 
 static Value native_string_reverse(VM *vm, int arg_count, Value *args) {
@@ -1661,8 +1651,9 @@ static Value native_string_reverse(VM *vm, int arg_count, Value *args) {
         vm_runtime_error(vm, "string.reverse() ran out of memory.");
         return NULL_VAL;
     }
+    const char *chars = string_chars(vm, s);
     for (int i = 0; i < s->length; i++) {
-        out[i] = string_char_at(s, s->length - i - 1);
+        out[i] = chars[s->length - i - 1];
     }
     out[s->length] = '\0';
     return OBJ_VAL(take_string(vm, out, s->length));
@@ -1723,7 +1714,7 @@ static Value native_string_replace(VM *vm, int arg_count, Value *args) {
     memcpy(out + written, cursor, (size_t)remaining);
     written += remaining;
     out[written] = '\0';
-    return OBJ_VAL(take_string(vm, out, written));
+    return OBJ_VAL(take_text(vm, out, written));
 }
 
 static Value native_string_at(VM *vm, int arg_count, Value *args) {
@@ -1739,8 +1730,7 @@ static Value native_string_at(VM *vm, int arg_count, Value *args) {
     if (!numeric_to_int(args[1], &index)) return index_range_value(vm, args[1], s->length, true);
     if (index < 0) index = s->length + index;
     if (index < 0 || index >= s->length) return index_range_value(vm, args[1], s->length, true);
-    char ch = string_char_at(s, index);
-    return OBJ_VAL(copy_string(vm, &ch, 1));
+    return OBJ_VAL(copy_string(vm, string_byte_at(vm, s, index), 1));
 }
 
 static Value native_array_new(VM *vm, int arg_count, Value *args) {
@@ -2027,9 +2017,7 @@ static Value native_dict_clear(VM *vm, int arg_count, Value *args) {
     dict->count = 0;
     dict->entry_count = 0;
     dict->version++;
-    dict->mono_cache_key = NULL;
-    dict->mono_cache_entry = NULL;
-    dict->mono_cache_value = NULL_VAL;
+    dict_forget_recent(dict);
     return NULL_VAL;
 }
 
@@ -2192,7 +2180,7 @@ static Value native_fs_read(VM *vm, int arg_count, Value *args) {
         free(error);
         return failure;
     }
-    return OBJ_VAL(take_string(vm, buffer, (int)buffer_len));
+    return OBJ_VAL(take_text(vm, buffer, (int)buffer_len));
 }
 
 static Value native_fs_write_common(VM *vm, int arg_count, Value *args, bool append,
@@ -3039,6 +3027,7 @@ static void define_native_field(VM *vm, ObjDict *dict, const char *name,
     vm_push(vm, OBJ_VAL(full_name));
     ObjNative *native = new_native(vm, function, full_name, arity);
     native->copy_args = false;
+    native->switches = function == native_coroutine_resume || function == native_coroutine_yield;
     vm_push(vm, OBJ_VAL(native));
     dict_set(vm, dict, key, OBJ_VAL(native));
     vm_pop(vm);
@@ -3372,6 +3361,7 @@ void vm_free(VM *vm) {
         root = next;
     }
     vm->host_roots = NULL;
+    free_context_slots(vm);
     table_free(&vm->globals);
     table_free(&vm->strings);
     free(vm->stack);
@@ -3780,7 +3770,6 @@ static inline void ensure_stack(VM *vm, int needed) {
                     (Value *)(new_begin + (location - old_begin));
             }
         }
-        clear_upvalue_cache(vm);
     }
     if (is_coroutine_stack) {
         vm->current_coroutine->stack = new_stack;
@@ -3802,30 +3791,11 @@ static inline void clear_stack_range(VM *vm, int from, int to) {
     }
 }
 
-static void clear_upvalue_cache(VM *vm) {
-    if (vm->upvalue_cache && vm->upvalue_cache_capacity > 0) {
-        memset(vm->upvalue_cache, 0, sizeof(ObjUpvalue *) * (size_t)vm->upvalue_cache_capacity);
-    }
-}
 
-static inline bool dict_key_equal_fast(ObjString *a, ObjString *b) {
-    if (a == b) return true;
-    if (a->length != b->length || a->hash != b->hash) return false;
-    if (!a->is_rope && !b->is_rope) {
-        return memcmp(a->chars, b->chars, a->length) == 0;
-    }
-    for (int i = 0; i < a->length; i++) {
-        if (string_char_at(a, i) != string_char_at(b, i)) return false;
-    }
-    return true;
-}
-
-static MG_NOINLINE bool dict_get_mono_cached_slow(ObjDict *dict,
-                                                   ObjString *key,
-                                                   Value *out) {
+static MG_NOINLINE bool dict_get_searched(ObjDict *dict, ObjString *key, Value *out) {
     if (__builtin_expect(dict->count == 0 || dict->capacity == 0, 0)) return false;
 
-    uint32_t key_hash = key->hash;
+    uint32_t key_hash = string_hash(key);
     uint32_t index = key_hash & (dict->capacity - 1);
     for (;;) {
         int32_t slot = dict->indices[index];
@@ -3833,10 +3803,8 @@ static MG_NOINLINE bool dict_get_mono_cached_slow(ObjDict *dict,
         if (slot > 0) {
             DictEntry *entry = &dict->entries[slot - 1];
             if (entry->hash == key_hash && IS_STRING(entry->key) &&
-                dict_key_equal_fast(AS_STRING(entry->key), key)) {
-                dict->mono_cache_key = AS_STRING(entry->key);
-                dict->mono_cache_entry = entry;
-                dict->mono_cache_value = entry->value;
+                strings_equal(AS_STRING(entry->key), key)) {
+                dict_remember(dict, AS_STRING(entry->key), entry->value);
                 *out = entry->value;
                 return true;
             }
@@ -3845,14 +3813,38 @@ static MG_NOINLINE bool dict_get_mono_cached_slow(ObjDict *dict,
     }
 }
 
-static MG_ALWAYS_INLINE bool dict_get_mono_cached(ObjDict *dict,
-                                                   ObjString *key,
-                                                   Value *out) {
-    if (__builtin_expect(dict->mono_cache_key == key, 1)) {
-        *out = dict->mono_cache_value;
+/* The key is nearly always the very string the dict holds, in the first place
+   to look, so that is tried before the full search. */
+static MG_NOINLINE bool dict_get_field_slow(ObjDict *dict, ObjString *key, Value *out) {
+    if (__builtin_expect(key->hash != 0 && dict->capacity != 0, 1)) {
+        int32_t slot = dict->indices[key->hash & (uint32_t)(dict->capacity - 1)];
+        if (slot > 0) {
+            DictEntry *entry = &dict->entries[slot - 1];
+            if (entry->key == OBJ_VAL(key)) {
+                dict_remember(dict, key, entry->value);
+                *out = entry->value;
+                return true;
+            }
+        }
+    }
+    return dict_get_searched(dict, key, out);
+}
+
+static MG_ALWAYS_INLINE const Value *dict_recent_value(const ObjDict *dict, const ObjString *key) {
+    if (__builtin_expect(dict->recent_keys[0] == key, 1)) return &dict->recent_values[0];
+    if (__builtin_expect(dict->recent_keys[1] == key, 1)) return &dict->recent_values[1];
+    return NULL;
+}
+
+/* The value of a text key, for field names and other keys that code tends to
+   use again and again. */
+static MG_ALWAYS_INLINE bool dict_get_field(ObjDict *dict, ObjString *key, Value *out) {
+    const Value *recent = dict_recent_value(dict, key);
+    if (__builtin_expect(recent != NULL, 1)) {
+        *out = *recent;
         return true;
     }
-    return dict_get_mono_cached_slow(dict, key, out);
+    return dict_get_field_slow(dict, key, out);
 }
 
 static MG_NOINLINE bool dict_get_cached_at_slow(VM *vm, ObjDict *dict,
@@ -3861,7 +3853,7 @@ static MG_NOINLINE bool dict_get_cached_at_slow(VM *vm, ObjDict *dict,
                                                  Value *out) {
     if (__builtin_expect(dict->count == 0 || dict->capacity == 0, 0)) return false;
     DictICEntry *ic = &vm->dict_ic[cache_slot];
-    uint32_t key_hash = key->hash;
+    uint32_t key_hash = string_hash(key);
     uint32_t index = key_hash & (dict->capacity - 1);
     for (;;) {
         int32_t entry_slot = dict->indices[index];
@@ -3869,7 +3861,7 @@ static MG_NOINLINE bool dict_get_cached_at_slow(VM *vm, ObjDict *dict,
         if (entry_slot > 0) {
             DictEntry *entry = &dict->entries[entry_slot - 1];
             if (entry->hash == key_hash && IS_STRING(entry->key) &&
-                dict_key_equal_fast(AS_STRING(entry->key), key)) {
+                strings_equal(AS_STRING(entry->key), key)) {
                 ic->dict = dict;
                 ic->key = key;
                 ic->version = dict->version;
@@ -3915,7 +3907,7 @@ static MG_NOINLINE LocalFieldUpdateResult local_field_prop_update_slow(
     bool subtract, bool allow_concat, Value *result, Value *error) {
     Value rhs = NULL_VAL;
     if (IS_DICT(obj)) {
-        if (!dict_get_mono_cached(AS_DICT(obj), name, &rhs)) {
+        if (!dict_get_field(AS_DICT(obj), name, &rhs)) {
             *error = missing_key_value(vm, OBJ_VAL(name));
             goto propagate;
         }
@@ -3970,72 +3962,109 @@ propagate:
     return LOCAL_FIELD_UPDATE_PROPAGATE;
 }
 
-static void coroutine_ensure_stack(VM *vm, ObjCoroutine *co, int needed) {
-    if (co->stack_capacity >= needed) return;
-    while (co->stack_capacity < needed) {
-        int old_capacity = co->stack_capacity;
-        co->stack_capacity *= 2;
-        Value *new_stack = (Value *)realloc(co->stack, sizeof(Value) * (size_t)co->stack_capacity);
-        if (!new_stack) {
-            mg_fatal("Out of memory growing coroutine stack.");
-        }
-        if (new_stack != co->stack) {
-            for (int i = 0; i < co->frame_count; i++) {
-                co->frames[i].slots = new_stack + (co->frames[i].slots - co->stack);
-            }
-        }
-        co->stack = new_stack;
-        vm_track_allocation(vm, sizeof(Value) * (size_t)(co->stack_capacity - old_capacity));
-        for (int i = old_capacity; i < co->stack_capacity; i++) {
-            co->stack[i] = NULL_VAL;
-        }
+static void coroutine_reserve_frames(VM *vm, ObjCoroutine *co, int needed) {
+    if (__builtin_expect(co->frame_capacity >= needed, 1)) return;
+    int capacity = needed < 2 ? 2 : needed * 2;
+    if (capacity > MAX_CALL_FRAMES) capacity = MAX_CALL_FRAMES;
+    co->frames = (CallFrame *)mg_xrealloc(co->frames, sizeof(CallFrame) * (size_t)capacity);
+    vm_track_allocation(vm, sizeof(CallFrame) * (size_t)(capacity - co->frame_capacity));
+    co->frame_capacity = capacity;
+}
+
+/* Room for what runs while a coroutine or a host call has the VM: the saved
+   context, and the values a coroutine gives. They are too large for the C
+   stack, where nested calls would add up, so they are kept for reuse. */
+typedef struct ContextSlot {
+    SavedVMContext saved;        /* first, so that a saved context is its slot */
+    Value produced[256];
+    int produced_count;
+    /* For a coroutine that runs in its caller's dispatch loop: where the
+       caller wants the results of coroutine.resume. */
+    bool in_loop;
+    int result_base;
+    int results_wanted;
+    /* The caller's settings while a coroutine runs. */
+    bool suppress_error_output;
+    bool collect_returns;
+    struct ContextSlot *next_free;
+} ContextSlot;
+
+static ContextSlot *take_context_slot(VM *vm) {
+    ContextSlot *slot = vm->free_contexts;
+    if (slot) vm->free_contexts = slot->next_free;
+    else slot = (ContextSlot *)mg_xmalloc(sizeof(ContextSlot));
+    slot->produced_count = 0;
+    slot->in_loop = false;
+    return slot;
+}
+
+static void give_back_context_slot(VM *vm, ContextSlot *slot) {
+    slot->next_free = vm->free_contexts;
+    vm->free_contexts = slot;
+}
+
+static void free_context_slots(VM *vm) {
+    while (vm->free_contexts) {
+        ContextSlot *next = vm->free_contexts->next_free;
+        free(vm->free_contexts);
+        vm->free_contexts = next;
     }
 }
 
-static void save_vm_context(VM *vm, SavedVMContext *ctx) {
+/* Most switches move one frame and at most one value, for which a call to
+   memcpy costs more than the copy. */
+static inline void copy_frames(CallFrame *to, const CallFrame *from, int count) {
+    if (count > 0) to[0] = from[0];
+    if (count > 1) memcpy(to + 1, from + 1, sizeof(CallFrame) * (size_t)(count - 1));
+}
+
+static inline void copy_values(Value *to, const Value *from, int count) {
+    if (count > 0) to[0] = from[0];
+    if (count > 1) memcpy(to + 1, from + 1, sizeof(Value) * (size_t)(count - 1));
+}
+
+/* The stack and the calls of the running code. */
+static inline void save_calls(VM *vm, SavedVMContext *ctx) {
     ctx->stack = vm->stack;
     ctx->stack_capacity = vm->stack_capacity;
     ctx->stack_size = vm->stack_size;
     ctx->stack_top = vm->stack_top;
-    memcpy(ctx->frames, vm->frames, sizeof(CallFrame) * (size_t)vm->frame_count);
+    copy_frames(ctx->frames, vm->frames, vm->frame_count);
     ctx->frame_count = vm->frame_count;
     ctx->open_upvalues = vm->open_upvalues;
     ctx->current_coroutine = vm->current_coroutine;
-    ctx->yield_requested = vm->yield_requested;
-    ctx->yield_count = vm->yield_count;
-    if (ctx->yield_count > 0) {
-        memcpy(ctx->yield_values, vm->yield_values,
-               sizeof(Value) * (size_t)ctx->yield_count);
-    }
-    ctx->native_return_count = vm->native_return_count;
-    if (ctx->native_return_count > 0) {
-        memcpy(ctx->native_return_values, vm->native_return_values,
-               sizeof(Value) * (size_t)ctx->native_return_count);
-    }
     ctx->next = vm->saved_contexts;
 }
 
-static void restore_vm_context(VM *vm, SavedVMContext *ctx) {
+static inline void restore_calls(VM *vm, const SavedVMContext *ctx) {
     vm->stack = ctx->stack;
     vm->stack_capacity = ctx->stack_capacity;
     vm->stack_size = ctx->stack_size;
     vm->stack_top = ctx->stack_top;
-    memcpy(vm->frames, ctx->frames, sizeof(CallFrame) * (size_t)ctx->frame_count);
+    copy_frames(vm->frames, ctx->frames, ctx->frame_count);
     vm->frame_count = ctx->frame_count;
     vm->open_upvalues = ctx->open_upvalues;
     vm->current_coroutine = ctx->current_coroutine;
+}
+
+/* The values on their way from a native function or a coroutine as well, for
+   C code that starts another run in the middle of one. */
+static void save_vm_context(VM *vm, SavedVMContext *ctx) {
+    save_calls(vm, ctx);
+    ctx->yield_requested = vm->yield_requested;
+    ctx->yield_count = vm->yield_count;
+    copy_values(ctx->yield_values, vm->yield_values, ctx->yield_count);
+    ctx->native_return_count = vm->native_return_count;
+    copy_values(ctx->native_return_values, vm->native_return_values, ctx->native_return_count);
+}
+
+static void restore_vm_context(VM *vm, SavedVMContext *ctx) {
+    restore_calls(vm, ctx);
     vm->yield_requested = ctx->yield_requested;
     vm->yield_count = ctx->yield_count;
-    if (vm->yield_count > 0) {
-        memcpy(vm->yield_values, ctx->yield_values,
-               sizeof(Value) * (size_t)vm->yield_count);
-    }
+    copy_values(vm->yield_values, ctx->yield_values, vm->yield_count);
     vm->native_return_count = ctx->native_return_count;
-    if (vm->native_return_count > 0) {
-        memcpy(vm->native_return_values, ctx->native_return_values,
-               sizeof(Value) * (size_t)vm->native_return_count);
-    }
-    clear_upvalue_cache(vm);
+    copy_values(vm->native_return_values, ctx->native_return_values, vm->native_return_count);
 }
 
 static void load_coroutine_context(VM *vm, ObjCoroutine *co) {
@@ -4043,14 +4072,13 @@ static void load_coroutine_context(VM *vm, ObjCoroutine *co) {
     vm->stack_capacity = co->stack_capacity;
     vm->stack_size = co->stack_size;
     vm->stack_top = co->stack_top;
-    memcpy(vm->frames, co->frames, sizeof(CallFrame) * (size_t)co->frame_count);
+    copy_frames(vm->frames, co->frames, co->frame_count);
     vm->frame_count = co->frame_count;
     vm->open_upvalues = co->open_upvalues;
     vm->current_coroutine = co;
     vm->yield_requested = false;
     vm->yield_count = 0;
     vm->native_return_count = 0;
-    clear_upvalue_cache(vm);
 }
 
 static void save_coroutine_context(VM *vm, ObjCoroutine *co) {
@@ -4058,18 +4086,14 @@ static void save_coroutine_context(VM *vm, ObjCoroutine *co) {
     co->stack_capacity = vm->stack_capacity;
     co->stack_size = vm->stack_size;
     co->stack_top = vm->stack_top;
-    memcpy(co->frames, vm->frames, sizeof(CallFrame) * (size_t)vm->frame_count);
+    coroutine_reserve_frames(vm, co, vm->frame_count);
+    copy_frames(co->frames, vm->frames, vm->frame_count);
     co->frame_count = vm->frame_count;
     co->open_upvalues = vm->open_upvalues;
-    co->yield_count = vm->yield_count;
-    if (co->yield_count > 0) {
-        memcpy(co->yield_values, vm->yield_values,
-               sizeof(Value) * (size_t)co->yield_count);
-    }
     if (((Obj *)co)->is_old) {
-        /* A suspended coroutine owns its saved stack, open upvalues and
-           yielded values. Treat the whole snapshot as an old-to-young
-           mutation so the next minor collection scans it. */
+        /* A suspended coroutine owns its saved stack and open upvalues. Treat
+           the whole snapshot as an old-to-young mutation so the next minor
+           collection scans it. */
         remembered_set_add(vm, (Obj *)co);
     }
 }
@@ -4077,8 +4101,7 @@ static void save_coroutine_context(VM *vm, ObjCoroutine *co) {
 static void start_coroutine_context(VM *vm, ObjCoroutine *co) {
     ObjFunction *function = co->closure->function;
     int reg_need = function->reg_count > 0 ? function->reg_count : MAX_REGISTERS;
-    coroutine_ensure_stack(vm, co, reg_need);
-    for (int i = 0; i < reg_need; i++) co->stack[i] = NULL_VAL;
+    coroutine_reserve_frames(vm, co, 1);
     co->stack[0] = OBJ_VAL(co->closure);
     co->stack_size = reg_need;
     co->stack_top = reg_need;
@@ -4140,57 +4163,136 @@ static Value native_coroutine_status(VM *vm, int arg_count, Value *args) {
     return OBJ_VAL(copy_string(vm, status, (int)strlen(status)));
 }
 
-/* Runs a new or suspended coroutine until it yields, returns or fails, in its
-   own context, then restores the caller's. Its yielded or returned values go
-   to `produced`. With `suppress_errors`, a runtime error is not printed; its
-   message is copied to *error (heap) either way. */
-static InterpretResult run_coroutine(VM *vm, ObjCoroutine *co, bool suppress_errors,
-                                     Value produced[256], int *produced_count,
-                                     char **error) {
-    if (co->state == COROUTINE_NEW) {
-        start_coroutine_context(vm, co);
-    }
+static const char coroutine_depth_message[] =
+    "More than %d coroutines are running inside each other.";
 
-    SavedVMContext caller;
-    save_vm_context(vm, &caller);
-    vm->saved_contexts = &caller;
-
+/* Gives the VM to a new or suspended coroutine, once the caller's context is in
+   `slot`. stop_coroutine() is the other half. */
+static inline void start_coroutine(VM *vm, ObjCoroutine *co, ContextSlot *slot,
+                                   bool suppress_errors) {
+    if (co->state == COROUTINE_NEW) start_coroutine_context(vm, co);
+    vm->saved_contexts = &slot->saved;
+    vm->coroutine_depth++;
     co->state = COROUTINE_RUNNING;
     load_coroutine_context(vm, co);
-    bool previous_suppress_error_output = vm->suppress_error_output;
+    slot->suppress_error_output = vm->suppress_error_output;
+    slot->collect_returns = vm->collect_returns;
     if (suppress_errors) vm->suppress_error_output = true;
-    bool previous_collect = vm->collect_returns;
     vm->collect_returns = false;
-    InterpretResult result = vm_execute(vm);
-    vm->collect_returns = previous_collect;
-    vm->suppress_error_output = previous_suppress_error_output;
-    *error = NULL;
-    if (result == INTERPRET_RUNTIME_ERROR) {
-        *error = mg_format("%s", vm->last_error_message);
-    }
-    *produced_count = vm->yield_count;
-    if (*produced_count > 0) {
-        memcpy(produced, vm->yield_values, sizeof(Value) * (size_t)*produced_count);
-    }
-    if (result != INTERPRET_YIELD) {
-        close_upvalues(vm, vm->stack);
-    }
-    save_coroutine_context(vm, co);
+}
 
-    if (result == INTERPRET_YIELD) {
-        co->state = COROUTINE_SUSPENDED;
-    } else {
-        co->state = COROUTINE_DEAD;
-        co->yield_count = 0;
+/* Keeps the running coroutine's context for its next resume, or ends it. The
+   caller's context has to be restored next. */
+static inline void stop_coroutine(VM *vm, ContextSlot *slot, CoroutineState state) {
+    ObjCoroutine *co = vm->current_coroutine;
+    if (state == COROUTINE_DEAD) close_upvalues(vm, vm->stack);
+    save_coroutine_context(vm, co);
+    co->state = state;
+    if (state == COROUTINE_DEAD) {
         co->stack_top = 0;
         co->stack_size = 0;
         co->frame_count = 0;
         co->open_upvalues = NULL;
     }
+    vm->collect_returns = slot->collect_returns;
+    vm->suppress_error_output = slot->suppress_error_output;
+    vm->coroutine_depth--;
+    vm->saved_contexts = slot->saved.next;
+}
 
-    vm->saved_contexts = caller.next;
-    restore_vm_context(vm, &caller);
+/* Runs a new or suspended coroutine until it yields, returns or fails, in a
+   dispatch loop of its own. Its yielded or returned values go to
+   slot->produced. With `suppress_errors`, a runtime error is not printed; its
+   message is copied to *error (heap) either way. */
+static InterpretResult run_coroutine(VM *vm, ObjCoroutine *co, bool suppress_errors,
+                                     ContextSlot *slot, char **error) {
+    save_vm_context(vm, &slot->saved);
+    start_coroutine(vm, co, slot, suppress_errors);
+    InterpretResult result = vm_execute(vm);
+    *error = NULL;
+    if (result == INTERPRET_RUNTIME_ERROR) {
+        *error = mg_format("%s", vm->last_error_message);
+    }
+    slot->produced_count = vm->yield_count;
+    copy_values(slot->produced, vm->yield_values, slot->produced_count);
+    stop_coroutine(vm, slot, result == INTERPRET_YIELD ? COROUTINE_SUSPENDED : COROUTINE_DEAD);
+    restore_vm_context(vm, &slot->saved);
     return result;
+}
+
+/* Turns the error that stopped a coroutine into an error value for the code
+   that resumed it. Frees `message`. */
+static Value coroutine_failure_value(VM *vm, char *message) {
+    char kind[sizeof(vm->last_error_kind)];
+    snprintf(kind, sizeof(kind), "%s",
+             vm->last_error_kind[0] ? vm->last_error_kind : "RuntimeError");
+    vm_clear_error(vm);
+    Value failure = make_error_value(vm, kind,
+                                     message && message[0] ? message : "The coroutine failed.",
+                                     "Call its function directly to see where it fails.");
+    free(message);
+    return failure;
+}
+
+/* The dispatch loop resumes a coroutine itself, without a second loop on the C
+   stack: it changes to the coroutine's context, and back when the coroutine
+   yields, returns or fails. This gives the coroutine to enter, or NULL when
+   native_coroutine_resume() has to report an error. */
+static inline ObjCoroutine *coroutine_to_enter(VM *vm, int arg_count, const Value *args) {
+    if (arg_count != 1 || !IS_COROUTINE(args[0])) return NULL;
+    ObjCoroutine *co = AS_COROUTINE(args[0]);
+    bool can_run = co->state == COROUTINE_SUSPENDED || co->state == COROUTINE_NEW;
+    return can_run && vm->coroutine_depth < MG_MAX_COROUTINE_DEPTH ? co : NULL;
+}
+
+static MG_NOINLINE void enter_coroutine(VM *vm, ObjCoroutine *co, int result_base,
+                                        int results_wanted) {
+    ContextSlot *slot = take_context_slot(vm);
+    slot->in_loop = true;
+    slot->result_base = result_base;
+    slot->results_wanted = results_wanted;
+    /* Between two instructions no values are on their way. */
+    slot->saved.yield_requested = false;
+    slot->saved.yield_count = 0;
+    slot->saved.native_return_count = 0;
+    save_calls(vm, &slot->saved);
+    start_coroutine(vm, co, slot, true);
+}
+
+/* The context the running coroutine was entered from, if the same dispatch
+   loop entered it; otherwise NULL. */
+static inline ContextSlot *entered_in_loop(VM *vm) {
+    ContextSlot *slot = (ContextSlot *)vm->saved_contexts;
+    return slot && slot->in_loop ? slot : NULL;
+}
+
+/* Goes back from a coroutine entered in the loop, and gives the caller the
+   `count` values it yielded or returned, or true for none. */
+static MG_NOINLINE void leave_coroutine(VM *vm, ContextSlot *slot, CoroutineState state,
+                                        const Value *values, int count) {
+    int wanted = slot->results_wanted;
+    Value *results = slot->saved.frames[slot->saved.frame_count - 1].slots + slot->result_base;
+    for (int i = 0; i < wanted; i++) {
+        results[i] = i < count ? values[i] : NULL_VAL;
+    }
+    if (count == 0 && wanted > 0) results[0] = TRUE_VAL;
+    stop_coroutine(vm, slot, state);
+    restore_calls(vm, &slot->saved);
+    vm->yield_requested = false;
+    vm->yield_count = 0;
+    give_back_context_slot(vm, slot);
+}
+
+/* The same for one that failed: the caller gets null and the error. */
+static void leave_failed_coroutine(VM *vm, ContextSlot *slot) {
+    char *message = mg_format("%s", vm->last_error_message);
+    int wanted = slot->results_wanted;
+    int base = slot->result_base;
+    leave_coroutine(vm, slot, COROUTINE_DEAD, NULL, 0);
+    Value failure = coroutine_failure_value(vm, message);
+    Value *results = vm->frames[vm->frame_count - 1].slots + base;
+    if (wanted > 0) results[0] = NULL_VAL;
+    if (wanted > 1) results[1] = failure;
 }
 
 static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
@@ -4209,30 +4311,28 @@ static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
         return make_error_value(vm, "StateError", "This coroutine is already running.",
                                 "A coroutine cannot resume itself.");
     }
+    if (vm->coroutine_depth >= MG_MAX_COROUTINE_DEPTH) {
+        char message[96];
+        snprintf(message, sizeof(message), coroutine_depth_message, MG_MAX_COROUTINE_DEPTH);
+        return make_error_value(vm, "StateError", message,
+                                "Let a coroutine yield or finish before resuming another one "
+                                "inside it.");
+    }
 
-    Value produced[256];
-    int produced_count = 0;
+    ContextSlot *slot = take_context_slot(vm);
     char *coroutine_error = NULL;
-    InterpretResult result = run_coroutine(vm, co, true, produced, &produced_count,
-                                           &coroutine_error);
+    InterpretResult result = run_coroutine(vm, co, true, slot, &coroutine_error);
 
     if (result == INTERPRET_YIELD || result == INTERPRET_OK) {
         free(coroutine_error);
-        if (produced_count == 0) return TRUE_VAL;
-        vm->native_return_count = produced_count;
-        memcpy(vm->native_return_values, produced, sizeof(Value) * (size_t)produced_count);
-        return produced[0];
+        int count = slot->produced_count;
+        vm->native_return_count = count;
+        copy_values(vm->native_return_values, slot->produced, count);
+        give_back_context_slot(vm, slot);
+        return count == 0 ? TRUE_VAL : vm->native_return_values[0];
     }
-    char failure_kind[sizeof(vm->last_error_kind)];
-    snprintf(failure_kind, sizeof(failure_kind), "%s",
-             vm->last_error_kind[0] ? vm->last_error_kind : "RuntimeError");
-    vm_clear_error(vm);
-    Value failure = make_error_value(vm, failure_kind,
-                                     coroutine_error && coroutine_error[0] ? coroutine_error :
-                                     "The coroutine failed.",
-                                     "Call its function directly to see where it fails.");
-    free(coroutine_error);
-    return failure;
+    give_back_context_slot(vm, slot);
+    return coroutine_failure_value(vm, coroutine_error);
 }
 
 static inline double number_mod(double a, double b) {
@@ -4425,7 +4525,8 @@ static MG_ALWAYS_INLINE bool numeric_sum_greater(Value left, Value right,
     return false;
 }
 
-/* Capture an upvalue with direct-mapped cache */
+/* Capture an upvalue with direct-mapped cache. The cache is shared by every
+   stack, so an entry counts only if it is for this very variable. */
 static ObjUpvalue *capture_upvalue(VM *vm, Value *local) {
     /* Compute stack slot index for cache lookup */
     int slot_idx = (int)(local - vm->stack);
@@ -4466,6 +4567,7 @@ static ObjUpvalue *capture_upvalue(VM *vm, Value *local) {
     }
 
     ObjUpvalue *created = new_upvalue(vm, local);
+    if (vm->current_coroutine) created->closed = OBJ_VAL(vm->current_coroutine);
     created->next = upvalue;
     if (prev) {
         prev->next = created;
@@ -4619,7 +4721,7 @@ void vm_raise_error(VM *vm, const char *kind, const char *message) {
 /* ========================================================================
  * VM Execution Loop (Computed Goto Dispatch)
  * ======================================================================== */
-static InterpretResult vm_execute(VM *vm) {
+static InterpretResult run_dispatch_loop(VM *vm) {
     CallFrame *frame = &vm->frames[vm->frame_count - 1];
     Value * restrict slots = frame->slots;
     Instruction * restrict ip = frame->ip;
@@ -4631,6 +4733,11 @@ static InterpretResult vm_execute(VM *vm) {
     Value field_value = NULL_VAL;
     ObjString *field_name = NULL;
     int field_dest = 0;
+    /* The call that switch_coroutine handles. */
+    ObjNative *switch_native = NULL;
+    int switch_base = 0;
+    int switch_arg_count = 0;
+    int switch_expected = 0;
 
 #if defined(__GNUC__) || defined(__clang__)
     /* One entry per opcode byte, so dispatch needs no bounds check: bytes
@@ -4698,203 +4805,6 @@ static InterpretResult vm_execute(VM *vm) {
     switch (GET_OPCODE(*ip)) {
 #endif
 
-    #define DISPATCH_OR_RUN_LOOP() do {                                  \
-        Instruction _next_inst = *ip;                                    \
-        if (GET_OPCODE(_next_inst) == OP_LOOP) {                          \
-            CHECK_INTERRUPT();                                            \
-            ip++;                                                        \
-            ip -= GET_sBx(_next_inst);                                   \
-            switch (GET_OPCODE(*ip)) {                                   \
-                case OP_EQI_TEST: goto LBL_EQI_TEST;                     \
-                case OP_NEQI_TEST: goto LBL_NEQI_TEST;                   \
-                case OP_LTI_TEST: goto LBL_LTI_TEST;                     \
-                case OP_LEI_TEST: goto LBL_LEI_TEST;                     \
-                case OP_GTI_TEST: goto LBL_GTI_TEST;                     \
-                case OP_GEI_TEST: goto LBL_GEI_TEST;                     \
-                case OP_MODI_EQI_TEST: goto LBL_MODI_EQI_TEST;           \
-                case OP_MODI_NEQI_TEST: goto LBL_MODI_NEQI_TEST;         \
-                default: break;                                          \
-            }                                                            \
-        } else if (GET_OPCODE(_next_inst) == OP_JMP &&                   \
-                   GET_sBx(_next_inst) < 0) {                             \
-            CHECK_INTERRUPT();                                            \
-            ip++;                                                        \
-            ip += GET_sBx(_next_inst);                                   \
-            switch (GET_OPCODE(*ip)) {                                   \
-                case OP_FORLOOP: goto LBL_FORLOOP;                       \
-                case OP_FORLOOP_INC: goto LBL_FORLOOP_INC;               \
-                case OP_FORLOOP_NUM: goto LBL_FORLOOP_NUM;               \
-                case OP_FORLOOP_INC_NUM: goto LBL_FORLOOP_INC_NUM;       \
-                case OP_EQI_TEST: goto LBL_EQI_TEST;                     \
-                case OP_NEQI_TEST: goto LBL_NEQI_TEST;                   \
-                case OP_LTI_TEST: goto LBL_LTI_TEST;                     \
-                case OP_LEI_TEST: goto LBL_LEI_TEST;                     \
-                case OP_GTI_TEST: goto LBL_GTI_TEST;                     \
-                case OP_GEI_TEST: goto LBL_GEI_TEST;                     \
-                case OP_MODI_EQI_TEST: goto LBL_MODI_EQI_TEST;           \
-                case OP_MODI_NEQI_TEST: goto LBL_MODI_NEQI_TEST;         \
-                default: break;                                          \
-            }                                                            \
-        }                                                                \
-        DISPATCH();                                                      \
-    } while (0)
-
-    #define DISPATCH_RANGE_BODY_OR_NORMAL() do {                         \
-        switch (GET_OPCODE(*ip)) {                                       \
-            case OP_EQI_TEST: goto LBL_EQI_TEST;                         \
-            case OP_NEQI_TEST: goto LBL_NEQI_TEST;                       \
-            case OP_LTI_TEST: goto LBL_LTI_TEST;                         \
-            case OP_LEI_TEST: goto LBL_LEI_TEST;                         \
-            case OP_GTI_TEST: goto LBL_GTI_TEST;                         \
-            case OP_GEI_TEST: goto LBL_GEI_TEST;                         \
-            case OP_MODI_EQI_TEST: goto LBL_MODI_EQI_TEST;               \
-            case OP_MODI_NEQI_TEST: goto LBL_MODI_NEQI_TEST;             \
-            default: DISPATCH();                                         \
-        }                                                                \
-    } while (0)
-
-    /* An update that ends the body of a numeric range loop runs the loop's
-       FORLOOP_NUM or FORLOOP_INC_NUM itself, and goes straight to the next
-       update when that is the whole body. Anything unusual is left to the
-       FORLOOP's own handler. */
-    #define DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP(expected_opcode, repeat_label) do { \
-        Instruction _for_inst = *ip;                                     \
-        OpCode _for_op = (OpCode)GET_OPCODE(_for_inst);                  \
-        if (_for_op == OP_FORLOOP_NUM || _for_op == OP_FORLOOP_INC_NUM) { \
-            int _a = GET_AsBx_A(_for_inst);                              \
-            Value _counter = R(_a);                                      \
-            if (__builtin_expect(IS_NUMBER(_counter), 1)) {              \
-                double _value = AS_DOUBLE(_counter) + 1.0;               \
-                double _limit = AS_DOUBLE(R(_a + 1));                    \
-                ip++;                                                    \
-                if (_value < _limit ||                                   \
-                    (_for_op == OP_FORLOOP_INC_NUM && _value == _limit)) { \
-                    R(_a) = NUMBER_VAL(_value);                          \
-                    CHECK_INTERRUPT();                                   \
-                    ip += GET_AsBx_sBx(_for_inst);                       \
-                    if (GET_OPCODE(*ip) == (expected_opcode)) {          \
-                        goto repeat_label;                               \
-                    }                                                    \
-                }                                                        \
-            }                                                            \
-        }                                                                \
-        DISPATCH();                                                      \
-    } while (0)
-
-    #define DISPATCH_OR_RUN_ADJACENT_ARITHMETIC() do {                    \
-        Instruction *_code_end = frame->closure->function->chunk.code +  \
-                                 frame->closure->function->chunk.count;    \
-        switch (GET_OPCODE(ip[0])) {                                      \
-            case OP_ADDI: goto LBL_ADDI;                                  \
-            case OP_SUBI: goto LBL_SUBI;                                  \
-            case OP_MULI: goto LBL_MULI;                                  \
-            case OP_DIVI: goto LBL_DIVI;                                  \
-            case OP_MODI: goto LBL_MODI;                                  \
-            default: break;                                               \
-        }                                                                 \
-        if (_code_end - ip >= 2 && GET_OPCODE(ip[1]) == OP_AUX) {         \
-            switch (GET_OPCODE(ip[0])) {                                  \
-                case OP_ADDSUB: goto LBL_ADDSUB;                          \
-                case OP_SUBADD: goto LBL_SUBADD;                          \
-                case OP_MULADD: goto LBL_MULADD;                          \
-                case OP_MULSUB: goto LBL_MULSUB;                          \
-                default: break;                                           \
-            }                                                             \
-        }                                                                 \
-        DISPATCH();                                                       \
-    } while (0)
-
-    #define TRY_FUSE_NUMERIC_FIELD_ADD(instance, field_index, get_inst) do {       \
-        Instruction *_code_end = frame->closure->function->chunk.code +           \
-                                 frame->closure->function->chunk.count;             \
-        if (__builtin_expect(_code_end - ip >= 2, 1)) {                            \
-            Instruction _add_inst = ip[0];                                         \
-            Instruction _set_inst = ip[1];                                         \
-            int _get_dest = (int)GET_A(get_inst);                                  \
-            int _object_reg = (int)GET_B(get_inst);                                \
-            int _add_dest = (int)GET_A(_add_inst);                                 \
-            if (GET_OPCODE(_add_inst) == OP_ADD &&                                 \
-                GET_OPCODE(_set_inst) == OP_SETFIELD &&                            \
-                ((int)GET_B(_add_inst) == _get_dest ||                             \
-                 (int)GET_C(_add_inst) == _get_dest) &&                            \
-                (int)GET_A(_set_inst) == _object_reg &&                            \
-                GET_B(_set_inst) == GET_C(get_inst) &&                             \
-                (int)GET_C(_set_inst) == _add_dest &&                              \
-                _get_dest != _object_reg && _add_dest != _object_reg) {             \
-                Value _field_value = (instance)->fields[(field_index)];             \
-                R(_get_dest) = _field_value;                                       \
-                Value _left = R(GET_B(_add_inst));                                 \
-                Value _right = R(GET_C(_add_inst));                                \
-                Value _sum;                                                        \
-                bool _numeric = true;                                              \
-                if (__builtin_expect(IS_INT(_left) && IS_INT(_right), 1)) {         \
-                    _sum = int_or_number((long long)AS_INT(_left) +                 \
-                                         (long long)AS_INT(_right));                \
-                } else if (__builtin_expect(IS_NUMBER(_left) &&                    \
-                                            IS_NUMBER(_right), 1)) {               \
-                    _sum = NUMBER_VAL(AS_DOUBLE(_left) + AS_DOUBLE(_right));        \
-                } else if (IS_NUMERIC(_left) && IS_NUMERIC(_right)) {              \
-                    _sum = NUMBER_VAL(AS_NUMBER(_left) + AS_NUMBER(_right));        \
-                } else {                                                           \
-                    _numeric = false;                                              \
-                }                                                                  \
-                if (_numeric) {                                                    \
-                    R(_add_dest) = _sum;                                           \
-                    (instance)->fields[(field_index)] = _sum;                       \
-                    ip += 2;                                                       \
-                    DISPATCH();                                                    \
-                }                                                                  \
-            }                                                                      \
-        }                                                                          \
-    } while (0)
-
-    /* The same fusion for GETFIELD_IDX: ip points at the ADD, followed by a
-       SETFIELD_IDX of the same object and slot and its AUX name word. */
-    #define TRY_FUSE_NUMERIC_FIELD_ADD_IDX(instance, field_index, get_inst, name_aux) do { \
-        Instruction *_code_end = frame->closure->function->chunk.code +           \
-                                 frame->closure->function->chunk.count;             \
-        if (__builtin_expect(_code_end - ip >= 3, 1)) {                            \
-            Instruction _add_inst = ip[0];                                         \
-            Instruction _set_inst = ip[1];                                         \
-            int _get_dest = (int)GET_A(get_inst);                                  \
-            int _object_reg = (int)GET_B(get_inst);                                \
-            int _add_dest = (int)GET_A(_add_inst);                                 \
-            if (GET_OPCODE(_add_inst) == OP_ADD &&                                 \
-                GET_OPCODE(_set_inst) == OP_SETFIELD_IDX &&                        \
-                ((int)GET_B(_add_inst) == _get_dest ||                             \
-                 (int)GET_C(_add_inst) == _get_dest) &&                            \
-                (int)GET_A(_set_inst) == _object_reg &&                            \
-                GET_C(_set_inst) == GET_C(get_inst) &&                             \
-                (int)GET_B(_set_inst) == _add_dest &&                              \
-                GET_Bx(ip[2]) == GET_Bx(name_aux) &&                               \
-                _get_dest != _object_reg && _add_dest != _object_reg) {             \
-                Value _field_value = (instance)->fields[(field_index)];             \
-                R(_get_dest) = _field_value;                                       \
-                Value _left = R(GET_B(_add_inst));                                 \
-                Value _right = R(GET_C(_add_inst));                                \
-                Value _sum;                                                        \
-                bool _numeric = true;                                              \
-                if (__builtin_expect(IS_INT(_left) && IS_INT(_right), 1)) {         \
-                    _sum = int_or_number((long long)AS_INT(_left) +                 \
-                                         (long long)AS_INT(_right));                \
-                } else if (__builtin_expect(IS_NUMBER(_left) &&                    \
-                                            IS_NUMBER(_right), 1)) {               \
-                    _sum = NUMBER_VAL(AS_DOUBLE(_left) + AS_DOUBLE(_right));        \
-                } else if (IS_NUMERIC(_left) && IS_NUMERIC(_right)) {              \
-                    _sum = NUMBER_VAL(AS_NUMBER(_left) + AS_NUMBER(_right));        \
-                } else {                                                           \
-                    _numeric = false;                                              \
-                }                                                                  \
-                if (_numeric) {                                                    \
-                    R(_add_dest) = _sum;                                           \
-                    (instance)->fields[(field_index)] = _sum;                       \
-                    ip += 3;                                                       \
-                    DISPATCH();                                                    \
-                }                                                                  \
-            }                                                                      \
-        }                                                                          \
-    } while (0)
-
 /* A return leaves the callee's registers above the new stack top instead of
    clearing them: the next collection clears every slot above the top (see
    gc.c), so no slot that comes back into use can hold a freed object. The
@@ -4918,8 +4828,7 @@ static InterpretResult vm_execute(VM *vm) {
         clear_stack_range(vm, _return_caller_top, _return_old_top);                      \
         vm->stack_top = _return_caller_top;                                              \
         vm->stack_size = _return_caller_top;                                             \
-        vm->interrupt_counter = interrupt_counter;                                       \
-        return INTERPRET_OK;                                                             \
+        goto bottom_frame_returned;                                                      \
     }                                                                                    \
     if (_ret_count == 1) {                                                               \
         Value _result = R(_first);                                                       \
@@ -5006,6 +4915,17 @@ static InterpretResult vm_execute(VM *vm) {
         _native_result = NULL_VAL;                                                       \
     }                                                                                    \
     STORE_SINGLE_RESULT(_native_base, _native_expected, _native_result);                 \
+} while (0)
+
+/* The loop does the work of coroutine.resume and yield itself when it can. */
+#define SWITCH_IN_LOOP(native_obj, base_reg, arg_count_value, expected_count) do {       \
+    if (__builtin_expect((native_obj)->switches, 0)) {                                   \
+        switch_native = (native_obj);                                                    \
+        switch_base = (base_reg);                                                        \
+        switch_arg_count = (arg_count_value);                                            \
+        switch_expected = (expected_count);                                              \
+        goto switch_coroutine;                                                           \
+    }                                                                                    \
 } while (0)
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5117,10 +5037,10 @@ LBL_ADD: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
-    if (__builtin_expect(IS_INT(vb) && IS_INT(vc), 1)) {
-        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
-    } else if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
         R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) + AS_DOUBLE(vc));
+    } else if (IS_INT(vb) && IS_INT(vc)) {
+        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) + AS_NUMBER(vc));
     } else if (IS_OBJ(vb) && IS_OBJ(vc) &&
@@ -5144,10 +5064,10 @@ op_name: {                                                                 \
     Instruction inst = READ_INST();                                        \
     Value vb = R(GET_B(inst));                                             \
     Value vc = R(GET_C(inst));                                             \
-    if (__builtin_expect(IS_INT(vb) && IS_INT(vc), 1)) {                   \
-        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)AS_INT(vc)); \
-    } else if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {     \
+    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {     \
         R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator AS_DOUBLE(vc)); \
+    } else if (IS_INT(vb) && IS_INT(vc)) {                   \
+        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)AS_INT(vc)); \
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator AS_NUMBER(vc)); \
     } else {                                                               \
@@ -5193,40 +5113,6 @@ LBL_MUL: {
         return INTERPRET_RUNTIME_ERROR;
     }
     R(GET_A(inst)) = product;
-
-    Instruction *code_end = frame->closure->function->chunk.code +
-                            frame->closure->function->chunk.count;
-    if (__builtin_expect(ip < code_end && GET_OPCODE(*ip) == OP_MUL, 0)) {
-        Instruction next_mul = *ip;
-        Value next_left = R(GET_B(next_mul));
-        Value next_right = R(GET_C(next_mul));
-        Value next_product;
-        if (numeric_multiply_values(next_left, next_right, &next_product)) {
-            ip++;
-            R(GET_A(next_mul)) = next_product;
-
-            if (code_end - ip >= 3 && GET_OPCODE(ip[1]) == OP_JMP) {
-                OpCode next_opcode = (OpCode)GET_OPCODE(*ip);
-                if (next_opcode == OP_ADD_GT_TEST ||
-                    next_opcode == OP_ADD_GE_TEST) {
-                    Instruction test = *ip;
-                    bool result;
-                    if (numeric_sum_greater(R(GET_A(test)), R(GET_B(test)),
-                                            GET_sC(test),
-                                            next_opcode == OP_ADD_GE_TEST,
-                                            &result)) {
-                        ip++;
-                        if (result) {
-                            ip++;
-                        } else {
-                            Instruction jump = *ip++;
-                            ip += GET_sBx(jump);
-                        }
-                    }
-                }
-            }
-        }
-    }
     DISPATCH();
 }
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5280,10 +5166,10 @@ op_name: {                                                                 \
     Instruction inst = READ_INST();                                        \
     Value vb = R(GET_B(inst));                                             \
     Value vc = K(GET_C(inst));                                             \
-    if (__builtin_expect(IS_INT(vb) && IS_INT(vc), 1)) {                   \
-        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)AS_INT(vc)); \
-    } else if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {     \
+    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {     \
         R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator AS_DOUBLE(vc)); \
+    } else if (IS_INT(vb) && IS_INT(vc)) {                   \
+        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)AS_INT(vc)); \
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator AS_NUMBER(vc)); \
     } else {                                                               \
@@ -5354,10 +5240,10 @@ op_name: {                                                                \
     Instruction inst = READ_INST();                                       \
     Value vb = R(GET_B(inst));                                            \
     int imm = GET_sC(inst);                                                \
-    if (__builtin_expect(IS_INT(vb), 1)) {                                \
-        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)imm); \
-    } else if (__builtin_expect(IS_NUMBER(vb), 1)) {                     \
+    if (__builtin_expect(IS_NUMBER(vb), 1)) {                     \
         R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator (double)imm); \
+    } else if (IS_INT(vb)) {                                \
+        R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)imm); \
     } else if (IS_NUMERIC(vb)) {                                          \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator (double)imm);  \
     } else {                                                              \
@@ -5365,7 +5251,7 @@ op_name: {                                                                \
         operand_type_error(vm, false, vb, INT_VAL(GET_sC(inst)));         \
         return INTERPRET_RUNTIME_ERROR;                                    \
     }                                                                     \
-    DISPATCH_OR_RUN_LOOP();                                               \
+    DISPATCH();                                               \
 }
 
 #define IMMEDIATE_NUM_OP(op_name, operator)                               \
@@ -5381,7 +5267,7 @@ op_name: {                                                                \
         operand_type_error(vm, false, vb, INT_VAL(GET_sC(inst)));         \
         return INTERPRET_RUNTIME_ERROR;                                    \
     }                                                                     \
-    DISPATCH_OR_RUN_LOOP();                                               \
+    DISPATCH();                                               \
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5412,40 +5298,7 @@ LBL_MULI: {
         operand_type_error(vm, false, value, INT_VAL(immediate));
         return INTERPRET_RUNTIME_ERROR;
     }
-
-    Instruction *code_end = frame->closure->function->chunk.code +
-                            frame->closure->function->chunk.count;
-    if (__builtin_expect(code_end - ip >= 2 &&
-                         GET_OPCODE(ip[0]) == OP_MULADD &&
-                         GET_OPCODE(ip[1]) == OP_AUX &&
-                         ((int)GET_B(ip[0]) == dest ||
-                          (int)GET_C(ip[0]) == dest ||
-                          (int)GET_Bx(ip[1]) == dest), 0)) {
-        Instruction muladd = ip[0];
-        Instruction aux = ip[1];
-        Value left = R(GET_B(muladd));
-        Value right = R(GET_C(muladd));
-        Value addend = R(GET_Bx(aux));
-        int result_reg = (int)GET_A(muladd);
-        if (__builtin_expect(IS_NUMBER(left) && IS_NUMBER(right) &&
-                             IS_NUMBER(addend), 1)) {
-            R(result_reg) = NUMBER_VAL(AS_DOUBLE(left) * AS_DOUBLE(right) +
-                                       AS_DOUBLE(addend));
-        } else if (IS_INT(left) && IS_INT(right) && IS_INT(addend)) {
-            R(result_reg) = int_or_number(
-                (long long)AS_INT(left) * (long long)AS_INT(right) +
-                (long long)AS_INT(addend));
-        } else if (IS_NUMERIC(left) && IS_NUMERIC(right) &&
-                   IS_NUMERIC(addend)) {
-            R(result_reg) = NUMBER_VAL(AS_NUMBER(left) * AS_NUMBER(right) +
-                                       AS_NUMBER(addend));
-        } else {
-            goto LBL_MULADD;
-        }
-        ip += 2;
-        DISPATCH_OR_RUN_ADJACENT_ARITHMETIC();
-    }
-    DISPATCH_OR_RUN_LOOP();
+    DISPATCH();
 }
 #if !defined(__GNUC__) && !defined(__clang__)
     case OP_DIVI:
@@ -5472,26 +5325,10 @@ LBL_MODI: {
     DISPATCH();
 }
 
-/* Comparison
- *
- * A comparison used as a condition is encoded as two ordinary instructions:
- * the comparison writes a boolean and TESTJMP immediately consumes it. Keep
- * the bytecode format and visible result unchanged, but avoid a second
- * dispatch when the test reads the comparison's destination register. */
+/* Comparison. One used as a condition is compiled to a test and a jump
+   instead (see the *_TEST instructions). */
 #define STORE_COMPARISON_RESULT(inst, result) do {                         \
-    bool _comparison_result = (result);                                   \
-    int _comparison_register = GET_A(inst);                               \
-    R(_comparison_register) = BOOL_VAL(_comparison_result);               \
-    Instruction _next_inst = *ip;                                         \
-    if (__builtin_expect(GET_OPCODE(_next_inst) == OP_TESTJMP &&          \
-                         (int)GET_AsBx_A(_next_inst) ==                    \
-                             _comparison_register,                        \
-                         1)) {                                            \
-        ip++;                                                             \
-        if (!_comparison_result) {                                        \
-            ip += GET_AsBx_sBx(_next_inst);                               \
-        }                                                                 \
-    }                                                                     \
+    R(GET_A(inst)) = BOOL_VAL(result);                                     \
     DISPATCH();                                                           \
 } while (0)
 
@@ -5589,10 +5426,10 @@ LBL_NEQI: {
 LBL_LTI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_INT(vb), 1)) {
-        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) < GET_sC(inst));
-    } else if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb), 1)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) < (double)GET_sC(inst));
+    } else if (IS_INT(vb)) {
+        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) < GET_sC(inst));
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5607,10 +5444,10 @@ LBL_LTI: {
 LBL_LEI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_INT(vb), 1)) {
-        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) <= GET_sC(inst));
-    } else if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb), 1)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) <= (double)GET_sC(inst));
+    } else if (IS_INT(vb)) {
+        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) <= GET_sC(inst));
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5625,10 +5462,10 @@ LBL_LEI: {
 LBL_GTI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_INT(vb), 1)) {
-        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) > GET_sC(inst));
-    } else if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb), 1)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) > (double)GET_sC(inst));
+    } else if (IS_INT(vb)) {
+        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) > GET_sC(inst));
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5643,10 +5480,10 @@ LBL_GTI: {
 LBL_GEI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_INT(vb), 1)) {
-        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) >= GET_sC(inst));
-    } else if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb), 1)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) >= (double)GET_sC(inst));
+    } else if (IS_INT(vb)) {
+        R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) >= GET_sC(inst));
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5655,13 +5492,14 @@ LBL_GEI: {
     DISPATCH();
 }
 
+/* Each side goes on to its next instruction by a jump of its own, so the CPU
+   predicts the two separately. */
 #define INLINE_TEST_RESULT(result) do {                                    \
     if (result) {                                                          \
         ip++;                                                              \
-    } else {                                                              \
-        Instruction jmp_inst = *ip++;                                      \
-        ip += GET_sBx(jmp_inst);                                           \
+        DISPATCH();                                                        \
     }                                                                     \
+    ip += 1 + GET_sBx(*ip);                                                \
     DISPATCH();                                                           \
 } while (0)
 
@@ -5691,11 +5529,11 @@ LBL_NEQI_TEST: {
 LBL_LTI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_INT(value), 1)) {
-        INLINE_TEST_RESULT(AS_INT(value) < GET_sB(inst));
-    }
     if (__builtin_expect(IS_NUMBER(value), 1)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) < (double)GET_sB(inst));
+    }
+    if (IS_INT(value)) {
+        INLINE_TEST_RESULT(AS_INT(value) < GET_sB(inst));
     }
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
@@ -5708,11 +5546,11 @@ LBL_LTI_TEST: {
 LBL_LEI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_INT(value), 1)) {
-        INLINE_TEST_RESULT(AS_INT(value) <= GET_sB(inst));
-    }
     if (__builtin_expect(IS_NUMBER(value), 1)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) <= (double)GET_sB(inst));
+    }
+    if (IS_INT(value)) {
+        INLINE_TEST_RESULT(AS_INT(value) <= GET_sB(inst));
     }
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
@@ -5725,11 +5563,11 @@ LBL_LEI_TEST: {
 LBL_GTI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_INT(value), 1)) {
-        INLINE_TEST_RESULT(AS_INT(value) > GET_sB(inst));
-    }
     if (__builtin_expect(IS_NUMBER(value), 1)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) > (double)GET_sB(inst));
+    }
+    if (IS_INT(value)) {
+        INLINE_TEST_RESULT(AS_INT(value) > GET_sB(inst));
     }
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
@@ -5742,11 +5580,11 @@ LBL_GTI_TEST: {
 LBL_GEI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_INT(value), 1)) {
-        INLINE_TEST_RESULT(AS_INT(value) >= GET_sB(inst));
-    }
     if (__builtin_expect(IS_NUMBER(value), 1)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) >= (double)GET_sB(inst));
+    }
+    if (IS_INT(value)) {
+        INLINE_TEST_RESULT(AS_INT(value) >= GET_sB(inst));
     }
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
@@ -5801,6 +5639,68 @@ LBL_MODI_NEQI_TEST: {
     return INTERPRET_RUNTIME_ERROR;
 }
 
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_EQ_TEST:
+#endif
+LBL_EQ_TEST: {
+    Instruction inst = READ_INST();
+    Value va = R(GET_A(inst));
+    Value vb = R(GET_B(inst));
+    bool equal = va == vb ? !IS_NAN_NUMBER(va) :
+        (((IS_NUMERIC(va) && IS_NUMERIC(vb)) || (IS_STRING(va) && IS_STRING(vb))) &&
+         values_equal(va, vb));
+    INLINE_TEST_RESULT(equal);
+}
+
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_NEQ_TEST:
+#endif
+LBL_NEQ_TEST: {
+    Instruction inst = READ_INST();
+    Value va = R(GET_A(inst));
+    Value vb = R(GET_B(inst));
+    bool equal = va == vb ? !IS_NAN_NUMBER(va) :
+        (((IS_NUMERIC(va) && IS_NUMERIC(vb)) || (IS_STRING(va) && IS_STRING(vb))) &&
+         values_equal(va, vb));
+    INLINE_TEST_RESULT(!equal);
+}
+
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_LT_TEST:
+#endif
+LBL_LT_TEST: {
+    Instruction inst = READ_INST();
+    Value va = R(GET_A(inst));
+    Value vb = R(GET_B(inst));
+    if (__builtin_expect(IS_NUMBER(va) && IS_NUMBER(vb), 1)) {
+        INLINE_TEST_RESULT(AS_DOUBLE(va) < AS_DOUBLE(vb));
+    }
+    if (IS_NUMERIC(va) && IS_NUMERIC(vb)) {
+        INLINE_TEST_RESULT(AS_NUMBER(va) < AS_NUMBER(vb));
+    }
+    SAVE_FRAME();
+    operand_type_error(vm, true, va, vb);
+    return INTERPRET_RUNTIME_ERROR;
+}
+
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_LE_TEST:
+#endif
+LBL_LE_TEST: {
+    Instruction inst = READ_INST();
+    Value va = R(GET_A(inst));
+    Value vb = R(GET_B(inst));
+    if (__builtin_expect(IS_NUMBER(va) && IS_NUMBER(vb), 1)) {
+        INLINE_TEST_RESULT(AS_DOUBLE(va) <= AS_DOUBLE(vb));
+    }
+    if (IS_NUMERIC(va) && IS_NUMERIC(vb)) {
+        INLINE_TEST_RESULT(AS_NUMBER(va) <= AS_NUMBER(vb));
+    }
+    SAVE_FRAME();
+    operand_type_error(vm, true, va, vb);
+    return INTERPRET_RUNTIME_ERROR;
+}
+
 /* --- Logical --- */
 #if !defined(__GNUC__) && !defined(__clang__)
     case OP_NOT:
@@ -5836,6 +5736,19 @@ LBL_TESTJMP: {
     Instruction inst = READ_INST();
     if (IS_FALSEY(R(GET_AsBx_A(inst)))) {
         ip += GET_AsBx_sBx(inst);
+        DISPATCH();
+    }
+    DISPATCH();
+}
+
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_TRUEJMP:
+#endif
+LBL_TRUEJMP: {
+    Instruction inst = READ_INST();
+    if (!IS_FALSEY(R(GET_AsBx_A(inst)))) {
+        ip += GET_AsBx_sBx(inst);
+        DISPATCH();
     }
     DISPATCH();
 }
@@ -6021,7 +5934,7 @@ LBL_FORLOOP: {
             R(a) = INT_VAL((int32_t)next);
             CHECK_INTERRUPT();
             ip += GET_AsBx_sBx(inst);
-            DISPATCH_RANGE_BODY_OR_NORMAL();
+            DISPATCH();
         }
         DISPATCH();
     }
@@ -6054,7 +5967,7 @@ LBL_FORLOOP_INC: {
             R(a) = INT_VAL((int32_t)next);
             CHECK_INTERRUPT();
             ip += GET_AsBx_sBx(inst);
-            DISPATCH_RANGE_BODY_OR_NORMAL();
+            DISPATCH();
         }
         DISPATCH();
     }
@@ -6086,7 +5999,7 @@ LBL_FORLOOP_NUM: {
             R(a) = NUMBER_VAL(next);
             CHECK_INTERRUPT();
             ip += GET_AsBx_sBx(inst);
-            DISPATCH_RANGE_BODY_OR_NORMAL();
+            DISPATCH();
         }
         DISPATCH();
     }
@@ -6110,7 +6023,7 @@ LBL_FORLOOP_INC_NUM: {
             R(a) = NUMBER_VAL(next);
             CHECK_INTERRUPT();
             ip += GET_AsBx_sBx(inst);
-            DISPATCH_RANGE_BODY_OR_NORMAL();
+            DISPATCH();
         }
         DISPATCH();
     }
@@ -6164,7 +6077,7 @@ LBL_FORLOOP_STEP: {
 range_loop_back: {
     CHECK_INTERRUPT();
     ip += GET_AsBx_sBx(ip[-1]);
-    DISPATCH_RANGE_BODY_OR_NORMAL();
+    DISPATCH();
 }
 /* Closures */
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -6226,9 +6139,8 @@ LBL_CLOSURE: {
     k = call_fn__->chunk.constants;                                             \
     frame->ip = ip;                                                             \
     frame->slots = slots;                                                       \
-    int call_new_top__ = (int)(slots - vm->stack) + call_reg_need__;            \
-    if (call_new_top__ > vm->stack_top) vm->stack_top = call_new_top__;         \
-    if (call_new_top__ > vm->stack_size) vm->stack_size = call_new_top__;       \
+    if (call_needed__ > vm->stack_top) vm->stack_top = call_needed__;           \
+    if (call_needed__ > vm->stack_size) vm->stack_size = call_needed__;         \
     DISPATCH();                                                                 \
 } while (0)
 
@@ -6254,7 +6166,7 @@ LBL_CLOSURE: {
         ip = frame->ip;                                                         \
         k = frame->closure->function->chunk.constants;                          \
         STORE_NATIVE_RESULT(native__, slow_base__, 1, result__);                \
-        if (vm->yield_requested) return INTERPRET_YIELD;                         \
+        if (vm->yield_requested) goto coroutine_yielded;                         \
         DISPATCH();                                                             \
     }                                                                           \
     if (IS_FFI(slow_callee__)) {                                                \
@@ -6382,6 +6294,7 @@ LBL_CALLG: {
             native_arity_error(vm, native, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
+        SWITCH_IN_LOOP(native, base, arg_count, expected);
         vm->native_return_count = 0;
         void *previous_userdata = vm->calling_native_userdata;
         vm->calling_native_userdata = native->userdata;
@@ -6393,7 +6306,7 @@ LBL_CALLG: {
         ip = frame->ip;
         k = frame->closure->function->chunk.constants;
         STORE_NATIVE_RESULT(native, base, expected, result);
-        if (vm->yield_requested) return INTERPRET_YIELD;
+        if (vm->yield_requested) goto coroutine_yielded;
         DISPATCH();
     }
 
@@ -6425,7 +6338,7 @@ LBL_CALLG: {
         ip = frame->ip;
         k = frame->closure->function->chunk.constants;
         STORE_SINGLE_RESULT(base, expected, result);
-        if (vm->yield_requested) return INTERPRET_YIELD;
+        if (vm->yield_requested) goto coroutine_yielded;
         DISPATCH();
     }
 
@@ -6491,6 +6404,7 @@ LBL_CALLG: {
             native_arity_error(vm, native, arg_count);                             \
             return INTERPRET_RUNTIME_ERROR;                                        \
         }                                                                          \
+        SWITCH_IN_LOOP(native, base, arg_count, expected);                         \
         vm->native_return_count = 0;                                               \
         void *previous_userdata = vm->calling_native_userdata;                     \
         vm->calling_native_userdata = native->userdata;                            \
@@ -6502,7 +6416,7 @@ LBL_CALLG: {
         ip = frame->ip;                                                            \
         k = frame->closure->function->chunk.constants;                             \
         STORE_NATIVE_RESULT(native, base, expected, result);                       \
-        if (vm->yield_requested) return INTERPRET_YIELD;                           \
+        if (vm->yield_requested) goto coroutine_yielded;                           \
         DISPATCH();                                                                \
     }                                                                              \
     if (IS_FFI(callee)) {                                                          \
@@ -6593,7 +6507,7 @@ LBL_MCALL: {
             method_ic->method = callee;                                                \
         }                                                                              \
     } else if (IS_DICT(self)) {                                                        \
-        dict_get_mono_cached(AS_DICT(self), name, &callee);                            \
+        dict_get_field(AS_DICT(self), name, &callee);                            \
     } else if (IS_NATIVE_HANDLE(self)) {                                                \
         dict_get(AS_NATIVE_HANDLE(self)->methods, name, &callee);                      \
     }                                                                                  \
@@ -6668,9 +6582,12 @@ LBL_ADDUP: {
     Value *loc = upvalue->location;
     Value vb = *loc;
     Value vc = R(GET_B(inst));
-    if (__builtin_expect(IS_INT(vb) && IS_INT(vc), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
+        *loc = NUMBER_VAL(AS_DOUBLE(vb) + AS_DOUBLE(vc));
+        DISPATCH();   /* a number needs no write barrier */
+    } else if (IS_INT(vb) && IS_INT(vc)) {
         *loc = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
-    } else if (__builtin_expect(IS_NUMERIC(vb) && IS_NUMERIC(vc), 1)) {
+    } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         *loc = NUMBER_VAL(AS_NUMBER(vb) + AS_NUMBER(vc));
     } else if (IS_OBJ(vb) && IS_OBJ(vc) &&
                AS_OBJ(vb)->type == OBJ_STRING && AS_OBJ(vc)->type == OBJ_STRING) {
@@ -6697,10 +6614,10 @@ LBL_ADDLOCAL: {
     int target = GET_A(inst);
     Value vb = R(target);
     Value vc = R(GET_B(inst));
-    if (__builtin_expect(IS_INT(vb) && IS_INT(vc), 1)) {
-        R(target) = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
-    } else if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
         R(target) = NUMBER_VAL(AS_DOUBLE(vb) + AS_DOUBLE(vc));
+    } else if (IS_INT(vb) && IS_INT(vc)) {
+        R(target) = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         R(target) = NUMBER_VAL(AS_NUMBER(vb) + AS_NUMBER(vc));
     } else if (IS_OBJ(vb) && IS_OBJ(vc) &&
@@ -6715,7 +6632,7 @@ LBL_ADDLOCAL: {
         operand_type_error(vm, false, vb, vc);
         return INTERPRET_RUNTIME_ERROR;
     }
-    DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP(OP_ADDLOCAL, LBL_ADDLOCAL);
+    DISPATCH();
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -6726,10 +6643,10 @@ LBL_SUBLOCAL: {
     int target = GET_A(inst);
     Value vb = R(target);
     Value vc = R(GET_B(inst));
-    if (__builtin_expect(IS_INT(vb) && IS_INT(vc), 1)) {
-        R(target) = int_or_number((long long)AS_INT(vb) - (long long)AS_INT(vc));
-    } else if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
+    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
         R(target) = NUMBER_VAL(AS_DOUBLE(vb) - AS_DOUBLE(vc));
+    } else if (IS_INT(vb) && IS_INT(vc)) {
+        R(target) = int_or_number((long long)AS_INT(vb) - (long long)AS_INT(vc));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         R(target) = NUMBER_VAL(AS_NUMBER(vb) - AS_NUMBER(vc));
     } else {
@@ -6737,7 +6654,7 @@ LBL_SUBLOCAL: {
         operand_type_error(vm, false, vb, vc);
         return INTERPRET_RUNTIME_ERROR;
     }
-    DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP(OP_SUBLOCAL, LBL_SUBLOCAL);
+    DISPATCH();
 }
 
 #define LOCAL_FIELD_PROP_UPDATE(label, opcode, operator, subtract, allow_concat) do {    \
@@ -6750,12 +6667,13 @@ label: {                                                                        
     Value rhs = NULL_VAL;                                                                \
     if (__builtin_expect(IS_DICT(obj), 1)) {                                             \
         ObjDict *dict = AS_DICT(obj);                                                    \
-        if (__builtin_expect(dict->mono_cache_key == name, 1)) {                        \
-            rhs = dict->mono_cache_value;                                                \
+        const Value *recent = dict_recent_value(dict, name);                             \
+        if (__builtin_expect(recent != NULL, 1)) {                                       \
+            rhs = *recent;                                                               \
             if (__builtin_expect(IS_NUMBER(lhs) && IS_NUMBER(rhs), 1)) {                 \
                 R(target) = NUMBER_VAL(AS_DOUBLE(lhs) operator AS_DOUBLE(rhs));          \
                 SKIP_ERROR_TEST();                                                       \
-                DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP((opcode), label);                     \
+                DISPATCH();                             \
             }                                                                            \
         }                                                                                \
     } else if (IS_INSTANCE(obj)) {                                                       \
@@ -6771,7 +6689,7 @@ label: {                                                                        
             if (__builtin_expect(IS_NUMBER(lhs) && IS_NUMBER(rhs), 1)) {                \
                 R(target) = NUMBER_VAL(AS_DOUBLE(lhs) operator AS_DOUBLE(rhs));          \
                 SKIP_ERROR_TEST();                                                       \
-                DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP((opcode), label);                     \
+                DISPATCH();                             \
             }                                                                            \
         }                                                                                \
     }                                                                                    \
@@ -6787,7 +6705,7 @@ label: {                                                                        
     if (update_result == LOCAL_FIELD_UPDATE_OK) {                                       \
         R(target) = result;                                                              \
         SKIP_ERROR_TEST();                                                               \
-        DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP((opcode), label);                             \
+        DISPATCH();                                     \
     }                                                                                    \
     FAIL_TO_ERROR_TEST(error);                                                           \
     DISPATCH();                                                                          \
@@ -6826,10 +6744,10 @@ label: {                                                                       \
         return INTERPRET_RUNTIME_ERROR;                                        \
     }                                                                          \
     Value lhs = R(target);                                                     \
-    if (__builtin_expect(IS_INT(lhs), 1)) {                                    \
-        R(target) = int_or_number((long long)AS_INT(lhs) operator (long long)length); \
-    } else if (__builtin_expect(IS_NUMBER(lhs), 1)) {                          \
+    if (__builtin_expect(IS_NUMBER(lhs), 1)) {                          \
         R(target) = NUMBER_VAL(AS_DOUBLE(lhs) operator (double)length);        \
+    } else if (IS_INT(lhs)) {                                    \
+        R(target) = int_or_number((long long)AS_INT(lhs) operator (long long)length); \
     } else if (IS_NUMERIC(lhs)) {                                              \
         R(target) = NUMBER_VAL(AS_NUMBER(lhs) operator (double)length);        \
     } else {                                                                   \
@@ -6890,17 +6808,7 @@ label: {                                                                  \
     Value vt = R(target);                                                  \
     Value vs = R(GET_B(inst));                                             \
     Value vk = K(GET_C(inst));                                             \
-    if (__builtin_expect(IS_INT(vt) && IS_INT(vk), 1)) {                   \
-        long long _base = (long long)AS_INT(vt);                           \
-        long long _scale = (long long)AS_INT(vk);                          \
-        if (__builtin_expect(IS_INT(vs), 1)) {                             \
-            R(target) = int_or_number(_base op ((long long)AS_INT(vs) * _scale)); \
-            DISPATCH();                                                    \
-        } else if (IS_NUMBER(vs)) {                                        \
-            R(target) = NUMBER_VAL((double)_base op (AS_DOUBLE(vs) * (double)_scale)); \
-            DISPATCH();                                                    \
-        }                                                                  \
-    } else if (__builtin_expect(IS_NUMBER(vt) && IS_NUMBER(vk), 1)) {       \
+    if (__builtin_expect(IS_NUMBER(vt) && IS_NUMBER(vk), 1)) {       \
         double base = AS_DOUBLE(vt);                                       \
         double scale = AS_DOUBLE(vk);                                      \
         if (__builtin_expect(IS_INT(vs), 1)) {                             \
@@ -6908,6 +6816,16 @@ label: {                                                                  \
             DISPATCH();                                                    \
         } else if (IS_NUMBER(vs)) {                                        \
             R(target) = NUMBER_VAL(base op (AS_DOUBLE(vs) * scale));       \
+            DISPATCH();                                                    \
+        }                                                                  \
+    } else if (IS_INT(vt) && IS_INT(vk)) {                   \
+        long long _base = (long long)AS_INT(vt);                           \
+        long long _scale = (long long)AS_INT(vk);                          \
+        if (__builtin_expect(IS_INT(vs), 1)) {                             \
+            R(target) = int_or_number(_base op ((long long)AS_INT(vs) * _scale)); \
+            DISPATCH();                                                    \
+        } else if (IS_NUMBER(vs)) {                                        \
+            R(target) = NUMBER_VAL((double)_base op (AS_DOUBLE(vs) * (double)_scale)); \
             DISPATCH();                                                    \
         }                                                                  \
     } else if (IS_NUMERIC(vt) && IS_NUMERIC(vs) && IS_NUMERIC(vk)) {      \
@@ -6926,8 +6844,8 @@ label: {                                                                  \
     Value vt = R(target);                                                  \
     Value vs = R(GET_B(inst));                                             \
     double divisor = (double)GET_sC(inst);                                 \
-    if (__builtin_expect(IS_INT(vt), 1)) {                                \
-        double base = (double)AS_INT(vt);                                  \
+    if (__builtin_expect(IS_NUMBER(vt), 1)) {                      \
+        double base = AS_DOUBLE(vt);                                       \
         if (__builtin_expect(IS_INT(vs), 1)) {                             \
             R(target) = NUMBER_VAL(base op ((double)AS_INT(vs) / divisor)); \
             DISPATCH();                                                    \
@@ -6935,8 +6853,8 @@ label: {                                                                  \
             R(target) = NUMBER_VAL(base op (AS_DOUBLE(vs) / divisor));     \
             DISPATCH();                                                    \
         }                                                                  \
-    } else if (__builtin_expect(IS_NUMBER(vt), 1)) {                      \
-        double base = AS_DOUBLE(vt);                                       \
+    } else if (IS_INT(vt)) {                                \
+        double base = (double)AS_INT(vt);                                  \
         if (__builtin_expect(IS_INT(vs), 1)) {                             \
             R(target) = NUMBER_VAL(base op ((double)AS_INT(vs) / divisor)); \
             DISPATCH();                                                    \
@@ -7044,50 +6962,7 @@ LBL_CALL: {
     Value callee = R(base);
 
     if (__builtin_expect(IS_CLOSURE(callee), 1)) {
-        ObjClosure *closure = AS_CLOSURE(callee);
-        ObjFunction *fn = closure->function;
-        CHECK_INTERRUPT();
-
-        if (__builtin_expect(fn->arity != arg_count, 0)) {
-            SAVE_FRAME();
-            call_arity_error(vm, fn, arg_count);
-            return INTERPRET_RUNTIME_ERROR;
-        }
-        if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {
-            SAVE_FRAME();
-            stack_overflow_error(vm);
-            return INTERPRET_RUNTIME_ERROR;
-        }
-
-        int reg_need = fn->reg_count > 0 ? fn->reg_count : MAX_REGISTERS;
-        int needed = (int)(slots - vm->stack) + base + reg_need;
-        if (__builtin_expect(vm->stack_capacity < needed, 0)) {
-            SAVE_FRAME();
-            ensure_stack(vm, needed);
-            slots = frame->slots;
-        }
-        frame->ip = ip;
-
-        CallFrame *new_frame = &vm->frames[vm->frame_count++];
-        new_frame->closure = closure;
-        new_frame->call_dest = base;
-        new_frame->expected_returns = expected;
-        new_frame->caller_stack_top = vm->stack_top;
-
-        frame = new_frame;
-        slots = slots + base;
-        ip = fn->chunk.code;
-        k = fn->chunk.constants;
-
-        frame->ip = ip;
-        frame->slots = slots;
-
-        /* Update stack_top for GC scanning */
-        { int new_top = (int)(slots - vm->stack) + reg_need;
-          if (new_top > vm->stack_top) vm->stack_top = new_top;
-          if (new_top > vm->stack_size) vm->stack_size = new_top; }
-
-        DISPATCH();
+        CALL_CLOSURE_FAST(AS_CLOSURE(callee), base, arg_count, expected);
     }
 
     SAVE_FRAME();
@@ -7098,6 +6973,7 @@ LBL_CALL: {
             native_arity_error(vm, native, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
+        SWITCH_IN_LOOP(native, base, arg_count, expected);
         vm->native_return_count = 0;
         void *previous_userdata = vm->calling_native_userdata;
         vm->calling_native_userdata = native->userdata;
@@ -7109,7 +6985,7 @@ LBL_CALL: {
         ip = frame->ip;
         k = frame->closure->function->chunk.constants;
         STORE_NATIVE_RESULT(native, base, expected, result);
-        if (vm->yield_requested) return INTERPRET_YIELD;
+        if (vm->yield_requested) goto coroutine_yielded;
         DISPATCH();
     }
 
@@ -7165,6 +7041,24 @@ LBL_CALL: {
 #endif
 LBL_RETURN: {
     Instruction inst = READ_INST();
+    /* Most functions return one value or none, the caller keeps one or none,
+       and nothing captured a variable of the function. */
+    if (__builtin_expect(GET_B(inst) <= 1 && (unsigned)frame->expected_returns <= 1 &&
+                         vm->frame_count > 1 &&
+                         (!vm->open_upvalues || vm->open_upvalues->location < slots), 1)) {
+        Value result = GET_B(inst) ? R(GET_A(inst)) : NULL_VAL;
+        /* The caller's register for the result, which is free when it keeps
+           none. */
+        Value *dest = slots;
+        vm->stack_top = frame->caller_stack_top;
+        vm->frame_count--;
+        frame--;
+        slots = frame->slots;
+        ip = frame->ip;
+        k = frame->closure->function->chunk.constants;
+        *dest = result;
+        DISPATCH();
+    }
     int first = GET_A(inst);
     int ret_count = GET_B(inst);
     if (ret_count == 0) {
@@ -7252,7 +7146,7 @@ LBL_GETINDEX: {
             ? arr->items[i] : NULL_VAL;
     } else if (IS_DICT(obj) && IS_STRING(idx)) {
         Value val;
-        if (dict_get_mono_cached(AS_DICT(obj), AS_STRING(idx), &val)) {
+        if (dict_get_field(AS_DICT(obj), AS_STRING(idx), &val)) {
             R(GET_A(inst)) = val;
         } else {
             R(GET_A(inst)) = NULL_VAL;
@@ -7265,8 +7159,7 @@ LBL_GETINDEX: {
         int i;
         if (numeric_to_int(idx, &i) && i >= 0 && i < str->length) {
             SAVE_FRAME();
-            char ch = string_char_at(str, i);
-            R(GET_A(inst)) = OBJ_VAL(copy_string(vm, &ch, 1));
+            R(GET_A(inst)) = OBJ_VAL(copy_string(vm, string_byte_at(vm, str, i), 1));
             LOAD_FRAME();
         } else {
             R(GET_A(inst)) = NULL_VAL;
@@ -7305,8 +7198,7 @@ LBL_GETINDEX_TRY: {
         int i;
         if (IS_NUMERIC(idx) && numeric_to_int(idx, &i) && i >= 0 && i < str->length) {
             SAVE_FRAME();
-            char ch = string_char_at(str, i);
-            result = OBJ_VAL(copy_string(vm, &ch, 1));
+            result = OBJ_VAL(copy_string(vm, string_byte_at(vm, str, i), 1));
             LOAD_FRAME();
             ok = true;
         }
@@ -7440,7 +7332,6 @@ LBL_GETFIELD: {
                               (FIELD_IC_SIZE - 1);
         FieldICEntry *field_ic = &vm->field_ic[field_slot];
         if (__builtin_expect(field_ic->klass == klass && field_ic->name == name, 1)) {
-            TRY_FUSE_NUMERIC_FIELD_ADD(inst_obj, field_ic->index, inst);
             R(GET_A(inst)) = inst_obj->fields[field_ic->index];
             DISPATCH();
         }
@@ -7450,8 +7341,71 @@ LBL_GETFIELD: {
             field_ic->klass = klass;
             field_ic->name = name;
             field_ic->index = idx;
-            TRY_FUSE_NUMERIC_FIELD_ADD(inst_obj, idx, inst);
             R(GET_A(inst)) = inst_obj->fields[idx];
+            DISPATCH();
+        }
+    }
+    field_obj = obj;
+    field_name = name;
+    field_dest = GET_A(inst);
+    goto field_get_generic;
+}
+
+    /* The sum and the write that follow (see followed_by_field_update() in
+       serialize.c), done at once when both numbers are doubles. */
+    #define TRY_FIELD_UPDATE(instance, field_index, words_to_skip) do {            \
+        Instruction math = *ip;                                                   \
+        OpCode math_op = (OpCode)GET_OPCODE(math);                                \
+        Value *field = &(instance)->fields[(field_index)];                        \
+        Value amount = math_op == OP_ADD || math_op == OP_SUB                      \
+            ? R(GET_C(math)) : NUMBER_VAL((double)GET_sC(math));                  \
+        if (__builtin_expect(IS_NUMBER(*field) && IS_NUMBER(amount), 1)) {         \
+            *field = NUMBER_VAL(math_op == OP_ADD || math_op == OP_ADDI            \
+                ? AS_DOUBLE(*field) + AS_DOUBLE(amount)                           \
+                : AS_DOUBLE(*field) - AS_DOUBLE(amount));                         \
+            ip += (words_to_skip);                                                \
+            DISPATCH();                                                          \
+        }                                                                         \
+    } while (0)
+
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_UPDATEFIELD:
+#endif
+LBL_UPDATEFIELD: {
+    Instruction inst = READ_INST();
+    Value obj = R(GET_B(inst));
+    ObjString *name = AS_STRING(K(GET_C(inst)));
+    if (__builtin_expect(IS_INSTANCE(obj), 1)) {
+        ObjInstance *instance = AS_INSTANCE(obj);
+        ObjStruct *klass = instance->klass;
+        uint32_t slot = (((uint32_t)(uintptr_t)klass) ^ ((uint32_t)(uintptr_t)name >> 4)) &
+                        (FIELD_IC_SIZE - 1);
+        FieldICEntry *cached = &vm->field_ic[slot];
+        if (__builtin_expect(cached->klass == klass && cached->name == name, 1)) {
+            TRY_FIELD_UPDATE(instance, cached->index, 2);
+        }
+    }
+    /* Anything else runs the three instructions one by one, this one as a
+       GETFIELD, which has the same operands. */
+    ip--;
+    goto LBL_GETFIELD;
+}
+
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_UPDATEFIELD_IDX:
+#endif
+LBL_UPDATEFIELD_IDX: {
+    Instruction inst = READ_INST();
+    Instruction name_aux = READ_INST();
+    ObjString *name = AS_STRING(K(GET_Bx(name_aux)));
+    Value obj = R(GET_B(inst));
+    int idx = GET_C(inst);
+    if (__builtin_expect(IS_INSTANCE(obj), 1)) {
+        ObjInstance *instance = AS_INSTANCE(obj);
+        ObjStruct *klass = instance->klass;
+        if (__builtin_expect(idx < klass->field_count && klass->field_names[idx] == name, 1)) {
+            TRY_FIELD_UPDATE(instance, idx, 3);
+            R(GET_A(inst)) = instance->fields[idx];
             DISPATCH();
         }
     }
@@ -7476,7 +7430,6 @@ LBL_GETFIELD_IDX: {
         ObjInstance *inst_obj = AS_INSTANCE(obj);
         ObjStruct *klass = inst_obj->klass;
         if (__builtin_expect(idx < klass->field_count && klass->field_names[idx] == name, 1)) {
-            TRY_FUSE_NUMERIC_FIELD_ADD_IDX(inst_obj, idx, inst, name_aux);
             R(GET_A(inst)) = inst_obj->fields[idx];
             DISPATCH();
         }
@@ -7523,7 +7476,7 @@ field_get_generic: {
         R(dest) = NULL_VAL;
     } else if (IS_DICT(obj)) {
         Value val;
-        if (dict_get_mono_cached(AS_DICT(obj), name, &val)) {
+        if (dict_get_field(AS_DICT(obj), name, &val)) {
             R(dest) = val;
         } else {
             R(dest) = NULL_VAL;
@@ -7574,7 +7527,7 @@ LBL_GETFIELD_TRY: {
     Value result = NULL_VAL;
 
     if (__builtin_expect(IS_DICT(obj), 1)) {
-        if (dict_get_mono_cached(AS_DICT(obj), name, &result)) {
+        if (dict_get_field(AS_DICT(obj), name, &result)) {
             R(dest) = result;
             R(dest + 1) = NULL_VAL;
             DISPATCH();
@@ -7627,7 +7580,7 @@ LBL_GETFIELD_PROP: {
     Value result = NULL_VAL;
 
     if (__builtin_expect(IS_DICT(obj), 1)) {
-        if (dict_get_mono_cached(AS_DICT(obj), name, &result)) {
+        if (dict_get_field(AS_DICT(obj), name, &result)) {
             R(dest) = result;
             SKIP_ERROR_TEST();
             DISPATCH();
@@ -7810,7 +7763,7 @@ LBL_ITER_PREP: {
         return INTERPRET_RUNTIME_ERROR;
     }
     /* R[A] is the position in the iterable, which is in R[A - 1]. */
-    R(GET_A(inst)) = NUMBER_VAL(0);
+    R(GET_A(inst)) = INT_VAL(0);
     DISPATCH();
 }
 
@@ -7825,8 +7778,19 @@ LBL_ITER_NEXT: {
     Instruction inst = READ_INST();
     int var_reg = GET_A(inst);
     int iter_reg = GET_B(inst);
+    Value position = R(iter_reg);
+    if (__builtin_expect(IS_INT(position) && IS_ARRAY(R(iter_reg - 1)) && !GET_C(inst), 1)) {
+        ObjArray *array = AS_ARRAY(R(iter_reg - 1));
+        uint32_t next = (uint32_t)AS_INT(position);
+        if (__builtin_expect(next < (uint32_t)array->count, 1)) {
+            R(var_reg) = array->items[next];
+            R(iter_reg) = INT_VAL((int32_t)(next + 1));
+            ip++;
+            DISPATCH();
+        }
+    }
     int idx;
-    if (!numeric_to_int(R(iter_reg), &idx) || idx < 0) {
+    if (!numeric_to_int(position, &idx) || idx < 0) {
         SAVE_FRAME();
         vm_runtime_error(vm, "Iterator state is invalid.");
         return INTERPRET_RUNTIME_ERROR;
@@ -7847,7 +7811,7 @@ LBL_ITER_NEXT: {
         } else {
             R(var_reg) = arr->items[idx];
         }
-        R(iter_reg) = NUMBER_VAL(idx + 1);
+        R(iter_reg) = INT_VAL(idx + 1);
     } else if (IS_DICT(iterable)) {
         ObjDict *dict = AS_DICT(iterable);
         while (idx < dict->entry_count &&
@@ -7859,7 +7823,7 @@ LBL_ITER_NEXT: {
         }
         R(var_reg) = dict->entries[idx].key;
         R(var_reg + 1) = dict->entries[idx].value;
-        R(iter_reg) = NUMBER_VAL(idx + 1);
+        R(iter_reg) = INT_VAL(idx + 1);
     } else {
         DISPATCH();
     }
@@ -7889,7 +7853,7 @@ LBL_ADDSUB: {
         fused_operand_type_error(vm, vb, vc, true, vd, false);
         return INTERPRET_RUNTIME_ERROR;
     }
-    DISPATCH_OR_RUN_ADJACENT_ARITHMETIC();
+    DISPATCH();
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -7913,7 +7877,7 @@ LBL_SUBADD: {
         fused_operand_type_error(vm, vb, vc, false, vd, false);
         return INTERPRET_RUNTIME_ERROR;
     }
-    DISPATCH_OR_RUN_ADJACENT_ARITHMETIC();
+    DISPATCH();
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -7937,7 +7901,7 @@ LBL_MULADD: {
         fused_operand_type_error(vm, vb, vc, false, vd, false);
         return INTERPRET_RUNTIME_ERROR;
     }
-    DISPATCH_OR_RUN_ADJACENT_ARITHMETIC();
+    DISPATCH();
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -7961,7 +7925,7 @@ LBL_MULSUB: {
         fused_operand_type_error(vm, vb, vc, false, vd, false);
         return INTERPRET_RUNTIME_ERROR;
     }
-    DISPATCH_OR_RUN_ADJACENT_ARITHMETIC();
+    DISPATCH();
 }
 
 /* --- Fused Comparison-of-Sum --- */
@@ -7978,13 +7942,7 @@ LBL_ADD_GT_TEST: {
         fused_operand_type_error(vm, va, vb, true, INT_VAL(GET_sC(inst)), true);
         return INTERPRET_RUNTIME_ERROR;
     }
-    if (result) {
-        ip++;
-    } else {
-        Instruction jmp = *ip++;
-        ip += GET_sBx(jmp);
-    }
-    DISPATCH();
+    INLINE_TEST_RESULT(result);
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -8000,13 +7958,7 @@ LBL_ADD_GE_TEST: {
         fused_operand_type_error(vm, va, vb, true, INT_VAL(GET_sC(inst)), true);
         return INTERPRET_RUNTIME_ERROR;
     }
-    if (result) {
-        ip++;
-    } else {
-        Instruction jmp = *ip++;
-        ip += GET_sBx(jmp);
-    }
-    DISPATCH();
+    INLINE_TEST_RESULT(result);
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -8029,13 +7981,7 @@ LBL_SUB_GT_TEST: {
         fused_operand_type_error(vm, va, vb, false, INT_VAL(imm), true);
         return INTERPRET_RUNTIME_ERROR;
     }
-    if (result) {
-        ip++;
-    } else {
-        Instruction jmp = *ip++;
-        ip += GET_sBx(jmp);
-    }
-    DISPATCH();
+    INLINE_TEST_RESULT(result);
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -8058,13 +8004,7 @@ LBL_SUB_GE_TEST: {
         fused_operand_type_error(vm, va, vb, false, INT_VAL(imm), true);
         return INTERPRET_RUNTIME_ERROR;
     }
-    if (result) {
-        ip++;
-    } else {
-        Instruction jmp = *ip++;
-        ip += GET_sBx(jmp);
-    }
-    DISPATCH();
+    INLINE_TEST_RESULT(result);
 }
 
 /* --- Misc --- */
@@ -8132,6 +8072,54 @@ LBL_INVALID_OPCODE:
     } /* end switch */
 #endif
 
+    /* coroutine.resume and yield change to the other context and go on in this
+       loop. What they cannot do here, such as an error or a yield to C code,
+       their native functions do. The countdown is stored, so that code which
+       only resumes failing coroutines still reaches the check for interrupts. */
+switch_coroutine: {
+    Value *args = &R(switch_base + 1);
+    ContextSlot *entered = entered_in_loop(vm);
+    if (switch_native->function == native_coroutine_resume) {
+        ObjCoroutine *co = coroutine_to_enter(vm, switch_arg_count, args);
+        if (co) {
+            vm->interrupt_counter = interrupt_counter;
+            enter_coroutine(vm, co, switch_base, switch_expected);
+            LOAD_FRAME();
+            DISPATCH();
+        }
+    } else if (entered) {
+        leave_coroutine(vm, entered, COROUTINE_SUSPENDED, args, switch_arg_count);
+        for (int i = 0; i < switch_expected; i++) R(switch_base + i) = NULL_VAL;
+        LOAD_FRAME();
+        DISPATCH();
+    }
+    vm->native_return_count = 0;
+    Value result = switch_native->function(vm, switch_arg_count, args);
+    if (vm->last_error_message[0] != '\0') return INTERPRET_RUNTIME_ERROR;
+    LOAD_FRAME();
+    STORE_NATIVE_RESULT(switch_native, switch_base, switch_expected, result);
+    if (vm->yield_requested) goto coroutine_yielded;
+    DISPATCH();
+}
+    /* A coroutine gives the VM back: to its caller in this loop, or to the C
+       code that started the loop for it. */
+coroutine_yielded: {
+    ContextSlot *entered = entered_in_loop(vm);
+    vm->interrupt_counter = interrupt_counter;
+    if (!entered) return INTERPRET_YIELD;
+    leave_coroutine(vm, entered, COROUTINE_SUSPENDED, vm->yield_values, vm->yield_count);
+    LOAD_FRAME();
+    DISPATCH();
+}
+bottom_frame_returned: {
+    ContextSlot *entered = entered_in_loop(vm);
+    vm->interrupt_counter = interrupt_counter;
+    if (!entered) return INTERPRET_OK;
+    leave_coroutine(vm, entered, COROUTINE_DEAD, vm->yield_values, vm->yield_count);
+    LOAD_FRAME();
+    DISPATCH();
+}
+
     #undef READ_INST
     #undef DISPATCH
     #undef R
@@ -8146,6 +8134,19 @@ LBL_INVALID_OPCODE:
     #undef STORE_COMPARISON_RESULT
     #undef STORE_SINGLE_RESULT
     #undef STORE_NATIVE_RESULT
+    #undef SWITCH_IN_LOOP
+}
+
+/* Runs the current frame until it returns, yields or fails. An error in a
+   coroutine that the loop entered itself goes to the code that resumed it. */
+static InterpretResult vm_execute(VM *vm) {
+    for (;;) {
+        InterpretResult result = run_dispatch_loop(vm);
+        if (result != INTERPRET_RUNTIME_ERROR) return result;
+        ContextSlot *entered = entered_in_loop(vm);
+        if (!entered) return result;
+        leave_failed_coroutine(vm, entered);
+    }
 }
 
 /* ========================================================================
@@ -8504,7 +8505,6 @@ InterpretResult vm_run_function(VM *vm, ObjFunction *function) {
     }
 
     close_upvalues(vm, vm->stack);
-    clear_upvalue_cache(vm);
     if (result != INTERPRET_OK) {
         vm->task_queue.count = 0;
     }
@@ -8536,7 +8536,6 @@ static InterpretResult run_queued_tasks(VM *vm) {
         vm->frame_count = 0;
     }
     if (result != INTERPRET_OK) vm->task_queue.count = 0;
-    clear_upvalue_cache(vm);
     vm->calling_native_userdata = NULL;
     return result;
 }
@@ -8634,24 +8633,23 @@ InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
     /* Inside a running script, the call gets its own stack and frames, as a
        coroutine does, and the script's are saved where the GC can see them.
        Between runs the VM's own stack is free. */
-    SavedVMContext caller;
+    ContextSlot *slot = NULL;
     if (nested) {
-        save_vm_context(vm, &caller);
-        vm->saved_contexts = &caller;
         int capacity = reg_need < STACK_INIT_SIZE ? STACK_INIT_SIZE : reg_need;
         Value *stack = malloc(sizeof(Value) * (size_t)capacity);
         if (!stack) {
-            vm->saved_contexts = caller.next;
             vm_runtime_error(vm, "Out of memory starting a host call.");
             return INTERPRET_RUNTIME_ERROR;
         }
+        slot = take_context_slot(vm);
+        save_vm_context(vm, &slot->saved);
+        vm->saved_contexts = &slot->saved;
         vm->stack = stack;
         vm->stack_capacity = capacity;
         vm->open_upvalues = NULL;
         vm->current_coroutine = NULL;
         vm->yield_requested = false;
         vm->native_return_count = 0;
-        clear_upvalue_cache(vm);
         vm->host_call_depth++;
     } else {
         ensure_stack(vm, reg_need);
@@ -8699,8 +8697,9 @@ InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
     if (nested) {
         free(vm->stack);
         vm->host_call_depth--;
-        vm->saved_contexts = caller.next;
-        restore_vm_context(vm, &caller);
+        vm->saved_contexts = slot->saved.next;
+        restore_vm_context(vm, &slot->saved);
+        give_back_context_slot(vm, slot);
     } else if (result == INTERPRET_OK) {
         result = run_queued_tasks(vm);
     } else {
@@ -8735,15 +8734,18 @@ InterpretResult vm_resume(VM *vm, Value coroutine, Value *results, int max_resul
                                               : "This coroutine is already running.");
         return INTERPRET_RUNTIME_ERROR;
     }
+    if (vm->coroutine_depth >= MG_MAX_COROUTINE_DEPTH) {
+        vm_record_error(vm, "StateError", coroutine_depth_message, MG_MAX_COROUTINE_DEPTH);
+        return INTERPRET_RUNTIME_ERROR;
+    }
 
-    Value produced[256];
-    int produced_count = 0;
+    ContextSlot *slot = take_context_slot(vm);
     char *error = NULL;
-    InterpretResult result = run_coroutine(vm, co, false, produced, &produced_count, &error);
+    InterpretResult result = run_coroutine(vm, co, false, slot, &error);
     free(error);
-    if (result == INTERPRET_RUNTIME_ERROR) produced_count = 0;
+    if (result == INTERPRET_RUNTIME_ERROR) slot->produced_count = 0;
 
-    NativeArgRoot produced_root = {produced, produced_count, vm->native_arg_roots};
+    NativeArgRoot produced_root = {slot->produced, slot->produced_count, vm->native_arg_roots};
     vm->native_arg_roots = &produced_root;
     if (!nested) {
         if (result == INTERPRET_RUNTIME_ERROR) {
@@ -8756,8 +8758,10 @@ InterpretResult vm_resume(VM *vm, Value coroutine, Value *results, int max_resul
     vm->native_arg_roots = produced_root.previous;
 
     if (result == INTERPRET_OK || result == INTERPRET_YIELD) {
-        copy_call_results(produced, produced_count, results, max_results, result_count);
+        copy_call_results(slot->produced, slot->produced_count, results, max_results,
+                          result_count);
     }
+    give_back_context_slot(vm, slot);
     return result;
 }
 

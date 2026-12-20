@@ -17,7 +17,7 @@ use crate::native::NativeContext;
 use crate::value::Value;
 use crate::vm::{FunctionHandle, Vm, VmInner};
 
-/// The version of the runtime this program runs with, such as "1.3.0".
+/// The version of the runtime this program runs with, such as "1.3.1".
 pub fn version() -> &'static str {
     unsafe { CStr::from_ptr(sys::mg_version()) }
         .to_str()

@@ -1,0 +1,20 @@
+error: These imports go in a circle.
+ --> tests/modules/circle_b.mg:1:8
+  |
+1 | import "circle_a"
+  |        ^^^^^^^^^^ tests/modules/circle_a.mg imports tests/modules/circle_b.mg, which imports tests/modules/circle_a.mg
+  = hint: Move what the files share into another file that they all import.
+
+error: Cannot import "circle_b": it has 1 error.
+ --> tests/modules/circle_a.mg:1:8
+  |
+1 | import "circle_b"
+  |        ^^^^^^^^^^
+  = note: tests/modules/circle_b.mg:1:8: These imports go in a circle.
+
+error: Cannot import "tests/modules/circle_a": it has 2 errors.
+ --> tests/test_error_import_circle.mg:2:8
+  |
+2 | import "tests/modules/circle_a"
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: tests/modules/circle_b.mg:1:8: These imports go in a circle.

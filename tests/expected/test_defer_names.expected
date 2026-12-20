@@ -1,0 +1,8 @@
+shadowed:	outer
+returned:	inner
+loop:	0
+loop:	1
+shared:	2
+returned:	0
+returned:	1
+returned:	1	3	2

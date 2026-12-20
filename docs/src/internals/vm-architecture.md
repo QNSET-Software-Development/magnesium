@@ -12,7 +12,7 @@ Most scripting languages use stack-based VMs. Magnesium uses up to 256 registers
 
 The compiler assigns temporary values and locals to registers. A function call writes return values back into the caller's destination registers. If the caller asks for more return values than the callee returns, the VM fills the remaining destination registers with `null`.
 
-The instruction set has 111 opcodes, dispatched with computed goto. Every 1,024 calls and loop iterations the VM checks for cancellation, an expired deadline and memory that grew past the host's limit.
+The instruction set has 118 opcodes, dispatched with computed goto. Every 1,024 calls and loop iterations the VM checks for cancellation, an expired deadline and memory that grew past the host's limit.
 
 ## NaN Boxing
 
@@ -40,7 +40,7 @@ Four direct-mapped caches for hot-path lookups:
 - **Method** (128 entries): Method dispatch
 - **Dict** (256 entries): `dict.require`, and `?` lookups with a computed key (`d[key]?`)
 
-Every other dict read, including `d["key"]?` with a constant key, `d[key]` and `d.key`, uses a separate one-entry cache stored in each dict. `d<key>` compiles exactly like `d[key]`. A miss falls back to the hash table. Every collection, minor or major, clears the four caches, so no entry can match a new object that reuses a freed object's memory.
+Every other dict read, including `d["key"]?` with a constant key, `d[key]` and `d.key`, uses a small cache stored in each dict, which holds the last two text keys. Two, because code often uses two fields of a dict or a module in turn. `d<key>` compiles exactly like `d[key]`. A miss falls back to the hash table. Every collection, minor or major, clears the four caches, so no entry can match a new object that reuses a freed object's memory.
 
 ## Bytecode Format
 

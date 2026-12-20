@@ -654,6 +654,6 @@ fn test_runtime_version_matches_constants() {
             mg_version_number(),
             MG_VERSION_MAJOR * 10000 + MG_VERSION_MINOR * 100 + MG_VERSION_PATCH
         );
-        assert_eq!(mg_bytecode_format(), 0x0111);
+        assert_eq!(mg_bytecode_format(), 0x0112);
     }
 }

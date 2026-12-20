@@ -160,6 +160,7 @@ extern "C" {
     pub fn concat_strings(vm: *mut VM, a: *mut ObjString, b: *mut ObjString) -> *mut ObjString;
     pub fn string_chars(vm: *mut VM, string: *mut ObjString) -> *const c_char;
     pub fn string_char_at(string: *mut ObjString, index: c_int) -> c_char;
+    pub fn string_compute_hash(string: *mut ObjString) -> u32;
     pub fn new_function(vm: *mut VM) -> *mut ObjFunction;
     pub fn new_closure(vm: *mut VM, function: *mut ObjFunction) -> *mut ObjClosure;
     pub fn new_upvalue(vm: *mut VM, slot: *mut Value) -> *mut ObjUpvalue;

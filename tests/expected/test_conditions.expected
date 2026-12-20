@@ -1,0 +1,24 @@
+and:	 a b
+yes
+or:	 a b
+no
+not and:	 a b
+yes
+not or:	 a b
+yes
+mixed:	 a c d
+0 is true
+null and false are not
+values:	 a b c
+differences:	0
+true	true	false
+nan is neither
+nor with a number
+<<=!=	>>=!=	<=>===	>>=!=	<=>===
+<=>===	>>=!=
+while:	7	5
+break:	2
+elseif
+inlined
+on	off
+null	KeyError

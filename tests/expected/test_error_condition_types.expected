@@ -1,0 +1,8 @@
+error[RuntimeError]: This comparison needs numbers, but got a string ("five").
+ --> tests/test_error_condition_types.mg:3:27
+  |
+3 |     if limit > 1 and name < limit then
+  |                           ^
+  = hint: Strings can be compared with == and !=.
+  at check (tests/test_error_condition_types.mg:3:27)
+  at <script> (tests/test_error_condition_types.mg:7:1)

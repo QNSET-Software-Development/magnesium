@@ -839,6 +839,18 @@ fn test_rope_string_wrapper_resolves_and_copies_utf8() {
 }
 
 #[test]
+fn test_rope_string_has_the_hash_of_its_text() {
+    let mut vm = Vm::new();
+    let left = magnesium::string::copy_string(&mut vm, "hello ");
+    let right = magnesium::string::copy_string(&mut vm, "world");
+    let rope = magnesium::string::concat_strings(&mut vm, &left, &right).expect("concat");
+    let plain = magnesium::string::copy_string(&mut vm, "hello world");
+    assert!(rope.is_rope());
+    assert_ne!(rope.hash(), 0);
+    assert_eq!(rope.hash(), plain.hash());
+}
+
+#[test]
 fn test_module_paths_are_searched() {
     let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/modules");
     let source = "import \"math\" as m\nlet @squared = m.square(4)\n";

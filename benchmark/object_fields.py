@@ -9,7 +9,10 @@ class Vec2:
         self.x = self.x + dx
         self.y = self.y + dy
 
-pos = Vec2(0, 0)
-for i in range(1000000):
-    pos.move(1, 2)
-print(pos.x + pos.y)
+def main():
+    pos = Vec2(0, 0)
+    for i in range(1000000):
+        pos.move(1, 2)
+    print(pos.x + pos.y)
+
+main()

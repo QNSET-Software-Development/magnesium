@@ -1,5 +1,6 @@
 local function mix(a, b, c)
-    return a + b * 2 - c
+    local scaled = b * 2
+    return a + scaled - c
 end
 
 local total = 0

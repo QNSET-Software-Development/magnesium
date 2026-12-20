@@ -39,6 +39,8 @@ What happens:
 
 The cache is keyed by the resolved module path, so repeated imports of the same file share the same module exports.
 
+Two files cannot import each other, directly or through other files. The compiler reports the circle and names the files in it. Move what they share into a third file that both import.
+
 ## Paths
 
 ```magnesium

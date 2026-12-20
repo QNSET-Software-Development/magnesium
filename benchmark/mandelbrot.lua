@@ -1,4 +1,4 @@
-function mandelbrot(n)
+local function mandelbrot(n)
     local total = 0
     for y = 0, n - 1 do
         local y_pos = y * 2 / n - 1
