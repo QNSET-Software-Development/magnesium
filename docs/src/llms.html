@@ -11,7 +11,7 @@
 
 <p>Magnesium is an embeddable, data-oriented scripting language with a register-based VM. Lua is a reference point for embedding expectations, not a syntax target. Files use the <code>.mg</code> extension. Compiled bytecode uses <code>.mgc</code>.</p>
 
-<p><strong>Version:</strong> 1.3.0. Everything below describes this version.</p>
+<p><strong>Version:</strong> 1.3.1. Everything below describes this version.</p>
 
 <h2>Changes Since 1.2.0</h2>
 
@@ -26,6 +26,18 @@
 <li>For hosts: <code>vm_call</code>, <code>vm_resume</code>, a module resolver, hooks with a count of work, bytecode from memory, structured compile errors, version queries and peak memory.</li>
 </ul>
 
+<p>1.3.1 fixes bugs and adds no syntax. These differ from 1.3.0:</p>
+<ul>
+<li><code>return a, c, b</code> gives the values in that order. 1.3.0 could give wrong ones when the variables were declared in another order.</li>
+<li><code>defer f()?</code> works. A deferred call cannot use a name declared after its <code>defer</code>.</li>
+<li>Code nests at most 200 levels, coroutines resume each other at most 100 deep, and files cannot import each other in a circle.</li>
+<li>A <code>//[[</code> comment must be closed. A file may start with a UTF-8 byte order mark.</li>
+<li>For hosts: calls and loop iterations inside a coroutine count as ticks. 1.3.0 lost most of them at each yield.</li>
+<li>A function can hold any number of loops, and a file can export about 250 names instead of 127.</li>
+<li><code>.mgc</code> files made by 1.3.0 do not load and must be rebuilt: the bytecode format is 1.18.</li>
+<li>Native code that uses the fields of <code>VM</code> must be recompiled. <code>ObjString.hash</code> is <code>0</code> until <code>string_hash(string)</code> computes it, and equal texts can be different objects, so compare strings with <code>values_equal</code> and not by address.</li>
+</ul>
+
 <p>Code written for 1.2.0 may need these changes:</p>
 <ul>
 <li><code>while</code> is a keyword, so it cannot be a name.</li>
@@ -36,7 +48,7 @@
 <li>In <code>!strict</code>, every assignment is type-checked, not only the first value.</li>
 <li>Messages are reworded, both in printed errors and in <code>err.message</code>. Compare <code>err.kind</code>, whose values did not change.</li>
 <li><code>math.random</code> gives other numbers for the same seed than 1.2.0 did.</li>
-<li><code>.mgc</code> files must be rebuilt: the bytecode format is 1.17.</li>
+<li><code>.mgc</code> files must be rebuilt: the bytecode format is 1.18.</li>
 <li>Native code must be recompiled. <code>IS_ERROR</code> is now <code>IS_ERROR_OBJ</code>, and <code>DictEntry.key</code> is a <code>Value</code>.</li>
 </ul>
 
@@ -256,7 +268,7 @@ end
 // prints "working" then "done"
 </code></pre>
 
-<p>Deferred calls run when their block ends (including via <code>return</code>, <code>break</code>, <code>continue</code>), in reverse order. They do not run when a runtime error stops the script.</p>
+<p>Deferred calls run when their block ends (including via <code>return</code>, <code>break</code>, <code>continue</code>), in reverse order. They do not run when a runtime error stops the script. A deferred call is evaluated when the block ends and sees only names declared before its <code>defer</code>; it cannot change the values of a <code>return</code>. <code>defer f()?</code> works: if it fails, the other deferred calls run, then the error goes to the surrounding <code>catch</code> or the function returns <code>null, err</code>.</p>
 
 <h2>Error Handling</h2>
 
@@ -400,7 +412,7 @@ import "systems/combat" as combat    // with alias
 print(math_utils.square(5))
 </code></pre>
 
-<p>Imported modules are cached. Repeated imports share the same exports. A host can supply modules itself; its resolver is asked before any file is looked up. Import paths omit the <code>.mg</code> suffix and use <code>/</code> (a backslash is a compile error). A relative path is looked up next to the importing file, then in the host's module paths, then in the working directory. Without <code>as</code>, the binding is the file name.</p>
+<p>Imported modules are cached. Repeated imports share the same exports. A host can supply modules itself; its resolver is asked before any file is looked up. Import paths omit the <code>.mg</code> suffix and use <code>/</code> (a backslash is a compile error). A relative path is looked up next to the importing file, then in the host's module paths, then in the working directory. Without <code>as</code>, the binding is the file name. Files that import each other in a circle are a compile error.</p>
 
 <h2>Standard Library</h2>
 
@@ -574,7 +586,7 @@ print(math_utils.square(5))
 <table>
 <tr><th>Function</th><th>Args</th><th>Returns</th><th>Description</th></tr>
 <tr><td><code>coroutine.create(fn)</code></td><td><code>function</code></td><td><code>coroutine, err</code></td><td>Create a coroutine</td></tr>
-<tr><td><code>coroutine.resume(co)</code></td><td><code>coroutine</code></td><td><code>any...</code></td><td>Run to the next yield/return; no extra arguments; dead coroutine gives <code>StateError</code></td></tr>
+<tr><td><code>coroutine.resume(co)</code></td><td><code>coroutine</code></td><td><code>any...</code></td><td>Run to the next yield/return; no extra arguments; dead coroutine, or more than 100 resumed inside each other, gives <code>StateError</code></td></tr>
 <tr><td><code>coroutine.yield(values...)</code></td><td><code>any...</code></td><td>-</td><td>Yield back to caller</td></tr>
 <tr><td><code>coroutine.status(co)</code></td><td><code>coroutine</code></td><td><code>string, err</code></td><td><code>"new"</code>, <code>"running"</code>, <code>"suspended"</code> or <code>"dead"</code></td></tr>
 </table>
@@ -851,7 +863,7 @@ end
 </ul>
 
 <h2>Limits</h2>
-<p>Per function: 256 registers, 256 captured variables, 65,536 constants; 255 call arguments (254 for methods), 255 return values, 255 struct fields; 255 nested calls, then a stack overflow runtime error; an <code>if</code>, loop or error check can jump over at most 32,767 instructions. Exceeding a compile-time limit is a compile error.</p>
+<p>Per function: 256 registers, 256 captured variables, 65,536 constants; 255 call arguments (254 for methods), 255 return values, 255 struct fields; 255 nested calls, then a stack overflow runtime error; 100 coroutines resumed inside each other; code nested 200 levels deep; about 250 operands in one chain such as <code>a + b + c</code>; imports 200 files deep; an <code>if</code>, loop or error check can jump over at most 32,767 instructions. Exceeding a compile-time limit is a compile error.</p>
 
 <h2>CLI Usage</h2>
 <pre><code>magnesium script.mg                    # Run a script
@@ -865,7 +877,7 @@ magnesium --timeout 500 script.mg      # DeadlineError after 500 ms
 magnesium --memory-limit 64 script.mg  # MemoryError past 64 MB
 magnesium --lsp                        # Language server over stdio
 </code></pre>
-<p>Exit codes: 0 finished, 65 compile error, 70 runtime error, 74 file not readable, 1 bad arguments or a <code>.mgc</code> file that cannot be loaded. The command line's own errors start with <code>error:</code>. A <code>.mgc</code> file runs only in a runtime with the same bytecode format, which is 1.17 in 1.3.0.</p>
+<p>Exit codes: 0 finished, 65 compile error, 70 runtime error, 74 file not readable, 1 bad arguments or a <code>.mgc</code> file that cannot be loaded. The command line's own errors start with <code>error:</code>. A <code>.mgc</code> file runs only in a runtime with the same bytecode format, which is 1.18 in 1.3.1.</p>
 
 </body>
 </html>

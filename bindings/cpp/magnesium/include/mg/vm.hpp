@@ -21,7 +21,7 @@ namespace mg {
 class GcRoot;
 class Vm;
 
-// The version of the runtime this program runs with, such as "1.3.0", the
+// The version of the runtime this program runs with, such as "1.3.1", the
 // same as major * 10000 + minor * 100 + patch, and the bytecode format it
 // reads and writes. A .mgc file loads only in a runtime with the same format.
 inline std::string version() { return mg_version(); }

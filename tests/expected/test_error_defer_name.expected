@@ -1,0 +1,6 @@
+error: Undefined variable 'later'.
+ --> tests/test_error_defer_name.mg:3:17
+  |
+3 |     defer print(later)
+  |                 ^^^^^ not found
+  = hint: Declare it first with 'let later = ...', or check the spelling.

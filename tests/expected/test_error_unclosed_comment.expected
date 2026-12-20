@@ -1,0 +1,6 @@
+error: This comment is never closed.
+ --> tests/test_error_unclosed_comment.mg:3:5
+  |
+3 |     //[[ This one is never closed, so it would hide the rest of the file.
+  |     ^^^^ no closing ']]'
+  = hint: End it with ']]', or write '//' for a comment of one line.

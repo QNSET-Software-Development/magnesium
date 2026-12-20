@@ -1,10 +1,10 @@
 local items = {}
-for i = 0, 2999999 do
-    items[i + 1] = i
+for i = 1, 3000000 do
+    items[i] = i - 1
 end
 
 local total = 0
-for i = 0, 2999999 do
-    total = total + items[i + 1]
+for i = 1, 3000000 do
+    total = total + items[i]
 end
 print(total)

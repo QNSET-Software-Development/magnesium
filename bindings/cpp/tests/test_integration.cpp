@@ -105,6 +105,23 @@ static void test_expect_methods() {
     assert(std::abs(mg::Value::number_val(2.5).expect_numeric() - 2.5) < 1e-10);
 }
 
+static void test_joined_string_has_the_hash_of_its_text() {
+    mg::Vm vm;
+    ::VM* raw = vm.raw_mut();
+    ::VMRoot* left = vm_root_value(raw, OBJ_VAL(copy_string(raw, "hello ", 6)));
+    ::VMRoot* right = vm_root_value(raw, OBJ_VAL(copy_string(raw, "world", 5)));
+    assert(left && right);
+    auto joined = mg::MgString::from_raw(
+        concat_strings(raw, AS_STRING(left->value), AS_STRING(right->value)));
+    ::VMRoot* kept = vm_root_value(raw, OBJ_VAL(joined.raw));
+    assert(kept && joined.is_rope());
+    auto plain = mg::MgString::from_raw(copy_string(raw, "hello world", 11));
+    assert(joined.hash() != 0 && joined.hash() == plain.hash());
+    vm_unroot_value(raw, kept);
+    vm_unroot_value(raw, right);
+    vm_unroot_value(raw, left);
+}
+
 static void test_push_pop() {
     mg::Vm vm;
     vm.push(mg::Value::int_val(100));
@@ -776,9 +793,9 @@ static std::string runtime_error_kind(const mg::InterpretResult& result) {
 }
 
 static void test_versions() {
-    assert(mg::version() == "1.3.0");
-    assert(mg::version_number() == 10300);
-    assert(mg::bytecode_format() == 0x0111);
+    assert(mg::version() == "1.3.1");
+    assert(mg::version_number() == 10301);
+    assert(mg::bytecode_format() == 0x0112);
 }
 
 static void test_host_call() {
@@ -928,6 +945,7 @@ static TestEntry tests[] = {
     {"bits_roundtrip", test_bits_roundtrip},
     {"is_obj_excludes_tags", test_is_obj_excludes_tags},
     {"value_equality", test_value_equality},
+    {"joined_string_has_the_hash_of_its_text", test_joined_string_has_the_hash_of_its_text},
     {"safe_numeric_ffi_registration", test_safe_numeric_ffi_registration},
     {"runtime_errors_preserve_message", test_runtime_errors_preserve_message},
     {"runtime_error_snapshot_outlives_vm", test_runtime_error_snapshot_outlives_vm},

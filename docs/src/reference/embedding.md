@@ -204,7 +204,7 @@ if (vm_call(vm, on_baked, 1, args, results, 2, &count) != INTERPRET_OK) {
 
 ### Versions
 
-`mg_version()` returns the runtime's version as a string such as `"1.3.0"`, and `mg_version_number()` the same as `major * 10000 + minor * 100 + patch`. They describe the library the program runs with, which can differ from the `MG_VERSION_*` and `MG_VERSION_NUMBER` of the header it was compiled against. `mg_bytecode_format()` is the bytecode format the runtime reads and writes. A `.mgc` file loads only in a runtime with the same format, and there is no compatibility promise between formats, so a host that bundles a runtime should compile plugin source with it, or build `.mgc` files with exactly that runtime.
+`mg_version()` returns the runtime's version as a string such as `"1.3.1"`, and `mg_version_number()` the same as `major * 10000 + minor * 100 + patch`. They describe the library the program runs with, which can differ from the `MG_VERSION_*` and `MG_VERSION_NUMBER` of the header it was compiled against. `mg_bytecode_format()` is the bytecode format the runtime reads and writes. A `.mgc` file loads only in a runtime with the same format, and there is no compatibility promise between formats, so a host that bundles a runtime should compile plugin source with it, or build `.mgc` files with exactly that runtime.
 
 ### Module Resolver
 
@@ -368,7 +368,7 @@ The crates are not published to crates.io. A project depends on them through the
 
 ```toml
 [dependencies]
-magnesium = { git = "https://github.com/QNSET-Software-Development/magnesium", tag = "v1.3.0" }
+magnesium = { git = "https://github.com/QNSET-Software-Development/magnesium", tag = "v1.3.1" }
 ```
 
 By default (`vendored`), `magnesium-sys` compiles the C sources from the repository's `src/` directory with the `cc` crate. The `system` feature links a library installed with `make install` through pkg-config instead, and setting `MAGNESIUM_REPO_ROOT` builds from another checkout.

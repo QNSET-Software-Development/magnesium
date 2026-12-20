@@ -1238,9 +1238,11 @@ static void check_stmt(Checker *checker, ASTNode *node) {
             break;
         }
         case NODE_IF:
-            check_expr(checker, node->as.if_stmt.condition);
-            check_stmt(checker, node->as.if_stmt.then_branch);
-            check_stmt(checker, node->as.if_stmt.else_branch);
+            for (; node && node->type == NODE_IF; node = node->as.if_stmt.else_branch) {
+                check_expr(checker, node->as.if_stmt.condition);
+                check_stmt(checker, node->as.if_stmt.then_branch);
+            }
+            check_stmt(checker, node);
             break;
         case NODE_LOOP:
             if (node->as.loop_stmt.condition) check_expr(checker, node->as.loop_stmt.condition);

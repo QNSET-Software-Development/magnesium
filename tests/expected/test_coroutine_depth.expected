@@ -1,0 +1,7 @@
+bottom
+bottom
+error	StateError
+More than 100 coroutines are running inside each other.
+Let a coroutine yield or finish before resuming another one inside it.
+6	first
+20	second	dead

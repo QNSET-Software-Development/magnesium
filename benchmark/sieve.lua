@@ -1,4 +1,4 @@
-function sieve(n)
+local function sieve(n)
     local count = 0
     local flags = {}
     for i = 0, n do flags[i] = true end

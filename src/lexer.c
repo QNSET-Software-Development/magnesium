@@ -15,7 +15,14 @@
 #endif
 #include "magnesium.h"
 
+/* Some Windows editors start a UTF-8 file with a byte order mark, which is
+   not part of the program. */
+static const char *skip_byte_order_mark(const char *text) {
+    return text && strncmp(text, "\xEF\xBB\xBF", 3) == 0 ? text + 3 : text;
+}
+
 void scanner_init(Scanner *scanner, const char *source) {
+    source = skip_byte_order_mark(source);
     scanner->start = source;
     scanner->current = source;
     scanner->line = 1;
@@ -78,7 +85,9 @@ static Token error_token(Scanner *scanner, const char *message) {
 
 /* Whitespace and comments */
 
-static void skip_whitespace(Scanner *scanner) {
+/* Returns false at a block comment that is never closed, with the scanner's
+   start and line at its opening and nothing left to read. */
+static bool skip_whitespace(Scanner *scanner) {
     for (;;) {
         char c = peek(scanner);
         switch (c) {
@@ -93,12 +102,19 @@ static void skip_whitespace(Scanner *scanner) {
                 break;
             case '/':
                 if (peek_next(scanner) == '/') {
+                    const char *open = scanner->current;
+                    int open_line = scanner->line;
                     advance(scanner); advance(scanner); /* consume // */
                     /* Block comment: //[[ ... ]]. Block comments do not nest;
                        the first ]] ends the comment. */
                     if (peek(scanner) == '[' && peek_next(scanner) == '[') {
                         advance(scanner); advance(scanner); /* consume [[ */
-                        while (!is_at_end(scanner)) {
+                        for (;;) {
+                            if (is_at_end(scanner)) {
+                                scanner->start = open;
+                                scanner->line = open_line;
+                                return false;
+                            }
                             if (peek(scanner) == ']' && peek_next(scanner) == ']') {
                                 advance(scanner); advance(scanner);
                                 break;
@@ -113,11 +129,11 @@ static void skip_whitespace(Scanner *scanner) {
                         }
                     }
                 } else {
-                    return;
+                    return true;
                 }
                 break;
             default:
-                return;
+                return true;
         }
     }
 }
@@ -365,7 +381,7 @@ static Token scan_interp_string(Scanner *scanner) {
 /* Main scan function */
 
 Token scan_token(Scanner *scanner) {
-    skip_whitespace(scanner);
+    if (!skip_whitespace(scanner)) return error_token(scanner, "This comment is never closed.");
     scanner->start = scanner->current;
 
     if (is_at_end(scanner)) return make_token(scanner, TOKEN_EOF);
@@ -469,6 +485,7 @@ static char *diag_strdup(const char *text) {
 }
 
 void mg_diag_begin(MgDiagSource *frame, const char *text, const char *file) {
+    text = skip_byte_order_mark(text);
     frame->text = text;
     frame->length = text ? strlen(text) : 0;
     frame->file = file ? file : "<script>";
@@ -487,6 +504,10 @@ void mg_diag_begin(MgDiagSource *frame, const char *text, const char *file) {
 void mg_diag_end(MgDiagSource *frame) {
     if (diag_frame == frame) diag_frame = frame->outer;
     diag_last = -1;
+}
+
+const MgDiagSource *mg_diag_innermost(void) {
+    return diag_frame;
 }
 
 int mg_diag_count(void) {

@@ -100,7 +100,13 @@ impl MgString {
     }
 
     pub fn hash(&self) -> u32 {
-        unsafe { self.raw.as_ref().hash }
+        // A joined string has no hash until something needs it.
+        unsafe {
+            match self.raw.as_ref().hash {
+                0 => sys::string_compute_hash(self.raw.as_ptr()),
+                hash => hash,
+            }
+        }
     }
 
     pub fn is_rope(&self) -> bool {

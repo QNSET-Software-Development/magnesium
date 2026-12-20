@@ -1,4 +1,4 @@
-function make_tree(depth)
+local function make_tree(depth)
     if depth <= 0 then return {left = nil, right = nil} end
     return {
         left = make_tree(depth - 1),

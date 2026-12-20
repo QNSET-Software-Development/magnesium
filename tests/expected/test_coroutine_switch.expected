@@ -1,0 +1,39 @@
+values	true	null	null	suspended
+values	null	null	null	suspended
+values	1	2	3	suspended
+values	error Kind	null	null	suspended
+values	last	null	null	suspended
+yield gives	null
+values	5	6	null	dead
+values	null	error StateError	null	dead
+true	5
+dead
+7	[4, 5]
+6	7	8	9
+named	a	null	null	suspended
+named	b	c	null	suspended
+1
+null	RuntimeError	Arithmetic needs numbers, but got null.
+failed	null	error StateError	null	dead
+null
+null	passed on
+catch	caught
+outer	in	null	null	suspended
+outer	inner	dead	null	suspended
+outer	still here	null	null	dead
+null	This coroutine is already running.	running
+self	This coroutine is already running.	null	null	dead
+calls	bottom	null	null	suspended
+calls	20	null	null	suspended
+calls	40	null	null	suspended
+calls	60	null	null	suspended
+calls	60	null	null	dead
+11	13	3
+13	end	105	8
+cleanup	1	null	null	suspended
+cleanup	IOError	null	null	suspended
+cleanup	3	null	null	suspended
+second deferred
+first deferred
+cleanup	4	null	null	dead
+12334435	6	6	3	null

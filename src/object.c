@@ -54,6 +54,63 @@ void *mg_xrealloc(void *pointer, size_t size) {
 
 static void print_string(ObjString *string);
 
+/* The pieces of a string from left to right. A string built with += is one
+   level deeper for every +=, so this keeps its own stack and does not
+   recurse. */
+typedef struct {
+    ObjString **items;
+    int count;
+    int capacity;
+    ObjString *first[32];
+} PieceWalk;
+
+static void pieces_push(PieceWalk *walk, ObjString *string) {
+    if (walk->count == walk->capacity) {
+        int capacity = walk->capacity * 2;
+        ObjString **items = walk->items == walk->first ? NULL : walk->items;
+        items = (ObjString **)mg_xrealloc(items, sizeof(ObjString *) * (size_t)capacity);
+        if (walk->items == walk->first) memcpy(items, walk->first, sizeof(walk->first));
+        walk->items = items;
+        walk->capacity = capacity;
+    }
+    walk->items[walk->count++] = string;
+}
+
+static void pieces_begin(PieceWalk *walk, ObjString *string) {
+    walk->items = walk->first;
+    walk->capacity = (int)(sizeof(walk->first) / sizeof(walk->first[0]));
+    walk->count = 0;
+    pieces_push(walk, string);
+}
+
+/* The next piece that has text, or NULL at the end. */
+static ObjString *pieces_next(PieceWalk *walk) {
+    while (walk->count > 0) {
+        ObjString *string = walk->items[--walk->count];
+        if (!string->is_rope) {
+            if (string->length > 0) return string;
+            continue;
+        }
+        pieces_push(walk, string->right);
+        pieces_push(walk, string->left);
+    }
+    return NULL;
+}
+
+static void pieces_end(PieceWalk *walk) {
+    if (walk->items != walk->first) free(walk->items);
+}
+
+static void copy_string_bytes(ObjString *string, char *dest) {
+    PieceWalk walk;
+    pieces_begin(&walk, string);
+    for (ObjString *piece; (piece = pieces_next(&walk));) {
+        memcpy(dest, piece->chars, (size_t)piece->length);
+        dest += piece->length;
+    }
+    pieces_end(&walk);
+}
+
 /* strtod and snprintf use the decimal separator of the current C locale,
    which a host program may have changed with setlocale (to "," for many
    languages). Magnesium always uses '.', so '.' is swapped for the locale's
@@ -261,34 +318,14 @@ static void fmt_escaped(Formatter *f, const char *chars, int length) {
     fmt_append(f, chars + start, (size_t)(length - start));
 }
 
-/* Appends a string's bytes, walking rope pieces left to right. */
 static void fmt_string(Formatter *f, ObjString *string, bool escaped) {
-    ObjString *inline_stack[32];
-    ObjString **stack = inline_stack;
-    int capacity = 32;
-    int count = 0;
-    stack[count++] = string;
-    while (count > 0) {
-        ObjString *current = stack[--count];
-        if (!current->is_rope) {
-            if (escaped) fmt_escaped(f, current->chars, current->length);
-            else fmt_append(f, current->chars, (size_t)current->length);
-            continue;
-        }
-        if (count + 2 > capacity) {
-            ObjString **grown = (ObjString **)malloc(sizeof(ObjString *) * (size_t)capacity * 2);
-            if (!grown) {
-                mg_fatal("Out of memory formatting value.");
-            }
-            memcpy(grown, stack, sizeof(ObjString *) * (size_t)count);
-            if (stack != inline_stack) free(stack);
-            stack = grown;
-            capacity *= 2;
-        }
-        stack[count++] = current->right;
-        stack[count++] = current->left;
+    PieceWalk walk;
+    pieces_begin(&walk, string);
+    for (ObjString *piece; (piece = pieces_next(&walk));) {
+        if (escaped) fmt_escaped(f, piece->chars, piece->length);
+        else fmt_append(f, piece->chars, (size_t)piece->length);
     }
-    if (stack != inline_stack) free(stack);
+    pieces_end(&walk);
 }
 
 static void fmt_quoted(Formatter *f, ObjString *string) {
@@ -307,12 +344,12 @@ static bool is_bare_key(ObjString *key) {
     if (!text) {
         mg_fatal("Out of memory formatting value.");
     }
+    copy_string_bytes(key, text);
     bool bare = true;
     for (int i = 0; i < length && bare; i++) {
-        char c = string_char_at(key, i);
+        char c = text[i];
         bare = c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                (i > 0 && c >= '0' && c <= '9');
-        text[i] = c;
     }
     if (bare) {
         text[length] = '\0';
@@ -548,64 +585,12 @@ void print_value(Value value) {
 
 static void print_string(ObjString *string) {
     if (!string) return;
-    int capacity = 64;
-    int count = 0;
-    ObjString **stack = (ObjString **)malloc(sizeof(ObjString *) * capacity);
-    if (!stack) {
-        mg_fatal("Out of memory printing string.");
+    PieceWalk walk;
+    pieces_begin(&walk, string);
+    for (ObjString *piece; (piece = pieces_next(&walk));) {
+        fwrite(piece->chars, sizeof(char), (size_t)piece->length, stdout);
     }
-
-    stack[count++] = string;
-    while (count > 0) {
-        ObjString *current = stack[--count];
-        if (current->is_rope) {
-            if (count + 2 > capacity) {
-                capacity *= 2;
-                ObjString **new_stack = (ObjString **)realloc(stack, sizeof(ObjString *) * capacity);
-                if (!new_stack) {
-                    free(stack);
-                    mg_fatal("Out of memory printing string.");
-                }
-                stack = new_stack;
-            }
-            stack[count++] = current->right;
-            stack[count++] = current->left;
-        } else {
-            fwrite(current->chars, sizeof(char), current->length, stdout);
-        }
-    }
-    free(stack);
-}
-
-static void copy_string_bytes(ObjString *string, char *dest, int *offset) {
-    int capacity = 64;
-    int count = 0;
-    ObjString **stack = (ObjString **)malloc(sizeof(ObjString *) * capacity);
-    if (!stack) {
-        mg_fatal("Out of memory flattening string.");
-    }
-
-    stack[count++] = string;
-    while (count > 0) {
-        ObjString *current = stack[--count];
-        if (current->is_rope) {
-            if (count + 2 > capacity) {
-                capacity *= 2;
-                ObjString **new_stack = (ObjString **)realloc(stack, sizeof(ObjString *) * capacity);
-                if (!new_stack) {
-                    free(stack);
-                    mg_fatal("Out of memory flattening string.");
-                }
-                stack = new_stack;
-            }
-            stack[count++] = current->right;
-            stack[count++] = current->left;
-        } else {
-            memcpy(dest + *offset, current->chars, current->length);
-            *offset += current->length;
-        }
-    }
-    free(stack);
+    pieces_end(&walk);
 }
 
 const char *string_chars(VM *vm, ObjString *string) {
@@ -616,8 +601,7 @@ const char *string_chars(VM *vm, ObjString *string) {
         mg_fatal("Out of memory flattening string.");
     }
 
-    int offset = 0;
-    copy_string_bytes(string, chars, &offset);
+    copy_string_bytes(string, chars);
     chars[string->length] = '\0';
 
     string->chars = chars;
@@ -641,18 +625,28 @@ char string_char_at(ObjString *string, int index) {
     return string->chars[index];
 }
 
+/* How many pieces string_byte_at() steps through before it joins them. */
+#define MAX_PIECE_STEPS 16
+
+const char *string_byte_at(VM *vm, ObjString *string, int index) {
+    ObjString *piece = string;
+    int at = index;
+    for (int steps = 0; piece->is_rope; steps++) {
+        if (steps == MAX_PIECE_STEPS) return string_chars(vm, string) + index;
+        if (at < piece->left->length) {
+            piece = piece->left;
+        } else {
+            at -= piece->left->length;
+            piece = piece->right;
+        }
+    }
+    return piece->chars + at;
+}
+
 bool values_equal(Value a, Value b) {
     if (a == b) return !IS_NAN_NUMBER(a);
     if (IS_NUMERIC(a) && IS_NUMERIC(b)) return AS_NUMBER(a) == AS_NUMBER(b);
-    if (!IS_STRING(a) || !IS_STRING(b)) return false;
-
-    ObjString *sa = AS_STRING(a);
-    ObjString *sb = AS_STRING(b);
-    if (sa->length != sb->length || sa->hash != sb->hash) return false;
-    for (int i = 0; i < sa->length; i++) {
-        if (string_char_at(sa, i) != string_char_at(sb, i)) return false;
-    }
-    return true;
+    return IS_STRING(a) && IS_STRING(b) && strings_equal(AS_STRING(a), AS_STRING(b));
 }
 
 /* ========================================================================
@@ -776,12 +770,101 @@ static uint32_t hash_string(const char *key, int length) {
     return hash_bytes_continue(2166136261u, key, length);
 }
 
-static uint32_t hash_string_object_continue(uint32_t hash, ObjString *string) {
-    if (string->is_rope) {
-        hash = hash_string_object_continue(hash, string->left);
-        return hash_string_object_continue(hash, string->right);
+/* Whether a string is the result of one +, like most joined strings. */
+static bool has_two_pieces(const ObjString *string) {
+    return string->is_rope && !string->left->is_rope && !string->right->is_rope;
+}
+
+/* The hash of a text continues from the hash of its beginning, so looking up a
+   string after each += reads only what was added to it. */
+uint32_t string_compute_hash(ObjString *string) {
+    uint32_t hash;
+    if (!string->is_rope) {
+        hash = hash_string(string->chars, string->length);
+    } else if (has_two_pieces(string)) {
+        ObjString *right = string->right;
+        hash = hash_bytes_continue(string_hash(string->left), right->chars, right->length);
+    } else {
+        PieceWalk walk;
+        pieces_begin(&walk, string->right);
+        ObjString *start = string->left;
+        while (start->is_rope && start->hash == 0) {
+            pieces_push(&walk, start->right);
+            start = start->left;
+        }
+        hash = string_hash(start);
+        for (ObjString *piece; (piece = pieces_next(&walk));) {
+            hash = hash_bytes_continue(hash, piece->chars, piece->length);
+        }
+        pieces_end(&walk);
     }
-    return hash_bytes_continue(hash, string->chars, string->length);
+    string->hash = hash;
+    return hash;
+}
+
+/* A string's hash for a comparison, or 0. A joined string gets one when it is
+   compared a second time: comparing it once reads it once, and comparing it
+   with many others tells them apart without reading it again. Its capacity,
+   which has no other use until the pieces are joined, marks the first time. */
+static uint32_t hash_to_compare(ObjString *string) {
+    if (string->hash == 0 && string->is_rope) {
+        if (string->capacity != 0) return string_compute_hash(string);
+        string->capacity = 1;
+    }
+    return string->hash;
+}
+
+bool strings_equal(ObjString *a, ObjString *b) {
+    if (a == b) return true;
+    if (a->length != b->length) return false;
+    uint32_t hash_a = hash_to_compare(a);
+    uint32_t hash_b = hash_to_compare(b);
+    if (hash_a != 0 && hash_b != 0 && hash_a != hash_b) return false;
+    if (a->is_rope && !b->is_rope) {
+        ObjString *flat = b;
+        b = a;
+        a = flat;
+    }
+    if (!a->is_rope) {
+        if (!b->is_rope) return memcmp(a->chars, b->chars, (size_t)a->length) == 0;
+        if (has_two_pieces(b)) {
+            size_t first = (size_t)b->left->length;
+            return memcmp(a->chars, b->left->chars, first) == 0 &&
+                   memcmp(a->chars + first, b->right->chars, (size_t)b->right->length) == 0;
+        }
+    }
+    /* Compares run by run: up to the end of whichever piece ends first. */
+    PieceWalk walk_a;
+    PieceWalk walk_b;
+    pieces_begin(&walk_a, a);
+    pieces_begin(&walk_b, b);
+    ObjString *piece_a = pieces_next(&walk_a);
+    ObjString *piece_b = pieces_next(&walk_b);
+    int at_a = 0;
+    int at_b = 0;
+    bool equal = true;
+    while (piece_a && piece_b) {
+        int left_a = piece_a->length - at_a;
+        int left_b = piece_b->length - at_b;
+        int run = left_a < left_b ? left_a : left_b;
+        if (memcmp(piece_a->chars + at_a, piece_b->chars + at_b, (size_t)run) != 0) {
+            equal = false;
+            break;
+        }
+        at_a += run;
+        at_b += run;
+        if (at_a == piece_a->length) {
+            piece_a = pieces_next(&walk_a);
+            at_a = 0;
+        }
+        if (at_b == piece_b->length) {
+            piece_b = pieces_next(&walk_b);
+            at_b = 0;
+        }
+    }
+    pieces_end(&walk_a);
+    pieces_end(&walk_b);
+    return equal;
 }
 
 static ObjString *allocate_flat_string(VM *vm, char *chars, int length, uint32_t hash) {
@@ -790,6 +873,7 @@ static ObjString *allocate_flat_string(VM *vm, char *chars, int length, uint32_t
     string->capacity = length;
     string->hash = hash;
     string->is_rope = false;
+    string->is_interned = true;
     string->chars = chars;
     string->left = NULL;
     string->right = NULL;
@@ -823,6 +907,51 @@ ObjString *take_string(VM *vm, char *chars, int length) {
     return allocate_flat_string(vm, chars, length, hash);
 }
 
+/* Text up to this long is kept right after its ObjString, in one allocation. */
+#define MAX_INLINE_TEXT 127
+
+static ObjString *init_text(ObjString *string, char *chars, int length) {
+    string->length = length;
+    string->capacity = length;
+    string->hash = 0;
+    string->is_rope = false;
+    string->is_interned = false;
+    string->chars = chars;
+    string->left = NULL;
+    string->right = NULL;
+    return string;
+}
+
+ObjString *new_text(VM *vm, const char *chars, int length) {
+    if (length > MAX_INLINE_TEXT) {
+        char *copy = (char *)mg_xmalloc((size_t)length + 1);
+        memcpy(copy, chars, (size_t)length);
+        copy[length] = '\0';
+        return take_text(vm, copy, length);
+    }
+    /* The allocation can free the object that `chars` belongs to. */
+    char text[MAX_INLINE_TEXT + 1];
+    memcpy(text, chars, (size_t)length);
+    text[length] = '\0';
+    ObjString *string = (ObjString *)allocate_object(
+        vm, sizeof(ObjString) + (size_t)length + 1, OBJ_STRING);
+    char *own = (char *)(string + 1);
+    memcpy(own, text, (size_t)length + 1);
+    return init_text(string, own, length);
+}
+
+ObjString *take_text(VM *vm, char *chars, int length) {
+    if (length <= MAX_INLINE_TEXT) {
+        ObjString *string = new_text(vm, chars, length);
+        free(chars);
+        return string;
+    }
+    ObjString *string = init_text(
+        (ObjString *)allocate_object(vm, sizeof(ObjString), OBJ_STRING), chars, length);
+    vm_track_allocation(vm, (size_t)length + 1);
+    return string;
+}
+
 ObjString *concat_strings(VM *vm, ObjString *a, ObjString *b) {
     if (!vm || !a || !b) return NULL;
     if (b->length > INT_MAX - a->length) {
@@ -839,8 +968,9 @@ ObjString *concat_strings(VM *vm, ObjString *a, ObjString *b) {
     ObjString *string = (ObjString *)allocate_object(vm, sizeof(ObjString), OBJ_STRING);
     string->length = length;
     string->capacity = 0;
-    string->hash = hash_string_object_continue(a->hash, b);
+    string->hash = 0;
     string->is_rope = true;
+    string->is_interned = false;
     string->chars = NULL;
     string->left = a;
     string->right = b;
@@ -932,6 +1062,7 @@ ObjNative *new_native(VM *vm, NativeFn function, ObjString *name, int arity) {
     native->name = name;
     native->arity = arity;
     native->copy_args = true;
+    native->switches = false;
     native->userdata = NULL;
     native->userdata_finalizer = NULL;
     return native;
@@ -1018,26 +1149,12 @@ ObjDict *new_dict(VM *vm) {
     dict->capacity = 0;
     dict->version = 1;
     dict->read_only = false;
-    dict->mono_cache_key = NULL;
-    dict->mono_cache_entry = NULL;
-    dict->mono_cache_value = NULL_VAL;
+    dict_forget_recent(dict);
     dict->indices = NULL;
     dict->entry_count = 0;
     dict->entry_capacity = 0;
     dict->entries = NULL;
     return dict;
-}
-
-static bool strings_equal(ObjString *a, ObjString *b) {
-    if (a == b) return true;
-    if (a->length != b->length || a->hash != b->hash) return false;
-    if (!a->is_rope && !b->is_rope) {
-        return memcmp(a->chars, b->chars, a->length) == 0;
-    }
-    for (int i = 0; i < a->length; i++) {
-        if (string_char_at(a, i) != string_char_at(b, i)) return false;
-    }
-    return true;
 }
 
 /* The form a dict stores `key` in, or false when it cannot be a key: null,
@@ -1063,7 +1180,7 @@ static bool dict_normalize_key(Value key, Value *out) {
 
 /* A string's own hash, or a mix of the bits of a stored (normalized) key. */
 static uint32_t dict_key_hash(Value key) {
-    if (IS_STRING(key)) return AS_STRING(key)->hash;
+    if (IS_STRING(key)) return string_hash(AS_STRING(key));
     uint64_t x = (uint64_t)key;
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
@@ -1116,7 +1233,8 @@ static DictEntry *dict_find_entry_value(ObjDict *dict, Value key, uint32_t key_h
 }
 
 DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int *indices_slot) {
-    return dict_find_entry_value(dict, OBJ_VAL(key), key->hash, entry_index, indices_slot);
+    return dict_find_entry_value(dict, OBJ_VAL(key), string_hash(key), entry_index,
+                                 indices_slot);
 }
 
 void dict_adjust_capacity(VM *vm, ObjDict *dict, int capacity) {
@@ -1154,9 +1272,7 @@ void dict_adjust_capacity(VM *vm, ObjDict *dict, int capacity) {
     dict->entry_capacity = capacity;
     dict->count = new_count;
     dict->version++;
-    dict->mono_cache_key = NULL;
-    dict->mono_cache_entry = NULL;
-    dict->mono_cache_value = NULL_VAL;
+    dict_forget_recent(dict);
     /* Unsigned wrap-around makes a smaller table subtract. */
     vm_track_allocation(vm, (new_indices_size + new_entries_size) -
                             (old_indices_size + old_entries_size));
@@ -1184,17 +1300,21 @@ bool dict_get_value(ObjDict *dict, Value key, Value *value) {
 /* Sets a stored (normalized) key. Returns whether the key is new. */
 static bool dict_set_entry(VM *vm, ObjDict *dict, Value key, uint32_t key_hash, Value value) {
     if (dict->read_only) return false;
-    /* Resize when the active load is too high or the indices table is
-       full of active+deleted entries (which would make probing loop). */
-    if (dict->count + 1 > dict->capacity * 3 / 4 ||
-        dict->entry_count + 1 > dict->capacity) {
-        int capacity = dict->capacity < 8 ? 8 : dict->capacity * 2;
-        dict_adjust_capacity(vm, dict, capacity);
-    }
     int entry_index, indices_slot;
     DictEntry *entry = dict_find_entry_value(dict, key, key_hash, &entry_index, &indices_slot);
     bool is_new = (entry == NULL);
     if (is_new) {
+        /* Make room when too many slots are taken. Deleted entries take slots
+           too, and a lookup ends at an empty one, so one always stays empty.
+           Rebuilding drops the deleted entries, and the dict only grows when
+           the others need the room. */
+        if (dict->count + 1 > dict->capacity * 3 / 4 ||
+            dict->entry_count + 2 > dict->capacity) {
+            int capacity = dict->capacity < 8 ? 8 : dict->capacity;
+            if (dict->count + 1 > capacity / 2) capacity *= 2;
+            dict_adjust_capacity(vm, dict, capacity);
+            dict_find_entry_value(dict, key, key_hash, &entry_index, &indices_slot);
+        }
         /* Append a new entry. entry_capacity always equals capacity. */
         entry_index = dict->entry_count++;
         dict->indices[indices_slot] = entry_index + 1;
@@ -1211,11 +1331,7 @@ static bool dict_set_entry(VM *vm, ObjDict *dict, Value key, uint32_t key_hash, 
      * are not traced by GC.
      */
     Value stored_key = entry->key;
-    if (IS_STRING(stored_key)) {
-        dict->mono_cache_key = AS_STRING(stored_key);
-        dict->mono_cache_entry = entry;
-        dict->mono_cache_value = value;
-    }
+    if (IS_STRING(stored_key)) dict_remember(dict, AS_STRING(stored_key), value);
     if (((Obj *)dict)->is_old) {
         if (IS_OBJ(value)) gc_write_barrier(vm, (Obj *)dict, value);
         if (IS_OBJ(stored_key) && !AS_OBJ(stored_key)->is_old) {
@@ -1226,7 +1342,7 @@ static bool dict_set_entry(VM *vm, ObjDict *dict, Value key, uint32_t key_hash, 
 }
 
 bool dict_set(VM *vm, ObjDict *dict, ObjString *key, Value value) {
-    return dict_set_entry(vm, dict, OBJ_VAL(key), key->hash, value);
+    return dict_set_entry(vm, dict, OBJ_VAL(key), string_hash(key), value);
 }
 
 bool dict_set_value(VM *vm, ObjDict *dict, Value key, Value value) {
@@ -1246,14 +1362,12 @@ static bool dict_delete_entry(ObjDict *dict, Value key, uint32_t key_hash) {
     entry->value = TRUE_VAL;
     dict->count--;
     dict->version++;
-    dict->mono_cache_key = NULL;
-    dict->mono_cache_entry = NULL;
-    dict->mono_cache_value = NULL_VAL;
+    dict_forget_recent(dict);
     return true;
 }
 
 bool dict_delete(ObjDict *dict, ObjString *key) {
-    return dict_delete_entry(dict, OBJ_VAL(key), key->hash);
+    return dict_delete_entry(dict, OBJ_VAL(key), string_hash(key));
 }
 
 bool dict_delete_value(ObjDict *dict, Value key) {
@@ -1347,13 +1461,21 @@ ObjVMTask *new_vm_task(VM *vm, const char *path) {
     return task;
 }
 
+#define COROUTINE_SPARE_STACK 32
+
 ObjCoroutine *new_coroutine(VM *vm, ObjClosure *closure) {
     ObjCoroutine *co = (ObjCoroutine *)allocate_object(vm, sizeof(ObjCoroutine), OBJ_COROUTINE);
     co->closure = closure;
     co->state = COROUTINE_NEW;
-    co->stack_capacity = 1024;
+    /* The registers of its function, and a little for the calls it makes. */
+    int registers = closure->function->reg_count;
+    co->stack_capacity = (registers > 0 ? registers : MAX_REGISTERS) + COROUTINE_SPARE_STACK;
     co->stack_size = 0;
     co->stack_top = 0;
+    co->frames = NULL;
+    co->frame_count = 0;
+    co->frame_capacity = 0;
+    co->open_upvalues = NULL;
     co->stack = (Value *)malloc(sizeof(Value) * (size_t)co->stack_capacity);
     if (!co->stack) {
         mg_fatal("Out of memory allocating coroutine stack.");
@@ -1362,13 +1484,6 @@ ObjCoroutine *new_coroutine(VM *vm, ObjClosure *closure) {
         co->stack[i] = NULL_VAL;
     }
     vm_track_allocation(vm, sizeof(Value) * (size_t)co->stack_capacity);
-    memset(co->frames, 0, sizeof(co->frames));
-    co->frame_count = 0;
-    co->open_upvalues = NULL;
-    co->yield_count = 0;
-    for (int i = 0; i < 256; i++) {
-        co->yield_values[i] = NULL_VAL;
-    }
     return co;
 }
 
@@ -1387,8 +1502,8 @@ void table_free(Table *table) {
 }
 
 static TableEntry *table_find(TableEntry *entries, int capacity, ObjString *key) {
-    uint32_t index = key->hash & (capacity - 1);
-    uint32_t key_hash = key->hash;
+    uint32_t key_hash = string_hash(key);
+    uint32_t index = key_hash & (capacity - 1);
     TableEntry *tombstone = NULL;
     for (;;) {
         TableEntry *entry = &entries[index];
@@ -1438,14 +1553,22 @@ bool table_get(Table *table, ObjString *key, Value *value) {
 
 bool table_set(Table *table, ObjString *key, Value value) {
     if (table->count + 1 > table->capacity * 3 / 4) {
-        int capacity = table->capacity < 8 ? 8 : table->capacity * 2;
+        /* The count includes deleted entries, which the rebuild drops. The
+           table only grows when the others need the room. */
+        int live = 0;
+        for (int i = 0; i < table->capacity; i++) {
+            ObjString *stored = table->entries[i].key;
+            if (stored != NULL && stored != TOMBSTONE_KEY) live++;
+        }
+        int capacity = table->capacity < 8 ? 8 : table->capacity;
+        if (live + 1 > capacity / 2) capacity *= 2;
         table_adjust(table, capacity);
     }
     TableEntry *entry = table_find(table->entries, table->capacity, key);
     bool is_new = (entry->key == NULL || entry->key == TOMBSTONE_KEY);
     if (is_new && entry->key != TOMBSTONE_KEY) table->count++;
     entry->key = key;
-    entry->hash = key->hash;
+    entry->hash = string_hash(key);
     entry->value = value;
     return is_new;
 }

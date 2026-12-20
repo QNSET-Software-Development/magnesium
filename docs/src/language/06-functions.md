@@ -211,6 +211,17 @@ end
 
 Several deferred calls run in reverse order, the last one first. They do not run when an error stops the program. Deferred calls are useful for cleanup-style code. Keep deferred work small and predictable.
 
+A deferred call can use the variables declared before it, and reads them when the block ends. The values after `return` are decided first, so a deferred call cannot change them.
+
+When the cleanup itself can fail, add `?`. The function then returns the error, after the other deferred calls have run:
+
+```mg,fragment
+fn convert(path)
+    defer fs.remove(path + ".tmp")?
+    // ...
+end
+```
+
 ## Try It
 
 1. `is_even(n)` - return `true` if even.

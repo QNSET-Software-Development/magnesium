@@ -8,9 +8,9 @@
 #include <string.h>
 #include "magnesium.h"
 
-/* First field of a .mgc file: 'M' 'G' and bytecode format 1.17. Like every
-   field it is stored little-endian, so a file starts 11 01 47 4D. */
-#define MGC_MAGIC 0x4D470111
+/* First field of a .mgc file: 'M' 'G' and bytecode format 1.18. Like every
+   field it is stored little-endian, so a file starts 12 01 47 4D. */
+#define MGC_MAGIC 0x4D470112
 
 #define BYTECODE_MAX_FUNCTION_DEPTH 64u
 #define BYTECODE_MAX_FUNCTIONS 65536u
@@ -552,6 +552,32 @@ static bool followed_by_error_test(const Chunk *chunk, int offset) {
            GET_AsBx_sBx(chunk->code[offset + 1]) == MG_FUSED_ERROR_PATH_WORDS;
 }
 
+/* UPDATEFIELD and UPDATEFIELD_IDX run the two instructions after them when
+   they can, so those must be a sum of the field just read and the write of
+   that sum to the same field. Their own checks cover the registers. */
+static bool followed_by_field_update(const Chunk *chunk, int offset) {
+    Instruction inst = chunk->code[offset];
+    bool by_slot = GET_OPCODE(inst) == OP_UPDATEFIELD_IDX;
+    int math_offset = offset + (by_slot ? 2 : 1);
+    int set_offset = math_offset + 1;
+    if (set_offset + (by_slot ? 1 : 0) >= chunk->count) return false;
+    Instruction math = chunk->code[math_offset];
+    Instruction set = chunk->code[set_offset];
+    int op = GET_OPCODE(math);
+    if ((op != OP_ADD && op != OP_SUB && op != OP_ADDI && op != OP_SUBI) ||
+        GET_B(math) != GET_A(inst) || GET_A(set) != GET_B(inst) ||
+        GET_A(inst) == GET_B(inst) || GET_A(math) == GET_B(inst)) {
+        return false;
+    }
+    if (!by_slot) {
+        return GET_OPCODE(set) == OP_SETFIELD && GET_B(set) == GET_C(inst) &&
+               GET_C(set) == GET_A(math);
+    }
+    return GET_OPCODE(set) == OP_SETFIELD_IDX && GET_C(set) == GET_C(inst) &&
+           GET_B(set) == GET_A(math) &&
+           chunk->code[set_offset + 1] == chunk->code[offset + 1];
+}
+
 static bool valid_instruction_target(const uint8_t *starts, int count,
                                      long long target) {
     return target >= 0 && target < count && starts[(int)target] != 0;
@@ -572,6 +598,10 @@ int instruction_width(const Chunk *chunk, int offset) {
         case OP_GEI_TEST:
         case OP_MODI_EQI_TEST:
         case OP_MODI_NEQI_TEST:
+        case OP_EQ_TEST:
+        case OP_NEQ_TEST:
+        case OP_LT_TEST:
+        case OP_LE_TEST:
         case OP_TESTSET:
         case OP_ADD_GT_TEST:
         case OP_ADD_GE_TEST:
@@ -586,6 +616,7 @@ int instruction_width(const Chunk *chunk, int offset) {
         case OP_MULSUB:
         case OP_GETFIELD_IDX:
         case OP_SETFIELD_IDX:
+        case OP_UPDATEFIELD_IDX:
         case OP_GETFIELD_W:
         case OP_SETFIELD_W:
             return remaining >= 2 && GET_OPCODE(chunk->code[offset + 1]) == OP_AUX ? 2 : 0;
@@ -673,6 +704,7 @@ static bool validate_control_flow(ObjFunction *function) {
                 break;
 
             case OP_TESTJMP:
+            case OP_TRUEJMP:
             case OP_TESTERRJMP:
             case OP_FORPREP_STEP:
             case OP_FORLOOP:
@@ -684,11 +716,12 @@ static bool validate_control_flow(ObjFunction *function) {
                                               (long long)offset + 1)) {
                     goto done;
                 }
-                /* TESTJMP, TESTERRJMP and FORPREP_STEP do not check for
-                   interrupts, so a backward one could loop past a deadline;
-                   the compiler only makes forward ones. The FORLOOP family
-                   jumps back to its loop's body and checks. */
-                if ((op == OP_TESTJMP || op == OP_TESTERRJMP || op == OP_FORPREP_STEP) &&
+                /* TESTJMP, TRUEJMP, TESTERRJMP and FORPREP_STEP do not check
+                   for interrupts, so a backward one could loop past a
+                   deadline; the compiler only makes forward ones. The
+                   FORLOOP family jumps back to its loop's body and checks. */
+                if ((op == OP_TESTJMP || op == OP_TRUEJMP || op == OP_TESTERRJMP ||
+                     op == OP_FORPREP_STEP) &&
                     GET_AsBx_sBx(inst) < 0) {
                     goto done;
                 }
@@ -705,6 +738,10 @@ static bool validate_control_flow(ObjFunction *function) {
             case OP_GEI_TEST:
             case OP_MODI_EQI_TEST:
             case OP_MODI_NEQI_TEST:
+            case OP_EQ_TEST:
+            case OP_NEQ_TEST:
+            case OP_LT_TEST:
+            case OP_LE_TEST:
             case OP_TESTSET:
             case OP_ADD_GT_TEST:
             case OP_ADD_GE_TEST:
@@ -836,12 +873,17 @@ static bool validate_function(ObjFunction *function) {
             case OP_MODI_NEQI_TEST:
                 if (!valid_reg(function, GET_A(inst)) || !validate_inline_jump(function, offset)) return false;
                 break;
+            case OP_EQ_TEST:
+            case OP_NEQ_TEST:
+            case OP_LT_TEST:
+            case OP_LE_TEST:
             case OP_TESTSET:
                 if (!valid_reg(function, GET_A(inst)) ||
                     !valid_reg(function, GET_B(inst)) ||
                     !validate_inline_jump(function, offset)) return false;
                 break;
             case OP_TESTJMP:
+            case OP_TRUEJMP:
             case OP_TESTERRJMP:
                 if (!valid_reg(function, GET_AsBx_A(inst)) || !valid_asbx_target(function, offset, inst)) return false;
                 break;
@@ -995,17 +1037,20 @@ static bool validate_function(ObjFunction *function) {
                 if (!valid_reg(function, GET_A(inst))) return false;
                 break;
             case OP_GETFIELD:
+            case OP_UPDATEFIELD:
             case OP_GETFIELD_TRY:
             case OP_GETFIELD_PROP:
                 if (!valid_reg(function, GET_A(inst)) || !valid_reg(function, GET_B(inst)) || !const_is_string(function, GET_C(inst))) return false;
                 if (op == OP_GETFIELD_TRY && !valid_reg(function, GET_A(inst) + 1)) return false;
                 if (op == OP_GETFIELD_PROP && !followed_by_error_test(chunk, offset)) return false;
+                if (op == OP_UPDATEFIELD && !followed_by_field_update(chunk, offset)) return false;
                 break;
             case OP_SETFIELD:
                 if (!valid_reg(function, GET_A(inst)) || !const_is_string(function, GET_B(inst)) || !valid_reg(function, GET_C(inst))) return false;
                 break;
             case OP_GETFIELD_IDX:
             case OP_SETFIELD_IDX:
+            case OP_UPDATEFIELD_IDX:
             case OP_GETFIELD_W:
             case OP_SETFIELD_W: {
                 /* The AUX word names the field: the guard for the slot in C,
@@ -1016,6 +1061,7 @@ static bool validate_function(ObjFunction *function) {
                 Instruction name_aux = chunk->code[offset + 1];
                 if (GET_OPCODE(name_aux) != OP_AUX ||
                     !const_is_string(function, GET_Bx(name_aux))) return false;
+                if (op == OP_UPDATEFIELD_IDX && !followed_by_field_update(chunk, offset)) return false;
                 offset++;
                 break;
             }

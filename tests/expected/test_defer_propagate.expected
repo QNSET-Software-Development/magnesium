@@ -1,0 +1,37 @@
+  call	cleanup
+succeeds:	1	null
+  call	first
+  call	second
+  call	last
+fails on return:	null	first
+  body
+  call	cleanup
+fails at the end:	null	cleanup
+  call	body
+  call	cleanup
+body error wins:	null	body
+  call	inside
+  caught	inside
+  call	outside
+goes to catch:	after	null
+  call	inside
+  caught	inside
+  call	outside
+leaves the try:	null	outside
+  body	0
+  call	turn 0
+in a loop:	null	turn 0
+  call	value
+try as a value:	null	value
+  field	Ada
+lookup:	done	null
+lookup:	null	KeyError
+  call	top level
+caught	top level
+end of script
+  call	the script stops here
+error[the script stops here]: failed
+   --> tests/test_defer_propagate.mg:105:36
+    |
+105 | defer fail("the script stops here")?
+    |                                    ^

@@ -1,12 +1,15 @@
-limit = 200_000
+def main():
+    limit = 200_000
 
-def worker():
-    for i in range(limit):
-        yield i
+    def worker():
+        for i in range(limit):
+            yield i
 
-total = 0
-co = worker()
-for _ in range(limit):
-    total += next(co)
+    total = 0
+    co = worker()
+    for _ in range(limit):
+        total += next(co)
 
-print(total)
+    print(total)
+
+main()

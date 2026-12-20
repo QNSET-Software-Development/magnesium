@@ -1,0 +1,6 @@
+error: This file imports itself.
+ --> tests/test_error_import_self.mg:2:8
+  |
+2 | import "tests/test_error_import_self"
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = hint: Remove the import. A file can use its own names directly.

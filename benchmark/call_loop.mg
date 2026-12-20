@@ -1,5 +1,8 @@
+// mix has a variable of its own, so the compiler does not inline it: this
+// times calls.
 fn mix(a, b, c)
-    return a + b * 2 - c
+    let scaled = b * 2
+    return a + scaled - c
 end
 
 let total = 0

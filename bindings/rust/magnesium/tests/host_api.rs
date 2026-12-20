@@ -19,9 +19,9 @@ fn runtime_error(result: InterpretResult) -> magnesium::MgError {
 
 #[test]
 fn test_versions() {
-    assert_eq!(version(), "1.3.0");
-    assert_eq!(version_number(), 10300);
-    assert_eq!(bytecode_format(), 0x0111);
+    assert_eq!(version(), "1.3.1");
+    assert_eq!(version_number(), 10301);
+    assert_eq!(bytecode_format(), 0x0112);
 }
 
 #[test]

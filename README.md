@@ -7,7 +7,7 @@
 
 Magnesium is an embeddable scripting language implemented from scratch in C11: lexer, recursive-descent parser, register-bytecode compiler, type checker, generational garbage collector, computed-goto VM, bytecode serializer with a static verifier, language server, VS Code extension, and safe bindings for Rust, C++, and C#. It has no runtime dependencies beyond libc, libm, libdl, and pthreads.
 
-It is at **v1.3.0**, and ships with an exact-output regression suite that runs every `tests/test_*.mg` plus command-line edge cases, a native C API test, malformed-bytecode tests for the loader, and a strict 16-benchmark cross-language gate (Magnesium vs. Lua 5.4 and CPython).
+It is at **v1.3.1**, and ships with an exact-output regression suite that runs every `tests/test_*.mg` plus command-line edge cases, a native C API test, malformed-bytecode tests for the loader, and a strict 16-benchmark cross-language gate (Magnesium vs. Lua 5.4 and CPython).
 
 The design goal is **predictable performance without a JIT**: aggressive static bytecode specialization, typed inline caches, a generational collector, and a verifier that makes loading untrusted `.mgc` files safe. Lua is the embedding reference point, but Magnesium keeps arrays, dicts, and structs as distinct types instead of one public table (an enum is a read-only dict of named numbers).
 
@@ -17,7 +17,7 @@ The design goal is **predictable performance without a JIT**: aggressive static 
 
 | Component | File | Description |
 | --- | --- | --- |
-| VM | `src/vm.c` | Computed-goto dispatch loop, 111 opcodes, 4 inline caches, standard library, native/FFI calls, threads, coroutines, runtime errors with places and traces |
+| VM | `src/vm.c` | Computed-goto dispatch loop, 118 opcodes, 4 inline caches, standard library, native/FFI calls, threads, coroutines, runtime errors with places and traces |
 | Compiler | `src/compiler.c` | AST to bytecode, register allocator, peephole fusion, leaf-function inliner, control-flow lowering, imports |
 | Parser | `src/parser.c` | Recursive descent + Pratt precedence, sub-scan for interpolated strings, escape decoding, panic-mode recovery |
 | Objects | `src/object.c` | Strings (with ropes), arrays, dicts, functions, value formatting, allocation |
@@ -33,13 +33,13 @@ The design goal is **predictable performance without a JIT**: aggressive static 
 
 ### Notable implementation details
 
-- **General-purpose bytecode specialization.** The compiler lowers language-level arithmetic, collection, field, call, and control-flow operations into register bytecode using semantic and type information. The same lowering rules apply to every source file; the benchmark gate does not enable benchmark-only opcodes or runtime paths.
+- **General-purpose bytecode specialization.** The compiler lowers language-level arithmetic, collection, field, call, and control-flow operations into register bytecode using semantic and type information. The same lowering rules apply to every source file; the benchmark gate does not enable benchmark-only opcodes or runtime paths. Only the compiler combines instructions; the VM does not look for patterns while it runs.
 
-- **Four direct-mapped inline caches, each with its own hash.** Globals (128 slots), struct fields (128), method dispatch (128), and dict keys (256). For example, the field IC hashes `(klass ^ name>>4) & mask` and the method IC `(klass>>3 ^ name>>5) & mask`. The dict cache serves `dict.require` and `?` lookups with a computed key (`d[key]?`); every other dict read, including `d["key"]?` with a constant key, `d[key]`, `d.key` and `d.key?`, uses a separate one-entry cache stored in each dict. Every collection clears the four caches, so no entry can match a new object that reuses a freed object's memory.
+- **Four direct-mapped inline caches, each with its own hash.** Globals (128 slots), struct fields (128), method dispatch (128), and dict keys (256). For example, the field IC hashes `(klass ^ name>>4) & mask` and the method IC `(klass>>3 ^ name>>5) & mask`. The dict cache serves `dict.require` and `?` lookups with a computed key (`d[key]?`); every other dict read, including `d["key"]?` with a constant key, `d[key]`, `d.key` and `d.key?`, uses a small cache stored in each dict, which holds the last two text keys. Every collection clears the four caches, so no entry can match a new object that reuses a freed object's memory.
 
 - **NaN-boxing with integer values.** All values fit in 64 bits. Number literals and folded constants are doubles; range-loop counters with whole-number bounds, array loop indexes and some natives produce values tagged `TAG_INT`, and `+`, `-` and `*` on two of them give an int, so the int+int fast path skips floating-point work entirely. `int_or_number` promotes to double only on overflow: a chain of `int + int + int` stays int-register-resident until something overflows, then the chain degrades to float. No silent truncation, no heap traffic.
 
-- **Bytecode verifier.** `validate_function` (`src/serialize.c`) walks every instruction and checks register spans, constant-table indices with type tags, jump-target bounds, arity limits, and multi-word instruction integrity. Jumps from instructions that do not check for interrupts (fused tests, `TESTJMP`, `TESTERRJMP`, `FORPREP_STEP`) must point forward, so no loop in a loaded file can run past its deadline or cancellation; a range loop's `FORLOOP` checks, and jumps back to the loop's body. A `.mgc` file whose opcode or auxiliary word is rewritten to an invalid instruction is rejected before any code executes. Size caps on every chunk prevent malformed files from requesting unbounded allocations.
+- **Bytecode verifier.** `validate_function` (`src/serialize.c`) walks every instruction and checks register spans, constant-table indices with type tags, jump-target bounds, arity limits, and multi-word instruction integrity. Jumps from instructions that do not check for interrupts (fused tests, `TESTJMP`, `TRUEJMP`, `TESTERRJMP`, `FORPREP_STEP`) must point forward, so no loop in a loaded file can run past its deadline or cancellation; a range loop's `FORLOOP` checks, and jumps back to the loop's body. A `.mgc` file whose opcode or auxiliary word is rewritten to an invalid instruction is rejected before any code executes. Size caps on every chunk prevent malformed files from requesting unbounded allocations.
 
 - **Compile-time name resolution.** A bare name that was never declared is a *compile* error; `@global` references are resolved when the code runs. The compiler seeds its global table from builtins and the host-registered globals, and it tracks whether the program has shadowed `len`, `push`, `tostring`, etc. so the fast-path opcodes for those builtins can be safely disabled when the name has been redefined.
 
@@ -47,11 +47,13 @@ The design goal is **predictable performance without a JIT**: aggressive static 
 
 - **Leaf-function inliner that reuses argument registers.** Top-level, non-method functions whose body is a single side-effect-free `return` with at most 8 parameters are inlined at calls from top-level code by binding their parameters directly to the caller's already-allocated argument registers: no `OP_CALL`, no frame setup, no `OP_MOVE`. When a later argument could run code that changes a variable passed earlier, such as a call, each argument is first copied to its own register, as a real call passes it.
 
+- **Fixed limits instead of C stack overflows.** Code nests up to 200 levels, imports up to 200 files, coroutines resume each other up to 100 deep and calls up to 255. Going past one is an ordinary error that names the limit. Trees are freed and strings built with `+=` are read without recursion, so their length does not matter.
+
 - **Type-directed struct field access in a dynamic language.** The compiler knows the struct type of `self` inside `fn Struct.method(self, ...)` and of locals initialized with a struct literal. Field reads and writes there compile to `OP_GETFIELD_IDX`/`OP_SETFIELD_IDX`, which read the field by slot. Each carries the field name as a guard word: the VM checks the guess against the struct and falls back to the named lookup on a mismatch, so a wrong guess can never produce a wrong result.
 
-- **Generational GC with remembered sets and write barriers.** Young/old generations, tri-color mark-and-sweep, a `gc_write_barrier` inlined at exactly the mutating opcodes that can create old-to-young edges, a 14-class slab allocator for small objects, and dedicated free-lists for closures and upvalues (the highest-churn objects). `protect_newborn_young` keeps objects allocated since the last collection alive through their first minor collection, which covers the classic hazard of an unrooted object held by C code while it allocates the next one. A per-VM memory limit makes the collector run before memory passes a host-set cap and stops the script with a `MemoryError` if that is not enough.
+- **Generational GC with remembered sets and write barriers.** Young/old generations, tri-color mark-and-sweep, a `gc_write_barrier` inlined at exactly the mutating opcodes that can create old-to-young edges (an old object joins the remembered set once, so each store takes constant time), a 14-class slab allocator for small objects, and dedicated free-lists for closures and upvalues (the highest-churn objects). `protect_newborn_young` keeps objects allocated since the last collection alive through their first minor collection, which covers the classic hazard of an unrooted object held by C code while it allocates the next one. A per-VM memory limit makes the collector run before memory passes a host-set cap and stops the script with a `MemoryError` if that is not enough.
 
-- **Coroutines via context save/restore, not `setjmp`/`longjmp`.** A `SavedVMContext` struct (about 14 KB, on the C stack for each resume) captures the entire register/stack world; `save_vm_context`/`restore_vm_context` swap to/from `ObjCoroutine`. YIELD propagates as an in-band `InterpretResult` enum value through nested native calls without abnormal C stack unwinding.
+- **Coroutines via context save/restore, not `setjmp`/`longjmp`.** The dispatch loop does `coroutine.resume` and `coroutine.yield` itself: it puts the running stack, calls and open upvalues aside, goes on with the coroutine's, and changes back when the coroutine yields, returns or fails, without a second loop on the C stack. When a host resumes a coroutine (`vm_resume`), it runs in a loop of its own, and a yield comes back as an `InterpretResult` value. The caller's context is kept in a `SavedVMContext` (about 14 KB, on the heap and reused by later resumes). A suspended coroutine holds only the registers and calls it uses, under 1 KB for a small one.
 
 - **`vm.spawn` for isolated VMs on native threads.** Each child gets its own GC, stack, globals, and modules. Every 1,024 calls and loop iterations, the dispatch loop checks an atomic cancel flag, a monotonic-clock deadline and the memory limit. `vm.spawn(path, timeout_ms)` gives a child its own deadline, and children inherit the parent's memory limit. The parent's `vm_tasks` list roots every task, so the parent collector cannot free a task still owned by a worker thread.
 
@@ -198,6 +200,28 @@ The **malformed-bytecode tests** (`scripts/run_bytecode_tests.sh` / `.ps1`) comp
 
 The **benchmark suite** covers both source and bytecode modes across Magnesium, Lua 5.4, and CPython 3. It first checks equivalent output, stages the runtime and sources on the native temporary filesystem, performs one warmup, and measures five runs. The release gate compares medians and exits nonzero unless Magnesium is strictly faster than both reference runtimes for every benchmark in both modes. Sixteen benchmarks: `fib35`, `binary_trees` (depth-18 GC pressure), `sieve` (1M-element array), `mandelbrot` (400x400), `dict_bench` (250k insert/lookup), `call_loop` (10M function calls), `closure_loop` (5M upvalue mutations), `object_fields` (1M struct-field dispatches), `gc_alloc` (50kx50 arrays), `fallible_lookup` (3M `?` operator), `native_len` (5M native calls), `coroutine_switch` (200k resume/yield), and four more. `Dockerfile.bench` provides a clean Ubuntu 24.04 environment with Lua 5.4, CPython, and the low-overhead timeout dependency.
 
+### How the benchmarks are kept fair
+
+- Each benchmark does the same work in all three languages, and each version is written the way that language is normally written: `local function` and counting from 1 in Lua, loops inside a function in CPython.
+- The times include starting the program: about 55 ms for Magnesium and Lua and 95 ms for CPython on Windows, and about 11 and 22 ms on Linux. This hides part of the lead over Lua and adds to the lead over CPython. Timed without it, Magnesium is still faster in all 16 benchmarks, the closest at 1.05 to 1.1x (`coroutine_switch` against CPython on Linux).
+- When a benchmark changes, the changelog gives the reason and the results of the old and the new version with the same build.
+- Speed changes are also measured with programs that are not benchmarks, so that they do not only help the benchmarks.
+- Comparisons that Magnesium loses are reported in the changelog too.
+
+Version 1.3.1 changed the benchmarks, because several favored Magnesium:
+
+| Benchmark | Change | Reason |
+| --- | --- | --- |
+| `call_loop` | The function has a variable of its own | Magnesium inlined it, so no calls were made |
+| `fib35`, `binary_trees`, `sieve`, `mandelbrot` | Lua uses `local function` | Calling a global function is slower in Lua |
+| 12 CPython versions | The loop runs inside a function | Global variables are slower in CPython |
+| `dict_bench` | Keys start at 1,000,000 | Smaller numbers fit Magnesium's cache of number texts |
+| `array_loop`, `gc_alloc` | Lua counts from 1 | Counting from 0 cost Lua an extra addition |
+| `binary_trees` | CPython uses `__slots__` | `object_fields` already did |
+| `string_concat` | The text is read at the end | Magnesium joins the pieces only when they are read |
+
+Most leads became smaller. With these benchmarks and the launch time included, 1.3.1 is on average 1.6 times as fast as Lua 5.4 and 2.9 times as fast as CPython 3.12 on Windows, and 1.7 and 2.9 times as fast as Lua 5.4 and CPython 3.14 on Linux. It wins all 64 comparisons on both, the closest at 1.10x (`mandelbrot` from bytecode against Lua on Windows). The [changelog](docs/src/CHANGELOG.md) has every result, and the ones before and after the benchmarks changed.
+
 ---
 
 ## Repository layout
@@ -221,7 +245,7 @@ The **benchmark suite** covers both source and bytecode modes across Magnesium, 
 
 ## Status
 
-Magnesium is at v1.3.0 and actively maintained. The docs describe the current implementation unless a section explicitly states it is a design note. See [`docs/src/CHANGELOG.md`](docs/src/CHANGELOG.md) for release notes.
+Magnesium is at v1.3.1 and actively maintained. The docs describe the current implementation unless a section explicitly states it is a design note. See [`docs/src/CHANGELOG.md`](docs/src/CHANGELOG.md) for release notes.
 
 ## Contributors
 

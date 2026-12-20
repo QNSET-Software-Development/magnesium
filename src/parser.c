@@ -48,6 +48,7 @@
  * literal values are parsed at range precedence, so a value that uses a
  * comparison, '==', '!=', 'and' or 'or' needs parentheses.
  * ======================================================================== */
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,6 +85,11 @@ typedef struct {
     Token function_word;
     const char *function_body;
     bool function_reported;
+    /* Levels of nesting being read now (see MG_MAX_NESTING). */
+    int nesting;
+    /* Set by an error that leaves nothing worth reading: the rest of the
+       text is skipped, and nothing more is reported. */
+    bool stopped;
 } ParserState;
 
 static MG_THREAD_LOCAL ParserState ps;
@@ -195,129 +201,218 @@ void type_ref_free(MgTypeRef *type) {
     free(type);
 }
 
-/* Recursively free an AST tree */
-void ast_free(ASTNode *node) {
-    if (!node) return;
+/* Nodes still to be visited. Walking a tree with this list takes the same C
+   stack however deep the tree is. */
+typedef struct {
+    ASTNode *node;
+    int depth;
+} NodeVisit;
 
+typedef struct {
+    NodeVisit *items;
+    int count;
+    int capacity;
+    NodeVisit first[16];
+} NodeWalk;
+
+static void walk_begin(NodeWalk *walk) {
+    walk->items = walk->first;
+    walk->count = 0;
+    walk->capacity = (int)(sizeof(walk->first) / sizeof(walk->first[0]));
+}
+
+static void walk_add(NodeWalk *walk, ASTNode *node, int depth) {
+    if (!node) return;
+    if (walk->count == walk->capacity) {
+        int capacity = walk->capacity * 2;
+        NodeVisit *items = walk->items == walk->first ? NULL : walk->items;
+        items = (NodeVisit *)mg_xrealloc(items, sizeof(NodeVisit) * (size_t)capacity);
+        if (walk->items == walk->first) memcpy(items, walk->first, sizeof(walk->first));
+        walk->items = items;
+        walk->capacity = capacity;
+    }
+    walk->items[walk->count++] = (NodeVisit){node, depth};
+}
+
+static void walk_add_list(NodeWalk *walk, NodeList *list, int depth) {
+    for (int i = 0; i < list->count; i++) walk_add(walk, list->nodes[i], depth);
+}
+
+static void walk_end(NodeWalk *walk) {
+    if (walk->items != walk->first) free(walk->items);
+}
+
+/* A compound assignment (x[i] += v, x.f += v) shares the parsed receiver and
+   index between the target and the read on its right, so that the compiler
+   evaluates them once. Returns that read, or NULL for any other node. */
+static ASTNode *shared_read(ASTNode *node) {
+    if (node->type == NODE_ASSIGN) {
+        ASTNode *target = node->as.assign.target;
+        ASTNode *value = node->as.assign.value;
+        if (!target || target->type != NODE_INDEX || !value || value->type != NODE_BINARY) {
+            return NULL;
+        }
+        ASTNode *read = value->as.binary.left;
+        return read && read->type == NODE_INDEX &&
+               target->as.index_expr.object == read->as.index_expr.object &&
+               target->as.index_expr.index == read->as.index_expr.index ? read : NULL;
+    }
+    if (node->type == NODE_FIELD_SET) {
+        ASTNode *value = node->as.field_set.value;
+        if (!value || value->type != NODE_BINARY) return NULL;
+        ASTNode *read = value->as.binary.left;
+        return read && read->type == NODE_FIELD_GET &&
+               node->as.field_set.object == read->as.field_get.object ? read : NULL;
+    }
+    return NULL;
+}
+
+/* Adds a node's children. A block is as deep as the statement it belongs to,
+   and an elseif as its if. */
+static void walk_add_children(NodeWalk *walk, ASTNode *node, int depth) {
+    int inner = depth + 1;
     switch (node->type) {
+        case NODE_UNARY:
+            walk_add(walk, node->as.unary.operand, inner);
+            break;
+        case NODE_BINARY:
+            walk_add(walk, node->as.binary.left, inner);
+            walk_add(walk, node->as.binary.right, inner);
+            break;
+        case NODE_LOGICAL:
+            walk_add(walk, node->as.logical.left, inner);
+            walk_add(walk, node->as.logical.right, inner);
+            break;
+        case NODE_ASSIGN:
+            walk_add(walk, node->as.assign.target, inner);
+            walk_add(walk, node->as.assign.value, inner);
+            break;
+        case NODE_CALL:
+            walk_add(walk, node->as.call.callee, inner);
+            walk_add_list(walk, &node->as.call.args, inner);
+            break;
+        case NODE_INDEX:
+            walk_add(walk, node->as.index_expr.object, inner);
+            walk_add(walk, node->as.index_expr.index, inner);
+            break;
+        case NODE_TRY:
+            walk_add(walk, node->as.try_expr.expr, inner);
+            break;
+        case NODE_FIELD_GET:
+            walk_add(walk, node->as.field_get.object, inner);
+            break;
+        case NODE_FIELD_SET:
+            walk_add(walk, node->as.field_set.object, inner);
+            walk_add(walk, node->as.field_set.value, inner);
+            break;
+        case NODE_ARRAY_LITERAL:
+            walk_add_list(walk, &node->as.array_literal.items, inner);
+            break;
+        case NODE_DICT_LITERAL:
+            for (int i = 0; i < node->as.dict_literal.entries.count; i++) {
+                walk_add(walk, node->as.dict_literal.entries.pairs[i].key, inner);
+                walk_add(walk, node->as.dict_literal.entries.pairs[i].value, inner);
+            }
+            break;
+        case NODE_STRUCT_LITERAL:
+            for (int i = 0; i < node->as.struct_literal.fields.count; i++) {
+                walk_add(walk, node->as.struct_literal.fields.pairs[i].key, inner);
+                walk_add(walk, node->as.struct_literal.fields.pairs[i].value, inner);
+            }
+            break;
+        case NODE_EXPRESSION_STMT:
+            walk_add(walk, node->as.expr_stmt.expr, inner);
+            break;
+        case NODE_LET:
+        case NODE_CONST:
+            walk_add(walk, node->as.var_decl.initializer, inner);
+            break;
+        case NODE_BLOCK:
+            walk_add_list(walk, &node->as.block.stmts, inner);
+            break;
+        case NODE_IF:
+            walk_add(walk, node->as.if_stmt.condition, inner);
+            walk_add(walk, node->as.if_stmt.then_branch, depth);
+            walk_add(walk, node->as.if_stmt.else_branch, depth);
+            break;
+        case NODE_VALUE_LIST:
+            walk_add_list(walk, &node->as.value_list.items, inner);
+            break;
+        case NODE_MULTI_ASSIGN:
+            walk_add_list(walk, &node->as.multi_assign.targets, inner);
+            walk_add(walk, node->as.multi_assign.values, inner);
+            break;
+        case NODE_LOOP:
+            walk_add(walk, node->as.loop_stmt.condition, inner);
+            walk_add(walk, node->as.loop_stmt.body, depth);
+            break;
+        case NODE_FOR_RANGE:
+            walk_add(walk, node->as.for_range.start, inner);
+            walk_add(walk, node->as.for_range.end, inner);
+            walk_add(walk, node->as.for_range.step, inner);
+            walk_add(walk, node->as.for_range.body, depth);
+            break;
+        case NODE_FOR_IN:
+            walk_add(walk, node->as.for_in.iterable, inner);
+            walk_add(walk, node->as.for_in.body, depth);
+            break;
+        case NODE_RETURN:
+            walk_add_list(walk, &node->as.return_stmt.values, inner);
+            break;
+        case NODE_TRY_BLOCK:
+            walk_add(walk, node->as.try_block.body, depth);
+            break;
+        case NODE_TRY_CATCH:
+            walk_add(walk, node->as.try_catch.body, depth);
+            walk_add(walk, node->as.try_catch.catch_body, depth);
+            break;
+        case NODE_DEFER:
+            walk_add(walk, node->as.defer_stmt.call, inner);
+            break;
+        case NODE_FN_DECL:
+            walk_add(walk, node->as.fn_decl.body, depth);
+            break;
+        case NODE_EXPORT:
+            walk_add(walk, node->as.export_stmt.declaration, inner);
+            break;
         case NODE_NUMBER:
+        case NODE_STRING:
+        case NODE_INTERP_STRING:
         case NODE_BOOL:
         case NODE_NULL:
         case NODE_IDENTIFIER:
+        case NODE_REGISTER:
         case NODE_BREAK:
         case NODE_CONTINUE:
-        case NODE_REGISTER:
+        case NODE_STRUCT_DECL:
+        case NODE_ENUM_DECL:
+        case NODE_IMPORT:
+        case NODE_DIRECTIVE:
+        case NODE_TYPE_ALIAS:
+        case NODE_EXTERN_DECL:
             break;
+    }
+}
 
+/* Frees what a node holds besides its children. */
+static void free_node_parts(ASTNode *node) {
+    switch (node->type) {
         case NODE_STRING:
         case NODE_INTERP_STRING:
             free(node->as.string.value);
             break;
-
-        case NODE_UNARY:
-            ast_free(node->as.unary.operand);
-            break;
-
-        case NODE_BINARY:
-            ast_free(node->as.binary.left);
-            ast_free(node->as.binary.right);
-            break;
-
-        case NODE_LOGICAL:
-            ast_free(node->as.logical.left);
-            ast_free(node->as.logical.right);
-            break;
-
-        case NODE_ASSIGN:
-            /*
-             * Compound indexed assignments deliberately share the parsed
-             * receiver and index between the write target and the synthetic
-             * read on the right-hand side.  The compiler uses that identity
-             * to evaluate the lvalue exactly once.  Detach the non-owning
-             * references before recursively freeing the tree.
-             */
-            if (node->as.assign.target &&
-                node->as.assign.target->type == NODE_INDEX &&
-                node->as.assign.value &&
-                node->as.assign.value->type == NODE_BINARY &&
-                node->as.assign.value->as.binary.left &&
-                node->as.assign.value->as.binary.left->type == NODE_INDEX) {
-                ASTNode *target = node->as.assign.target;
-                ASTNode *read = node->as.assign.value->as.binary.left;
-                if (target->as.index_expr.object == read->as.index_expr.object &&
-                    target->as.index_expr.index == read->as.index_expr.index) {
-                    read->as.index_expr.object = NULL;
-                    read->as.index_expr.index = NULL;
-                }
-            }
-            ast_free(node->as.assign.target);
-            ast_free(node->as.assign.value);
-            break;
-
         case NODE_CALL:
-            ast_free(node->as.call.callee);
-            for (int i = 0; i < node->as.call.args.count; i++)
-                ast_free(node->as.call.args.nodes[i]);
             node_list_free(&node->as.call.args);
             break;
-
-        case NODE_INDEX:
-            ast_free(node->as.index_expr.object);
-            ast_free(node->as.index_expr.index);
-            break;
-
-        case NODE_TRY:
-            ast_free(node->as.try_expr.expr);
-            break;
-
-        case NODE_FIELD_GET:
-            ast_free(node->as.field_get.object);
-            break;
-
-        case NODE_FIELD_SET:
-            /*
-             * See NODE_ASSIGN above.  A compound field assignment shares its
-             * receiver with the synthetic field read so it can be compiled as
-             * one receiver evaluation.
-             */
-            if (node->as.field_set.value &&
-                node->as.field_set.value->type == NODE_BINARY &&
-                node->as.field_set.value->as.binary.left &&
-                node->as.field_set.value->as.binary.left->type == NODE_FIELD_GET &&
-                node->as.field_set.object ==
-                    node->as.field_set.value->as.binary.left->as.field_get.object) {
-                node->as.field_set.value->as.binary.left->as.field_get.object = NULL;
-            }
-            ast_free(node->as.field_set.object);
-            ast_free(node->as.field_set.value);
-            break;
-
         case NODE_ARRAY_LITERAL:
-            for (int i = 0; i < node->as.array_literal.items.count; i++)
-                ast_free(node->as.array_literal.items.nodes[i]);
             node_list_free(&node->as.array_literal.items);
             break;
-
         case NODE_DICT_LITERAL:
-            for (int i = 0; i < node->as.dict_literal.entries.count; i++) {
-                ast_free(node->as.dict_literal.entries.pairs[i].key);
-                ast_free(node->as.dict_literal.entries.pairs[i].value);
-            }
             kv_list_free(&node->as.dict_literal.entries);
             break;
-
         case NODE_STRUCT_LITERAL:
-            for (int i = 0; i < node->as.struct_literal.fields.count; i++) {
-                ast_free(node->as.struct_literal.fields.pairs[i].key);
-                ast_free(node->as.struct_literal.fields.pairs[i].value);
-            }
             kv_list_free(&node->as.struct_literal.fields);
             break;
-
-        case NODE_EXPRESSION_STMT:
-            ast_free(node->as.expr_stmt.expr);
-            break;
-
         case NODE_LET:
         case NODE_CONST:
             free(node->as.var_decl.extra_names);
@@ -328,106 +423,38 @@ void ast_free(ASTNode *node) {
             }
             free(node->as.var_decl.extra_type_annotations);
             type_ref_free(node->as.var_decl.type_annotation);
-            ast_free(node->as.var_decl.initializer);
             break;
-
         case NODE_BLOCK:
-            for (int i = 0; i < node->as.block.stmts.count; i++)
-                ast_free(node->as.block.stmts.nodes[i]);
             node_list_free(&node->as.block.stmts);
             break;
-
-        case NODE_IF:
-            ast_free(node->as.if_stmt.condition);
-            ast_free(node->as.if_stmt.then_branch);
-            ast_free(node->as.if_stmt.else_branch);
-            break;
-
         case NODE_VALUE_LIST:
-            for (int i = 0; i < node->as.value_list.items.count; i++) {
-                ast_free(node->as.value_list.items.nodes[i]);
-            }
             node_list_free(&node->as.value_list.items);
             break;
-
         case NODE_MULTI_ASSIGN:
-            for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
-                ast_free(node->as.multi_assign.targets.nodes[i]);
-            }
             node_list_free(&node->as.multi_assign.targets);
-            ast_free(node->as.multi_assign.values);
             break;
-
-        case NODE_LOOP:
-            ast_free(node->as.loop_stmt.condition);
-            ast_free(node->as.loop_stmt.body);
-            break;
-
-        case NODE_FOR_RANGE:
-            ast_free(node->as.for_range.start);
-            ast_free(node->as.for_range.end);
-            ast_free(node->as.for_range.step);
-            ast_free(node->as.for_range.body);
-            break;
-
-        case NODE_FOR_IN:
-            ast_free(node->as.for_in.iterable);
-            ast_free(node->as.for_in.body);
-            break;
-
         case NODE_RETURN:
-            for (int i = 0; i < node->as.return_stmt.values.count; i++)
-                ast_free(node->as.return_stmt.values.nodes[i]);
             node_list_free(&node->as.return_stmt.values);
             break;
-
-        case NODE_TRY_BLOCK:
-            ast_free(node->as.try_block.body);
-            break;
-
-        case NODE_TRY_CATCH:
-            ast_free(node->as.try_catch.body);
-            ast_free(node->as.try_catch.catch_body);
-            break;
-
-        case NODE_DEFER:
-            ast_free(node->as.defer_stmt.call);
-            break;
-
         case NODE_FN_DECL:
             for (int i = 0; i < node->as.fn_decl.param_count; i++) {
                 type_ref_free(node->as.fn_decl.params[i].type);
             }
             free(node->as.fn_decl.params);
             type_ref_free(node->as.fn_decl.return_type);
-            ast_free(node->as.fn_decl.body);
             break;
-
         case NODE_STRUCT_DECL:
             for (int i = 0; i < node->as.struct_decl.field_count; i++) {
                 type_ref_free(node->as.struct_decl.fields[i].type);
             }
             free(node->as.struct_decl.fields);
             break;
-
         case NODE_ENUM_DECL:
             free(node->as.enum_decl.variants);
             break;
-
-        case NODE_EXPORT:
-            ast_free(node->as.export_stmt.declaration);
-            break;
-
-        case NODE_IMPORT:
-            break;
-
-        case NODE_DIRECTIVE:
-            break;
-
         case NODE_TYPE_ALIAS:
             type_ref_free(node->as.type_alias.type);
             break;
-
         case NODE_EXTERN_DECL:
             for (int i = 0; i < node->as.extern_decl.param_count; i++) {
                 type_ref_free(node->as.extern_decl.params[i].type);
@@ -435,9 +462,88 @@ void ast_free(ASTNode *node) {
             free(node->as.extern_decl.params);
             type_ref_free(node->as.extern_decl.type);
             break;
+        default:
+            break;
     }
+}
 
-    free(node);
+/* Frees a tree. */
+void ast_free(ASTNode *node) {
+    NodeWalk walk;
+    walk_begin(&walk);
+    walk_add(&walk, node, 0);
+    while (walk.count > 0) {
+        node = walk.items[--walk.count].node;
+        /* The shared receiver and index are freed through the target. */
+        ASTNode *read = shared_read(node);
+        if (read && read->type == NODE_INDEX) {
+            read->as.index_expr.object = NULL;
+            read->as.index_expr.index = NULL;
+        } else if (read) {
+            read->as.field_get.object = NULL;
+        }
+        walk_add_children(&walk, node, 0);
+        free_node_parts(node);
+        free(node);
+    }
+    walk_end(&walk);
+}
+
+ASTNode *ast_fold_literals(ASTNode *node) {
+    if (node->type != NODE_BINARY) return node;
+    ASTNode *l = node->as.binary.left;
+    ASTNode *r = node->as.binary.right;
+
+    if (l->type == NODE_NUMBER && r->type == NODE_NUMBER) {
+        double a = l->as.number.value;
+        double b = r->as.number.value;
+        double result = 0;
+        bool is_bool = false;
+        bool bool_result = false;
+        switch (node->as.binary.op) {
+            case TOKEN_PLUS:  result = a + b; break;
+            case TOKEN_MINUS: result = a - b; break;
+            case TOKEN_STAR:  result = a * b; break;
+            case TOKEN_SLASH:
+                if (b == 0) return node;
+                result = a / b;
+                break;
+            case TOKEN_PERCENT:
+                if (b == 0) return node;
+                result = fmod(a, b);
+                break;
+            case TOKEN_EQUAL_EQUAL:   is_bool = true; bool_result = a == b; break;
+            case TOKEN_BANG_EQUAL:    is_bool = true; bool_result = a != b; break;
+            case TOKEN_LESS:          is_bool = true; bool_result = a < b; break;
+            case TOKEN_LESS_EQUAL:    is_bool = true; bool_result = a <= b; break;
+            case TOKEN_GREATER:       is_bool = true; bool_result = a > b; break;
+            case TOKEN_GREATER_EQUAL: is_bool = true; bool_result = a >= b; break;
+            default: return node;
+        }
+        ast_free(l);
+        ast_free(r);
+        if (is_bool) {
+            node->type = NODE_BOOL;
+            node->as.boolean.value = bool_result;
+        } else {
+            node->type = NODE_NUMBER;
+            node->as.number.value = result;
+        }
+    } else if (l->type == NODE_STRING && r->type == NODE_STRING &&
+               node->as.binary.op == TOKEN_PLUS &&
+               r->as.string.length < INT_MAX - l->as.string.length) {
+        int length = l->as.string.length + r->as.string.length;
+        char *text = (char *)mg_xmalloc((size_t)length + 1);
+        memcpy(text, l->as.string.value, (size_t)l->as.string.length);
+        memcpy(text + l->as.string.length, r->as.string.value, (size_t)r->as.string.length);
+        text[length] = '\0';
+        ast_free(l);
+        ast_free(r);
+        node->type = NODE_STRING;
+        node->as.string.value = text;
+        node->as.string.length = length;
+    }
+    return node;
 }
 
 /* ========================================================================
@@ -447,7 +553,7 @@ void ast_free(ASTNode *node) {
    parser is in panic mode until it finds the next statement, and reports
    nothing in between, since those errors usually follow from the first. */
 static bool begin_error(void) {
-    if (ps.panic_mode) {
+    if (ps.panic_mode || ps.stopped) {
         mg_diag_detach();
         return false;
     }
@@ -648,6 +754,14 @@ static void lexical_error(const char *message) {
         }
         return;
     }
+    if (strcmp(message, "This comment is never closed.") == 0) {
+        /* Everything after it is inside the comment. */
+        mg_diag_error(at, 4, ps.current.line, "%s", message);
+        mg_diag_label("no closing ']]'");
+        mg_diag_hint("End it with ']]', or write '//' for a comment of one line.");
+        ps.stopped = true;
+        return;
+    }
     mg_diag_error(at, ps.lex_error_length, ps.current.line, "%s", message);
     if (strcmp(message, "This string is never closed.") == 0) {
         mg_diag_label("no closing '\"'");
@@ -677,6 +791,32 @@ static void advance_token(void) {
         if (ps.lex_error_length < 1) ps.lex_error_length = 1;
         lexical_error(ps.current.start);
     }
+}
+
+/* Skips the rest of the text, after an error that nothing can follow. */
+static void stop_reading(void) {
+    ps.stopped = true;
+    ps.scanner.current += strlen(ps.scanner.current);
+    advance_token();
+}
+
+/* Enters one more level of nesting; the caller leaves it with
+   ps.nesting--. Past MG_MAX_NESTING levels it reports that instead, stops
+   reading and returns false. */
+static bool enter_nesting(void) {
+    if (ps.nesting <= MG_MAX_NESTING) {
+        ps.nesting++;
+        return true;
+    }
+    if (!ps.stopped) {
+        if (begin_error()) {
+            mg_diag_error(ps.current.start, ps.current.length, ps.current.line,
+                          "This code is nested more than %d levels deep.", MG_MAX_NESTING);
+            mg_diag_hint("Move the inner part into a function or a variable of its own.");
+        }
+        stop_reading();
+    }
+    return false;
 }
 
 static bool check(MgTokenType type) {
@@ -944,6 +1084,8 @@ static char *decode_string_body(const char *body, int length, bool interpolated,
     return out;
 }
 
+static MgTypeRef *parse_type_ref_inner(void);
+
 static MgTypeRef *parse_named_type_from_previous(void) {
     MgTypeRef *type = type_ref_alloc(MG_TYPE_NAME, ps.previous.line);
     type->as.name.name = ps.previous;
@@ -1011,6 +1153,15 @@ static MgTypeRef *parse_function_type(void) {
 }
 
 static MgTypeRef *parse_type_ref(void) {
+    if (!enter_nesting()) {
+        return type_ref_alloc(MG_TYPE_NAME, ps.previous.line);
+    }
+    MgTypeRef *type = parse_type_ref_inner();
+    ps.nesting--;
+    return type;
+}
+
+static MgTypeRef *parse_type_ref_inner(void) {
     if (match_token(TOKEN_LEFT_BRACKET)) {
         MgTypeRef *type = type_ref_alloc(MG_TYPE_ARRAY, ps.previous.line);
         type->as.array.element = parse_type_ref();
@@ -1173,8 +1324,10 @@ static ASTNode *parse_interp_string(void) {
                 error_current("Expected '}' after interpolation expression.");
             }
             bool interpolation_error = ps.had_error;
+            bool stopped = ps.stopped;
             ps = saved;
             if (interpolation_error) ps.had_error = true;
+            if (stopped) stop_reading();
 
             /* Wrap in __builtin_tostring() call */
             ASTNode *tostr_id = place_like(ast_alloc(NODE_IDENTIFIER, line), expr);
@@ -1301,7 +1454,8 @@ static ASTNode *parse_dict_literal(Token *open) {
     return node;
 }
 
-static ASTNode *parse_fn_literal(void);
+static ASTNode *parse_expression_block(ASTNode *(*read)(void));
+static ASTNode *parse_fn_declaration(void);
 static ASTNode *parse_try_expression(void);
 
 /* The error for a token that cannot start an expression, saying what it
@@ -1422,8 +1576,8 @@ static ASTNode *parse_primary(void) {
         consume_hint(TOKEN_LESS, "Expected '<' after '&'.", "A dict is written as &< a = 1 >.");
         return parse_dict_literal(&open);
     }
-    if (match_token(TOKEN_FN)) return parse_fn_literal();
-    if (match_token(TOKEN_TRY)) return parse_try_expression();
+    if (match_token(TOKEN_FN)) return parse_expression_block(parse_fn_declaration);
+    if (match_token(TOKEN_TRY)) return parse_expression_block(parse_try_expression);
 
     expected_expression_error();
     advance_token();
@@ -1716,20 +1870,24 @@ static ASTNode *parse_postfix(ASTNode *left) {
 
 /* Unary */
 static ASTNode *parse_unary(void) {
+    if (!enter_nesting()) {
+        return place_at(ast_alloc(NODE_NULL, ps.previous.line), &ps.previous);
+    }
+    ASTNode *node;
     if (match_token(TOKEN_MINUS) || match_token(TOKEN_BANG) || match_token(TOKEN_NOT)) {
         MgTokenType op = ps.previous.type;
         if (op == TOKEN_NOT) op = TOKEN_BANG; /* normalize not to ! */
         int line = ps.previous.line;
         Token op_token = ps.previous;
         ASTNode *operand = parse_unary();
-        ASTNode *node = place_at(ast_alloc(NODE_UNARY, line), &op_token);
+        node = place_at(ast_alloc(NODE_UNARY, line), &op_token);
         node->as.unary.op = op;
         node->as.unary.operand = operand;
-        return node;
+    } else {
+        node = parse_postfix(parse_primary());
     }
-
-    ASTNode *left = parse_primary();
-    return parse_postfix(left);
+    ps.nesting--;
+    return node;
 }
 
 /* Binary operators by precedence */
@@ -1791,7 +1949,8 @@ static ASTNode *parse_precedence(int min_prec) {
             node->as.binary.op = op;
             node->as.binary.left = left;
             node->as.binary.right = right;
-            left = node;
+            /* A long sum or text built from literals stays one node. */
+            left = ast_fold_literals(node);
         }
     }
 
@@ -2058,6 +2217,7 @@ static void replace_wrong_word(const char *word) {
 static ASTNode *parse_block(void) {
     ASTNode *block = ast_alloc(NODE_BLOCK, ps.current.line);
     node_list_init(&block->as.block.stmts);
+    if (!enter_nesting()) return block;
 
     while (!check(TOKEN_END) && !check(TOKEN_ELSE) && !check(TOKEN_ELSEIF) &&
            !check(TOKEN_CATCH) && !check(TOKEN_EOF) && !starts_foreign_elseif()) {
@@ -2068,7 +2228,17 @@ static ASTNode *parse_block(void) {
         if (ps.panic_mode) synchronize();
     }
 
+    ps.nesting--;
     return block;
+}
+
+/* Reads a block that belongs to an expression. The two count as one level of
+   nesting. */
+static ASTNode *parse_expression_block(ASTNode *(*read)(void)) {
+    ps.nesting--;
+    ASTNode *node = read();
+    ps.nesting++;
+    return node;
 }
 
 /* try <body> end, used as an expression */
@@ -2189,45 +2359,41 @@ static ASTNode *parse_const_declaration(void) {
 /* if <cond> then <body> [elseif <cond> then <body>]* [else <body>] end.
    `opener` is the 'if' that the final 'end' closes. */
 static ASTNode *parse_if_rest(Token *opener) {
-    ASTNode *node = place_at(ast_alloc(NODE_IF, ps.previous.line), &ps.previous);
+    ASTNode *first = NULL;
+    ASTNode **next = &first;
+    for (;;) {
+        ASTNode *node = place_at(ast_alloc(NODE_IF, ps.previous.line), &ps.previous);
+        *next = node;
 
-    node->as.if_stmt.condition = parse_expression();
-    consume(TOKEN_THEN, "Expected 'then' after the condition.");
+        node->as.if_stmt.condition = parse_expression();
+        consume(TOKEN_THEN, "Expected 'then' after the condition.");
 
-    node->as.if_stmt.then_branch = parse_block();
+        node->as.if_stmt.then_branch = parse_block();
 
-    bool has_elseif = match_token(TOKEN_ELSEIF);
-    if (!has_elseif && starts_foreign_elseif()) {
-        replace_wrong_word("elseif");
-        has_elseif = true;
-    }
-    if (has_elseif) {
-        node->as.if_stmt.else_branch = parse_if_rest(opener);
-    } else if (match_token(TOKEN_ELSE)) {
-        if (check(TOKEN_IF) && ps.current.line == ps.previous.line) {
-            /* 'else if' opens a second if inside the else, which needs its
-               own 'end'. Usually 'elseif' was meant. */
+        next = &node->as.if_stmt.else_branch;
+        if (match_token(TOKEN_ELSEIF)) continue;
+        if (starts_foreign_elseif()) {
+            replace_wrong_word("elseif");
+            continue;
+        }
+        if (match_token(TOKEN_ELSE)) {
+            bool else_if = check(TOKEN_IF) && ps.current.line == ps.previous.line;
             Token else_token = ps.previous;
             Token if_token = ps.current;
-            node->as.if_stmt.else_branch = parse_block();
-            if (!check(TOKEN_END) && !ps.panic_mode && begin_error()) {
+            *next = parse_block();
+            if (else_if && !check(TOKEN_END) && !ps.panic_mode && begin_error()) {
+                /* 'else if' opens a second if inside the else, which needs
+                   its own 'end'. Usually 'elseif' was meant. */
                 mg_diag_error(else_token.start,
                               (int)(if_token.start + if_token.length - else_token.start),
                               else_token.line, "Use 'elseif', not 'else if'.");
                 mg_diag_label("this starts a new 'if' that needs its own 'end'");
-                return node;
+                return first;
             }
-            consume_end(opener, "'if' block");
-            return node;
         }
-        node->as.if_stmt.else_branch = parse_block();
         consume_end(opener, "'if' block");
-    } else {
-        node->as.if_stmt.else_branch = NULL;
-        consume_end(opener, "'if' block");
+        return first;
     }
-
-    return node;
 }
 
 static ASTNode *parse_if_statement(void) {
@@ -2423,10 +2589,6 @@ static ASTNode *parse_fn_declaration(void) {
     consume_end(&opener, "function");
 
     return node;
-}
-
-static ASTNode *parse_fn_literal(void) {
-    return parse_fn_declaration();
 }
 
 /* struct Name field [: type] ... end */
@@ -2699,6 +2861,35 @@ static ASTNode *parse_statement(void) {
 /* ========================================================================
  * Entry Point
  * ======================================================================== */
+/* Reports a chain of operations so long that its tree is deeper than
+   MG_MAX_TREE_DEPTH, which everything that reads the tree relies on. */
+static void check_tree_depth(ASTNode *program) {
+    NodeWalk walk;
+    walk_begin(&walk);
+    walk_add(&walk, program, 0);
+    while (walk.count > 0) {
+        NodeVisit visit = walk.items[--walk.count];
+        ASTNode *node = visit.node;
+        if (visit.depth > MG_MAX_TREE_DEPTH) {
+            ps.had_error = true;
+            mg_diag_error(node->start, node->length, node->line, "This expression is too long.");
+            mg_diag_hint("Split it into parts, with a variable for each part.");
+            break;
+        }
+        /* What a compound assignment shares is visited once. */
+        if (!shared_read(node)) {
+            walk_add_children(&walk, node, visit.depth);
+        } else if (node->type == NODE_ASSIGN) {
+            walk_add(&walk, node->as.assign.target, visit.depth + 1);
+            walk_add(&walk, node->as.assign.value->as.binary.right, visit.depth + 2);
+        } else {
+            walk_add(&walk, node->as.field_set.object, visit.depth + 1);
+            walk_add(&walk, node->as.field_set.value->as.binary.right, visit.depth + 2);
+        }
+    }
+    walk_end(&walk);
+}
+
 ASTNode *parse(const char *source, bool *had_error) {
     scanner_init(&ps.scanner, source);
     ps.had_error = false;
@@ -2709,6 +2900,8 @@ ASTNode *parse(const char *source, bool *had_error) {
     ps.function_word.start = NULL;
     ps.function_body = NULL;
     ps.function_reported = false;
+    ps.nesting = 0;
+    ps.stopped = false;
 
     advance_token();
 
@@ -2723,6 +2916,7 @@ ASTNode *parse(const char *source, bool *had_error) {
         if (ps.panic_mode) synchronize();
     }
 
+    if (!ps.had_error) check_tree_depth(program);
     *had_error = ps.had_error;
     return program;
 }

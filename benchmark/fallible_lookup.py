@@ -1,7 +1,10 @@
-config = {"value": 7}
-total = 0
+def main():
+    config = {"value": 7}
+    total = 0
 
-for _ in range(3_000_000):
-    total += config["value"]
+    for _ in range(3_000_000):
+        total += config["value"]
 
-print(total)
+    print(total)
+
+main()

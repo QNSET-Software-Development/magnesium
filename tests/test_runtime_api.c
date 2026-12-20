@@ -112,7 +112,7 @@ static void test_gc_barriers_and_host_roots(void) {
     vm_delete(vm);
 }
 
-static void test_dict_mono_cache_uses_owned_key(void) {
+static void test_dict_cache_uses_owned_keys(void) {
     VM *vm = vm_new();
     assert(vm != NULL);
 
@@ -121,19 +121,19 @@ static void test_dict_mono_cache_uses_owned_key(void) {
     assert(dict_root != NULL);
     ObjString *canonical = copy_string(vm, "cache-key", 9);
     assert(dict_set(vm, dict, canonical, INT_VAL(7)));
-    assert(dict->mono_cache_key == canonical);
-    assert(vm_set_global_value(vm, "mono_cache_dict", OBJ_VAL(dict)));
+    assert(dict->recent_keys[0] == canonical);
+    assert(vm_set_global_value(vm, "cached_dict", OBJ_VAL(dict)));
 
     const char *lookup_source =
         "let suffix = \"key\"\n"
         "let dynamic_key = \"cache-\" + suffix\n"
-        "let @mono_cache_lookup = @mono_cache_dict[dynamic_key]\n";
-    assert(vm_interpret_named(vm, lookup_source, "<mono-cache-lookup-test>") ==
+        "let @cached_lookup = @cached_dict[dynamic_key]\n";
+    assert(vm_interpret_named(vm, lookup_source, "<dict-cache-lookup-test>") ==
            INTERPRET_OK);
     Value lookup = NULL_VAL;
-    assert(vm_get_global_value(vm, "mono_cache_lookup", &lookup));
+    assert(vm_get_global_value(vm, "cached_lookup", &lookup));
     assert(IS_INT(lookup) && AS_INT(lookup) == 7);
-    assert(dict->mono_cache_key == canonical);
+    assert(dict->recent_keys[0] == canonical);
 
     ObjString *left = copy_string(vm, "cache-", 6);
     vm_push(vm, OBJ_VAL(left));
@@ -142,22 +142,40 @@ static void test_dict_mono_cache_uses_owned_key(void) {
     ObjString *temporary_rope = concat_strings(vm, left, right);
     vm_push(vm, OBJ_VAL(temporary_rope));
     assert(!dict_set(vm, dict, temporary_rope, INT_VAL(9)));
-    assert(dict->mono_cache_key == canonical);
+    assert(dict->recent_keys[0] == canonical);
     vm_pop(vm);
     vm_pop(vm);
     vm_pop(vm);
 
     gc_minor_collect(vm);
     gc_minor_collect(vm);
-    assert(dict->mono_cache_key == canonical);
+    assert(dict->recent_keys[0] == canonical);
     Value updated = NULL_VAL;
     assert(dict_get(dict, canonical, &updated));
     assert(IS_INT(updated) && AS_INT(updated) == 9);
 
     assert(dict_delete(dict, canonical));
-    assert(dict->mono_cache_key == NULL);
-    assert(dict->mono_cache_entry == NULL);
-    assert(IS_NULL(dict->mono_cache_value));
+    assert(dict->recent_keys[0] == NULL && dict->recent_keys[1] == NULL);
+
+    /* The cache holds two keys. A write reaches both, and a third key takes
+       the place of the older one. */
+    ObjString *keys[3];
+    for (int i = 0; i < 3; i++) {
+        char name[] = "k0";
+        name[1] = (char)('0' + i);
+        keys[i] = copy_string(vm, name, 2);
+        assert(dict_set(vm, dict, keys[i], INT_VAL(i)));
+    }
+    assert(dict->recent_keys[0] == keys[2] && dict->recent_keys[1] == keys[1]);
+    assert(!dict_set(vm, dict, keys[1], INT_VAL(10)) && !dict_set(vm, dict, keys[2], INT_VAL(20)));
+    assert(AS_INT(dict->recent_values[0]) == 20 && AS_INT(dict->recent_values[1]) == 10);
+    assert(vm_interpret_named(vm,
+        "let d = @cached_dict let @sum = 0\n"
+        "for i in 0..3 @sum += d.k1 + d.k2 d.k1 = d.k1 + 1 @sum += d.k0 end\n",
+        "two-keys.mg") == INTERPRET_OK);
+    Value sum = NULL_VAL;
+    assert(vm_get_global_value(vm, "sum", &sum) && AS_NUMBER(sum) == 93);
+    assert(dict_delete(dict, keys[1]) && dict->recent_keys[0] == NULL && dict->recent_keys[1] == NULL);
 
     vm_unroot_value(vm, dict_root);
     vm_delete(vm);
@@ -506,7 +524,8 @@ static void write_nested_bytecode_function(FILE *file, int remaining) {
     write_test_item(file, &null_string, sizeof(int32_t));
     write_test_item(file, &one, sizeof(int));
     write_test_item(file, &return_instruction, sizeof(Instruction));
-    write_test_item(file, &one, sizeof(int));
+    write_test_item(file, &one, sizeof(int));   /* line */
+    write_test_item(file, &one, sizeof(int));   /* column */
 
     int constant_count = remaining > 1 ? 1 : 0;
     write_test_item(file, &constant_count, sizeof(int));
@@ -577,16 +596,21 @@ static void test_bytecode_load_collects_during_constants(void) {
 
 static void test_bytecode_load_rejects_excessive_depth(void) {
     const char *path = "tests/.runtime_api_excessive_depth.mgc";
-    const uint32_t magic = 0x4D47010F;
-    FILE *file = fopen(path, "wb");
-    assert(file != NULL);
-    write_test_item(file, &magic, sizeof(uint32_t));
-    write_nested_bytecode_function(file, TEST_BYTECODE_FUNCTION_DEPTH);
-    assert(fclose(file) == 0);
-
+    const uint32_t magic = 0x4D470000u | mg_bytecode_format();
     VM *vm = vm_new();
     assert(vm != NULL);
-    assert(vm_load_bytecode(vm, path) == NULL);
+    /* One level less loads, so the depth alone is what gets a file refused. */
+    for (int depth = TEST_BYTECODE_FUNCTION_DEPTH - 1; depth <= TEST_BYTECODE_FUNCTION_DEPTH;
+         depth++) {
+        FILE *file = fopen(path, "wb");
+        assert(file != NULL);
+        write_test_item(file, &magic, sizeof(uint32_t));
+        write_nested_bytecode_function(file, depth);
+        assert(fclose(file) == 0);
+        bool loaded = vm_load_bytecode(vm, path) != NULL;
+        assert(loaded == (depth < TEST_BYTECODE_FUNCTION_DEPTH));
+    }
+    assert(strstr(vm_last_error(vm), "truncated, damaged or fails verification") != NULL);
     vm_delete(vm);
     assert(remove(path) == 0);
 }
@@ -2357,7 +2381,7 @@ static void test_versions_and_bytecode_from_memory(void) {
     assert(strcmp(mg_version(), MG_VERSION_STRING) == 0);
     assert(mg_version_number() == MG_VERSION_NUMBER);
     assert(MG_VERSION_NUMBER == MG_VERSION_MAJOR * 10000 + MG_VERSION_MINOR * 100 + MG_VERSION_PATCH);
-    assert(mg_bytecode_format() == 0x0111);
+    assert(mg_bytecode_format() == 0x0112);
 
     const char *path = "tests/.runtime_api_memory_load.mgc";
     VM *writer = vm_new();
@@ -2395,11 +2419,11 @@ static void test_versions_and_bytecode_from_memory(void) {
     assert_load_error(vm, "truncated, damaged or fails verification");
     free(longer);
 
-    bytes[0] = 0x10;  /* format 1.16, which 1.2.0 wrote, instead of 1.17 */
+    bytes[0] = 0x11;  /* format 1.17, which 1.3.0 wrote, instead of 1.18 */
     assert(vm_load_bytecode_from_memory(vm, bytes, size) == NULL);
-    assert_load_error(vm, "This bytecode is format 1.16; Magnesium " MG_VERSION_STRING
-                          " reads format 1.17.");
-    bytes[0] = 0x11;
+    assert_load_error(vm, "This bytecode is format 1.17; Magnesium " MG_VERSION_STRING
+                          " reads format 1.18.");
+    bytes[0] = 0x12;
 
     bytes[3] = 'X';
     assert(vm_load_bytecode_from_memory(vm, bytes, size) == NULL);
@@ -2930,9 +2954,495 @@ static void test_fatal_error_handler(void) {
     mg_set_fatal_error_handler(NULL);
 }
 
+/* `head`, `count` copies of `open`, `middle`, `count` copies of `close`, then
+   `tail`. */
+static char *repeated_source(const char *head, const char *open, const char *middle,
+                             const char *close, const char *tail, int count) {
+    size_t open_length = strlen(open);
+    size_t close_length = strlen(close);
+    size_t size = strlen(head) + strlen(middle) + strlen(tail) +
+                  (open_length + close_length) * (size_t)count + 1;
+    char *source = malloc(size);
+    assert(source != NULL);
+    char *at = source + sprintf(source, "%s", head);
+    for (int i = 0; i < count; i++, at += open_length) memcpy(at, open, open_length);
+    at += sprintf(at, "%s", middle);
+    for (int i = 0; i < count; i++, at += close_length) memcpy(at, close, close_length);
+    strcpy(at, tail);
+    return source;
+}
+
+/* The error of compiling `count` copies, or "" when it compiles. */
+static const char *limit_error(VM *vm, const char *head, const char *open, const char *middle,
+                               const char *close, const char *tail, int count) {
+    char *source = repeated_source(head, open, middle, close, tail, count);
+    ObjFunction *function = vm_compile_named(vm, source, "limit.mg");
+    free(source);
+    assert((function == NULL) == (vm_last_error(vm)[0] != '\0'));
+    return vm_last_error(vm);
+}
+
+/* Code nested too deeply, or an expression that is too long, is a compile
+   error. It never overflows the C stack, however far past the limit it is. */
+static void test_source_limits(void) {
+    static const struct {
+        const char *head, *open, *middle, *close, *tail;
+    } nested[] = {
+        {"let a = ", "(", "1", ")", ""},
+        {"let a = ", "[", "", "]", ""},
+        {"let a = ", "&< k = ", "1", " >", ""},
+        {"let a = ", "- ", "1", "", ""},
+        {"let f = null let a = ", "f(", "1", ")", ""},
+        {"let a = ", "_\"{", "1", "}\"", ""},
+        {"", "if true then ", "", "end ", ""},
+        {"", "loop ", "break ", "end ", ""},
+        {"", "for i in 0..1 ", "", "end ", ""},
+        {"", "try ", "", "catch e end ", ""},
+        {"let a = ", "fn() return ", "1", " end", ""},
+        {"let a: ", "[", "number", "]", " = null"},
+    };
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm->suppress_error_output = true;
+    for (size_t i = 0; i < sizeof(nested) / sizeof(nested[0]); i++) {
+        static const int counts[] = {100, 250, 2000, 50000};
+        for (size_t k = 0; k < sizeof(counts) / sizeof(counts[0]); k++) {
+            const char *error = limit_error(vm, nested[i].head, nested[i].open, nested[i].middle,
+                                            nested[i].close, nested[i].tail, counts[k]);
+            const char *expected = counts[k] <= MG_MAX_NESTING
+                ? "" : "This code is nested more than 200 levels deep.";
+            if (strcmp(error, expected) != 0) {
+                fprintf(stderr, "%d of '%s': %s\n", counts[k], nested[i].open, error);
+                assert(false);
+            }
+            assert(vm_compile_error_count(vm) == (expected[0] ? 1 : 0));
+        }
+    }
+
+    /* A chain is not nested, but each link takes a register. */
+    static const char *const links[] = {" + x", " and x", ".x", "[0]", "()"};
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
+        assert(limit_error(vm, "let x = null let a = x", links[i], "", "", "", 120)[0] == '\0');
+        assert(strstr(limit_error(vm, "let x = null let a = x", links[i], "", "", "", 300),
+                      "more than 256 registers") != NULL);
+        assert(strcmp(limit_error(vm, "let x = null let a = x", links[i], "", "", "", 50000),
+                      "This expression is too long.") == 0);
+    }
+
+    /* Literals are joined while they are read, and an elseif does not nest,
+       so neither has a limit. */
+    char *source = repeated_source("let @sum = 0", " + 1", " let @text = \"\"", "", "", 20000);
+    assert(vm_interpret_named(vm, source, "limit.mg") == INTERPRET_OK);
+    free(source);
+    Value value;
+    assert(vm_get_global_value(vm, "sum", &value) && AS_NUMBER(value) == 20000.0);
+    source = repeated_source("let @text = \"\"", " + \"ab\"", "", "", "", 2000);
+    assert(vm_interpret_named(vm, source, "limit.mg") == INTERPRET_OK);
+    free(source);
+    assert(vm_get_global_value(vm, "text", &value) && AS_STRING(value)->length == 4000);
+    source = repeated_source("let x = 5 let @which = 0 if x == 0 then @which = 1 ",
+                             "elseif x == 9 then @which = 2 ", "else @which = 3 end", "", "", 5000);
+    assert(vm_interpret_named(vm, source, "limit.mg") == INTERPRET_OK);
+    free(source);
+    assert(vm_get_global_value(vm, "which", &value) && AS_NUMBER(value) == 3.0);
+    vm_delete(vm);
+}
+
+/* Whether code of up to 8 instructions, with the string constants "x" and
+   "y", is accepted both when it is saved and when it is loaded. */
+static bool accepts_code(VM *vm, const Instruction *code, int count) {
+    const char *path = "tests/.runtime_api_accepts.mgc";
+    ObjFunction *function = new_bytecode_test_function(vm, 3, code, count);
+    VMRoot *root = vm_root_value(vm, OBJ_VAL(function));
+    assert(root != NULL);
+    for (int i = 0; i < 2; i++) {
+        ObjString *name = copy_string(vm, i == 0 ? "x" : "y", 1);
+        assert(chunk_add_constant(&function->chunk, OBJ_VAL(name)) == i);
+        gc_write_barrier(vm, (Obj *)function, OBJ_VAL(name));
+    }
+    bool accepted = vm_save_bytecode(vm, function, path);
+    if (accepted) {
+        assert(vm_load_bytecode(vm, path) != NULL);
+        assert(remove(path) == 0);
+    }
+    vm_unroot_value(vm, root);
+    return accepted;
+}
+
+/* The compare-and-jump instructions only jump forward, since they do not
+   check for interrupts, and an update of a field is only accepted together
+   with the sum and the write it runs itself. */
+static void test_bytecode_tests_and_field_updates(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    const Instruction end = ENCODE_ABC(OP_RETURN, 0, 0, 0);
+
+    static const OpCode tests[] = {OP_EQ_TEST, OP_NEQ_TEST, OP_LT_TEST, OP_LE_TEST};
+    for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
+        Instruction test = ENCODE_ABC(tests[i], 0, 1, 0);
+        assert(accepts_code(vm, (Instruction[]){test, ENCODE_sBx(OP_JMP, 1), end, end}, 4));
+        assert(!accepts_code(vm, (Instruction[]){test, ENCODE_sBx(OP_JMP, -2), end, end}, 4));
+        assert(!accepts_code(vm, (Instruction[]){test, ENCODE_sBx(OP_JMP, 9), end, end}, 4));
+        assert(!accepts_code(vm, (Instruction[]){test, end, end, end}, 4));
+        assert(!accepts_code(vm, (Instruction[]){ENCODE_ABC(tests[i], 0, 3, 0),
+                                                 ENCODE_sBx(OP_JMP, 1), end, end}, 4));
+    }
+    assert(accepts_code(vm, (Instruction[]){ENCODE_AsBx(OP_TRUEJMP, 0, 1), end, end}, 3));
+    assert(!accepts_code(vm, (Instruction[]){ENCODE_AsBx(OP_TRUEJMP, 0, -1), end, end}, 3));
+    assert(!accepts_code(vm, (Instruction[]){ENCODE_AsBx(OP_TRUEJMP, 3, 1), end, end}, 3));
+
+    const Instruction update = ENCODE_ABC(OP_UPDATEFIELD, 1, 0, 0);
+    const Instruction add = ENCODE_ABC(OP_ADD, 1, 1, 2);
+    const Instruction set = ENCODE_ABC(OP_SETFIELD, 0, 0, 1);
+    assert(accepts_code(vm, (Instruction[]){update, add, set, end}, 4));
+    assert(accepts_code(vm, (Instruction[]){update, ENCODE_ABC(OP_SUBI, 2, 1, 5),
+                                            ENCODE_ABC(OP_SETFIELD, 0, 0, 2), end}, 4));
+    const Instruction wrong_updates[][4] = {
+        {update, end, end, end},
+        {update, add, end, end},
+        {update, ENCODE_ABC(OP_MUL, 1, 1, 2), set, end},     /* not a sum */
+        {update, ENCODE_ABC(OP_ADD, 1, 2, 1), set, end},     /* not of the field */
+        {update, add, ENCODE_ABC(OP_SETFIELD, 0, 1, 1), end},   /* another field */
+        {update, add, ENCODE_ABC(OP_SETFIELD, 2, 0, 1), end},   /* another object */
+        {update, add, ENCODE_ABC(OP_SETFIELD, 0, 0, 2), end},   /* another value */
+        {ENCODE_ABC(OP_UPDATEFIELD, 0, 0, 0), ENCODE_ABC(OP_ADD, 1, 0, 2), set, end},
+        {end, end, update, end},
+    };
+    for (size_t i = 0; i < sizeof(wrong_updates) / sizeof(wrong_updates[0]); i++) {
+        assert(!accepts_code(vm, wrong_updates[i], 4));
+    }
+
+    const Instruction by_slot = ENCODE_ABC(OP_UPDATEFIELD_IDX, 1, 0, 4);
+    const Instruction set_slot = ENCODE_ABC(OP_SETFIELD_IDX, 0, 1, 4);
+    const Instruction x = ENCODE_ABx(OP_AUX, 0, 0);
+    const Instruction y = ENCODE_ABx(OP_AUX, 0, 1);
+    assert(accepts_code(vm, (Instruction[]){by_slot, x, add, set_slot, x, end}, 6));
+    assert(!accepts_code(vm, (Instruction[]){by_slot, x, add, set_slot, y, end}, 6));
+    assert(!accepts_code(vm, (Instruction[]){by_slot, x, add,
+                                             ENCODE_ABC(OP_SETFIELD_IDX, 0, 1, 3), x, end}, 6));
+    assert(!accepts_code(vm, (Instruction[]){by_slot, x, add, set, end, end}, 6));
+    assert(!accepts_code(vm, (Instruction[]){by_slot, add, set_slot, x, end, end}, 6));
+    vm_delete(vm);
+}
+
+/* A UTF-8 byte order mark at the start of a file is not part of it. */
+static void test_byte_order_mark(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm->suppress_error_output = true;
+    assert(vm_interpret_named(vm, "\xEF\xBB\xBFlet @x = 1", "bom.mg") == INTERPRET_OK);
+    Value value;
+    assert(vm_get_global_value(vm, "x", &value) && AS_NUMBER(value) == 1.0);
+    assert(vm_interpret_named(vm, "\xEF\xBB\xBFprint(nope)", "bom.mg") == INTERPRET_COMPILE_ERROR);
+    MgCompileError error;
+    assert(vm_compile_error(vm, 0, &error));
+    assert(error.line == 1 && error.column == 7 && error.length == 4);
+    /* Only the first one is skipped. */
+    assert(vm_interpret_named(vm, "\xEF\xBB\xBF\xEF\xBB\xBFprint(1)", "bom.mg") ==
+           INTERPRET_COMPILE_ERROR);
+    vm_delete(vm);
+}
+
+/* An old object joins the remembered set once, however often it is given a
+   young one, and can join it again after a collection. */
+static void test_remembered_set_holds_each_object_once(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    ObjArray *old_arrays[50];
+    for (int i = 0; i < 50; i++) {
+        old_arrays[i] = new_array(vm);
+        assert(vm_root_value(vm, OBJ_VAL(old_arrays[i])) != NULL);
+    }
+    gc_major_collect(vm);
+    for (int round = 0; round < 3; round++) {
+        assert(vm->remembered_count == 0);
+        for (int turn = 0; turn < 4; turn++) {
+            for (int i = 0; i < 50; i++) {
+                assert(old_arrays[i]->obj.is_old);
+                array_push(vm, old_arrays[i], OBJ_VAL(new_array(vm)));
+            }
+        }
+        assert(vm->remembered_count == 50);
+        if (round == 1) gc_major_collect(vm);
+        else gc_minor_collect(vm);
+    }
+    for (int i = 0; i < 50; i++) {
+        assert(old_arrays[i]->count == 12);
+        for (int k = 0; k < 12; k++) {
+            assert(IS_ARRAY(old_arrays[i]->items[k]) && AS_ARRAY(old_arrays[i]->items[k])->count == 0);
+        }
+    }
+    /* A young object never needs remembering. */
+    ObjArray *young = new_array(vm);
+    remembered_set_add(vm, (Obj *)young);
+    assert(vm->remembered_count == 0 && young->obj.gc_age == 0);
+    vm_delete(vm);
+}
+
+/* The table of strings and a dict keep the size their contents need, however
+   many strings and keys have come and gone. */
+static void test_tables_do_not_keep_growing(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    ObjDict *dict = new_dict(vm);
+    assert(vm_root_value(vm, OBJ_VAL(dict)) != NULL);
+    for (int round = 0; round < 100; round++) {
+        for (int i = 0; i < 2000; i++) {
+            char text[32];
+            int length = snprintf(text, sizeof(text), "key %d %d", round, i);
+            ObjString *key = copy_string(vm, text, length);
+            dict_set(vm, dict, key, TRUE_VAL);
+            if (i >= 3) {
+                length = snprintf(text, sizeof(text), "key %d %d", round, i - 3);
+                assert(dict_delete(dict, copy_string(vm, text, length)));
+            }
+        }
+        gc_minor_collect(vm);
+        gc_minor_collect(vm);
+    }
+    assert(dict->count == 300);
+    assert(dict->capacity <= 1024);
+    assert(vm->strings.capacity <= 16384);
+    /* A freed string is gone from the table, and its text can come back. */
+    ObjString *again = copy_string(vm, "key 5 5", 7);
+    assert(table_find_string(&vm->strings, "key 5 5", 7, again->hash) == again);
+    vm_delete(vm);
+}
+
+/* Text made while running is not entered in the string table, but is equal to
+   the same text in it, hashes the same, and gives all its memory back. */
+static void test_text_outside_the_string_table(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    char big[501];
+    memset(big, 'x', 500);
+    big[500] = '\0';
+    const struct { const char *chars; int length; } texts[] = {
+        {"", 0}, {"hello", 5}, {big, 127}, {big, 128}, {big, 500},
+    };
+    gc_major_collect(vm);
+    gc_major_collect(vm);
+    size_t before = vm->bytes_allocated;
+    for (size_t i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+        int length = texts[i].length;
+        int interned = vm->strings.count;
+        ObjString *made = new_text(vm, texts[i].chars, length);
+        VMRoot *made_root = vm_root_value(vm, OBJ_VAL(made));
+        char *buffer = malloc((size_t)length + 1);
+        assert(buffer != NULL);
+        memcpy(buffer, texts[i].chars, (size_t)length);
+        buffer[length] = '\0';
+        ObjString *taken = take_text(vm, buffer, length);
+        VMRoot *taken_root = vm_root_value(vm, OBJ_VAL(taken));
+        assert(made != taken && !made->is_interned && !taken->is_interned);
+        assert(string_is_inline(made) == (length <= 127));
+        assert(string_is_inline(taken) == (length <= 127));
+        assert(made->length == length && made->chars[length] == '\0');
+        assert(strings_equal(made, taken) && values_equal(OBJ_VAL(made), OBJ_VAL(taken)));
+        assert(vm->strings.count == interned);
+
+        ObjString *shared = copy_string(vm, texts[i].chars, length);
+        VMRoot *shared_root = vm_root_value(vm, OBJ_VAL(shared));
+        assert(shared != made && strings_equal(shared, made));
+        assert(string_hash(made) == string_hash(shared) && string_hash(made) != 0);
+        ObjDict *dict = new_dict(vm);
+        VMRoot *dict_root = vm_root_value(vm, OBJ_VAL(dict));
+        dict_set(vm, dict, made, INT_VAL(7));
+        Value value;
+        assert(dict_get(dict, shared, &value) && AS_INT(value) == 7);
+        dict_set(vm, dict, taken, INT_VAL(8));
+        assert(dict->count == 1 && dict_get(dict, made, &value) && AS_INT(value) == 8);
+
+        /* A copy of part of a string that dies in the collection the copy
+           itself starts. */
+        vm->young_bytes = TEST_NURSERY_LIMIT;
+        ObjString *part = new_text(vm, string_chars(vm, new_text(vm, "abcdef", 6)) + 2, 3);
+        assert(memcmp(part->chars, "cde", 4) == 0);
+
+        vm_unroot_value(vm, dict_root);
+        vm_unroot_value(vm, shared_root);
+        vm_unroot_value(vm, taken_root);
+        vm_unroot_value(vm, made_root);
+    }
+    gc_major_collect(vm);
+    gc_major_collect(vm);
+    assert(vm->bytes_allocated == before);
+
+    vm->suppress_error_output = true;
+    assert(vm_interpret_named(vm, "let @n = 5000000 let @t = tostring(@n) let @u = tostring(len(@t))",
+                              "text.mg") == INTERPRET_OK);
+    Value text;
+    assert(vm_get_global_value(vm, "t", &text) && !AS_STRING(text)->is_interned);
+    assert(vm_get_global_value(vm, "u", &text) && AS_STRING(text)->is_interned);
+    vm_delete(vm);
+}
+
+/* The host gets the depth limit of nested coroutines as an error too. */
+static Value host_resume_again(VM *vm, int argc, Value *args) {
+    assert(argc == 1);
+    Value result = NULL_VAL;
+    int count = 0;
+    if (vm_resume(vm, args[0], &result, 1, &count) == INTERPRET_RUNTIME_ERROR) {
+        assert(strcmp(vm_last_error_kind(vm), "StateError") == 0);
+        vm_clear_error(vm);
+        return INT_VAL(0);
+    }
+    return INT_VAL(AS_INT(result) + 1);
+}
+
+static void test_coroutine_depth_for_hosts(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm_register_native(vm, "resume_again", host_resume_again, 1, NULL, NULL);
+    char source[512];
+    snprintf(source, sizeof(source),
+        "fn dive(levels)\n"
+        "    if levels == 0 then return 0 end\n"
+        "    return resume_again(coroutine.create(fn() return dive(levels - 1) end))\n"
+        "end\n"
+        "let @few = dive(20) let @all = dive(%d) let @after = dive(3)\n",
+        MG_MAX_COROUTINE_DEPTH + 50);
+    assert(vm_interpret_named(vm, source, "depth.mg") == INTERPRET_OK);
+    Value value;
+    assert(vm_get_global_value(vm, "few", &value) && AS_INT(value) == 20);
+    assert(vm_get_global_value(vm, "all", &value) && AS_INT(value) == MG_MAX_COROUTINE_DEPTH);
+    assert(vm_get_global_value(vm, "after", &value) && AS_INT(value) == 3);
+    assert(vm->coroutine_depth == 0 && vm->saved_contexts == NULL);
+    vm_delete(vm);
+}
+
+/* A variable of a suspended coroutine is on the coroutine's own stack. A
+   closure that uses it keeps it alive without the coroutine, and what the
+   closure stores in it stays alive too. The collector runs at every
+   allocation here, and other coroutines take over memory that was freed. */
+static void test_variables_of_suspended_coroutines(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm->nursery_limit = 1;
+    const char *source =
+        "let @unused = null\n"
+        "fn other()\n"
+        "    let x = 5\n"
+        "    @unused = fn() x += 1 return x end\n"
+        "    coroutine.yield(1)\n"
+        "end\n"
+        "fn churn(n)\n"
+        "    let junk = []\n"
+        "    for i in 0..n junk = [i, coroutine.create(other)] coroutine.resume(junk[1]) end\n"
+        "    return 0\n"
+        "end\n"
+        "fn clear(a, b, c, d, e, f, g) let h = 1 let i = 2 let j = 3 return 0 end\n"
+        "let @next = null\n"
+        "fn start()\n"
+        "    let co = coroutine.create(fn()\n"
+        "        let x = 41\n"
+        "        @next = fn() x += 1 return x end\n"
+        "        coroutine.yield(1)\n"
+        "    end)\n"
+        "    return coroutine.resume(co)\n"
+        "end\n"
+        "let @churn = churn let @clear = clear\n"
+        "start()\n";
+    const char *later =
+        "let churn = @churn let clear = @clear\n"
+        "churn(500) let @first = @next() churn(500) let @second = @next()\n"
+        "let @store = null\n"
+        "let @co = coroutine.create(fn()\n"
+        "    let x = \"start\"\n"
+        "    @store = fn(v) x = v end\n"
+        "    coroutine.yield(1)\n"
+        "    coroutine.yield(x)\n"
+        "end)\n"
+        "fn begin() return coroutine.resume(@co) end\n"
+        "fn put() @store([7, 8]) return 0 end\n"
+        "begin() churn(500) put() clear(1, 2, 3, 4, 5, 6, 7) churn(500)\n"
+        "let @kept = begin()\n";
+    assert(vm_interpret_named(vm, source, "suspended.mg") == INTERPRET_OK);
+    gc_major_collect(vm);
+    assert(vm_interpret_named(vm, later, "suspended.mg") == INTERPRET_OK);
+    Value value;
+    assert(vm_get_global_value(vm, "first", &value) && AS_NUMBER(value) == 42);
+    assert(vm_get_global_value(vm, "second", &value) && AS_NUMBER(value) == 43);
+    assert(vm_get_global_value(vm, "kept", &value) && IS_ARRAY(value));
+    assert(AS_ARRAY(value)->count == 2 && AS_NUMBER(AS_ARRAY(value)->items[0]) == 7);
+    vm_delete(vm);
+}
+
+/* The calls and loops of a coroutine count as ticks like any others, and a
+   script cannot hide from its deadline in coroutines. */
+static void test_coroutine_ticks_and_limits(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    assert(vm_interpret_named(vm,
+        "fn idle() let n = 0 for i in 0..100 n += i end return n end\n"
+        "let co = coroutine.create(fn() while true idle() coroutine.yield(1) end end)\n"
+        "for i in 0..50 coroutine.resume(co) end\n",
+        "ticks.mg") == INTERPRET_OK);
+    /* 51 for the loop of the script; for each resume a call, the 101 of the
+       loop in idle(), and from the second resume on an iteration. */
+    assert(vm_ticks(vm) == 51 + 50 * 102 + 49);
+
+    const char *hiding[] = {
+        "while true coroutine.resume(coroutine.create(fn() error(\"again\") end)) end\n",
+        "while true coroutine.resume(coroutine.create(fn() while true end end)) end\n",
+        ("let co = coroutine.create(fn() while true coroutine.yield(1) end end)\n"
+         "while true coroutine.resume(co) end\n"),
+        "fn f() let co = coroutine.create(fn() f() end) coroutine.resume(co) f() end f()\n",
+    };
+    for (size_t i = 0; i < sizeof(hiding) / sizeof(hiding[0]); i++) {
+        vm_set_deadline(vm, 30);
+        assert(vm_interpret_named(vm, hiding[i], "hiding.mg") == INTERPRET_RUNTIME_ERROR);
+        assert(strcmp(vm_last_error_kind(vm), "DeadlineError") == 0);
+        assert(vm->coroutine_depth == 0 && vm->saved_contexts == NULL && vm->frame_count == 0);
+        assert(!vm->suppress_error_output && !vm->current_coroutine && vm->stack_top == 0);
+    }
+    vm_set_deadline(vm, 0);
+    vm_delete(vm);
+}
+
+/* A host function that calls back into the script from a coroutine, and
+   coroutine.resume itself called by a host. */
+static Value host_call_back(VM *vm, int argc, Value *args) {
+    Value result = NULL_VAL;
+    int count = 0;
+    assert(argc == 2);
+    InterpretResult status = vm_call(vm, args[0], 1, &args[1], &result, 1, &count);
+    return status == INTERPRET_OK ? result : NULL_VAL;
+}
+
+static void test_coroutines_across_host_calls(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm_register_native(vm, "call_back", host_call_back, 2, NULL, NULL);
+    const char *source =
+        "fn numbers(n) return coroutine.create(fn() for i in 0..n coroutine.yield(i) end end) end\n"
+        "fn take(co) return coroutine.resume(co) + coroutine.resume(co) end\n"
+        "let co = coroutine.create(fn()\n"
+        "    coroutine.yield(call_back(take, numbers(5)))\n"
+        "    coroutine.yield(call_back(coroutine.resume, numbers(5)))\n"
+        "    let v, err = call_back(fn(x) return coroutine.yield(x) end, 1)\n"
+        "    coroutine.yield(v == null)\n"
+        "    let inner = numbers(3)\n"
+        "    call_back(coroutine.resume, inner)\n"
+        "    return coroutine.resume(inner)\n"
+        "end)\n"
+        "let @a = coroutine.resume(co) let @b = coroutine.resume(co)\n"
+        "let @c = coroutine.resume(co) let @d = coroutine.resume(co)\n"
+        "let @status = coroutine.status(co)\n";
+    assert(vm_interpret_named(vm, source, "across.mg") == INTERPRET_OK);
+    Value value;
+    assert(vm_get_global_value(vm, "a", &value) && AS_NUMBER(value) == 1);
+    assert(vm_get_global_value(vm, "b", &value) && AS_NUMBER(value) == 0);
+    assert(vm_get_global_value(vm, "c", &value) && value == TRUE_VAL);
+    assert(vm_get_global_value(vm, "d", &value) && AS_NUMBER(value) == 1);
+    assert(vm_get_global_value(vm, "status", &value) && strcmp(AS_CSTRING(value), "dead") == 0);
+    assert(vm->coroutine_depth == 0 && vm->saved_contexts == NULL);
+    vm_delete(vm);
+}
+
 int main(void) {
     test_gc_barriers_and_host_roots();
-    test_dict_mono_cache_uses_owned_key();
+    test_dict_cache_uses_owned_keys();
     test_major_collection_preempts_minor_for_newborns();
     test_constructor_barriers_after_forced_promotion();
     test_closure_capture_barrier_after_forced_promotion();
@@ -2981,6 +3491,16 @@ int main(void) {
     test_hooks_and_ticks();
     test_peak_memory();
     test_dict_value_keys();
+    test_source_limits();
+    test_bytecode_tests_and_field_updates();
+    test_byte_order_mark();
+    test_remembered_set_holds_each_object_once();
+    test_tables_do_not_keep_growing();
+    test_text_outside_the_string_table();
+    test_coroutine_depth_for_hosts();
+    test_variables_of_suspended_coroutines();
+    test_coroutine_ticks_and_limits();
+    test_coroutines_across_host_calls();
     test_fatal_error_handler();
     return 0;
 }
