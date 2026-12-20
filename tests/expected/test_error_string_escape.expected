@@ -1,1 +1,6 @@
-[line 2] Error at '"C:\dev\x"': Unknown escape sequence '\d' in string.
+error: Unknown escape '\d'.
+ --> tests/test_error_string_escape.mg:2:10
+  |
+2 | print("C:\dev\x")
+  |          ^^ unknown escape
+  = hint: Write \\ for a backslash. The escapes are \n, \t, \r, \0, \\ and \".

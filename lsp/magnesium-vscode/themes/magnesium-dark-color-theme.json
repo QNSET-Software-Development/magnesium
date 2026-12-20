@@ -1,6 +1,20 @@
 {
   "name": "Magnesium Dark",
   "type": "dark",
+  "semanticHighlighting": true,
+  "semanticTokenColors": {
+    "namespace": "#4EC9B0",
+    "type": "#4EC9B0",
+    "struct": "#4EC9B0",
+    "enum": "#4EC9B0",
+    "enumMember": "#4FC1FF",
+    "function": "#DCDCAA",
+    "method": "#DCDCAA",
+    "parameter": "#9CDCFE",
+    "variable": "#9CDCFE",
+    "variable.readonly": "#4FC1FF",
+    "property": "#9CDCFE"
+  },
   "colors": {
     "editor.background": "#1e1e1e",
     "editor.foreground": "#d4d4d4",
@@ -40,14 +54,6 @@
       "settings": { "foreground": "#C586C0" }
     },
     {
-      "scope": "keyword.operator.compound-assignment.mg",
-      "settings": { "foreground": "#DCDCAA" }
-    },
-    {
-      "scope": "keyword.operator.range.mg",
-      "settings": { "foreground": "#CE9178" }
-    },
-    {
       "scope": "keyword.operator.comparison.mg",
       "settings": { "foreground": "#D4D4D4" }
     },
@@ -59,6 +65,8 @@
       "scope": [
         "keyword.operator.arithmetic.mg",
         "keyword.operator.assignment.mg",
+        "keyword.operator.compound-assignment.mg",
+        "keyword.operator.range.mg",
         "keyword.operator.logical.not.mg"
       ],
       "settings": { "foreground": "#D4D4D4" }
@@ -73,14 +81,14 @@
     },
     {
       "scope": "variable.other.global.mg",
-      "settings": { "foreground": "#CE9178" }
+      "settings": { "foreground": "#4FC1FF" }
     },
     {
       "scope": "variable.other.property.mg",
       "settings": { "foreground": "#9CDCFE" }
     },
     {
-      "scope": "variable.name.mg",
+      "scope": "variable.other.readwrite.mg",
       "settings": { "foreground": "#9CDCFE" }
     },
     {
@@ -124,7 +132,7 @@
       "settings": { "foreground": "#DCDCAA" }
     },
     {
-      "scope": "support.module.mg",
+      "scope": "entity.name.namespace.mg",
       "settings": { "foreground": "#4EC9B0" }
     },
     {
@@ -177,14 +185,14 @@
     },
     {
       "scope": "variable.other.global",
-      "settings": { "foreground": "#CE9178" }
+      "settings": { "foreground": "#4FC1FF" }
     },
     {
       "scope": "support.function",
       "settings": { "foreground": "#DCDCAA" }
     },
     {
-      "scope": "support.module",
+      "scope": "entity.name.namespace",
       "settings": { "foreground": "#4EC9B0" }
     },
     {

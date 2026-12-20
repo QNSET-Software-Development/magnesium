@@ -24,7 +24,7 @@ print(item)
 print(item_err)
 
 try
-    let value = second(["only"])? 
+    let value = second(["only"])?
     print(value)
 catch err
     print(err.kind)

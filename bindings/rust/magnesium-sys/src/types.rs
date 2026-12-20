@@ -86,6 +86,7 @@ pub enum MgTokenType {
     Then,
     True,
     Try,
+    While,
     Ampersand,
     Error,
     Eof,
@@ -246,7 +247,7 @@ pub struct ObjArray {
 #[repr(C)]
 #[derive(Debug)]
 pub struct DictEntry {
-    pub key: *mut ObjString,
+    pub key: Value,
     pub hash: u32,
     pub value: Value,
 }
@@ -293,6 +294,9 @@ pub struct Chunk {
     pub capacity: c_int,
     pub code: *mut Instruction,
     pub lines: *mut c_int,
+    /// Per instruction: the 1-based byte column in the low 16 bits and the
+    /// length of the source text it marks in the next 15; 0 when unknown.
+    pub columns: *mut c_int,
     pub const_count: c_int,
     pub const_capacity: c_int,
     pub constants: *mut Value,
@@ -381,6 +385,28 @@ pub type NativeFn =
     Option<unsafe extern "C" fn(vm: *mut VM, arg_count: c_int, args: *mut Value) -> Value>;
 pub type NativeHandleFinalizer = Option<unsafe extern "C" fn(data: *mut c_void)>;
 pub type MgFatalErrorHandler = Option<unsafe extern "C" fn(message: *const c_char)>;
+pub type MgModuleResolver = Option<
+    unsafe extern "C" fn(
+        vm: *mut VM,
+        importer: *const c_char,
+        path: *const c_char,
+        userdata: *mut c_void,
+    ) -> bool,
+>;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MgHookInfo {
+    pub ticks: u64,
+    pub function: *const c_char,
+    pub file: *const c_char,
+    pub line: c_int,
+    pub depth: c_int,
+}
+
+pub type MgHook = Option<
+    unsafe extern "C" fn(vm: *mut VM, info: *const MgHookInfo, userdata: *mut c_void) -> bool,
+>;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -579,6 +605,26 @@ pub struct VMRoot {
     pub next: *mut VMRoot,
 }
 
+/// One error of the last failed compile (see `vm_compile_error`). Lines
+/// and columns are 1-based, columns and lengths count bytes, and 0 means
+/// unknown. Absent texts are "".
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MgCompileError {
+    pub file: *const c_char,
+    pub line: c_int,
+    pub column: c_int,
+    pub length: c_int,
+    pub message: *const c_char,
+    pub label: *const c_char,
+    pub hint: *const c_char,
+    pub related_file: *const c_char,
+    pub related_line: c_int,
+    pub related_column: c_int,
+    pub related_length: c_int,
+    pub related_label: *const c_char,
+}
+
 // VM is intentionally opaque. Its layout contains C atomics and private
 // allocator state and is not part of the stable pointer-based C API.
 #[repr(C)]
@@ -656,6 +702,8 @@ pub enum OpCode {
     ForloopInc,
     ForloopNum,
     ForloopIncNum,
+    ForprepStep,
+    ForloopStep,
     Closure,
     Call,
     Callg,
@@ -734,6 +782,9 @@ pub enum NodeType {
     ArrayLiteral,
     DictLiteral,
     StructLiteral,
+    ValueList,
+    MultiAssign,
+    Register,
     ExpressionStmt,
     Let,
     Const,
@@ -857,6 +908,8 @@ pub struct ASTCall {
 pub struct ASTIndex {
     pub object: *mut ASTNode,
     pub index: *mut ASTNode,
+    /// Written `d.name?`, which the parser turns into `d["name"]?`.
+    pub field_syntax: bool,
 }
 
 #[repr(C)]
@@ -935,6 +988,8 @@ pub struct ASTIf {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ASTLoop {
+    /// The condition of a `while`; null for `loop`.
+    pub condition: *mut ASTNode,
     pub body: *mut ASTNode,
 }
 
@@ -944,6 +999,8 @@ pub struct ASTForRange {
     pub var_: Token,
     pub start: *mut ASTNode,
     pub end: *mut ASTNode,
+    /// Null for a step of 1.
+    pub step: *mut ASTNode,
     pub inclusive: bool,
     pub body: *mut ASTNode,
 }
@@ -1040,6 +1097,29 @@ pub struct ASTTypeAlias {
     pub type_: *mut MgTypeRef,
 }
 
+/// The values of `let a, b = 1, 2` or `a, b = 1, 2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ASTValueList {
+    pub items: NodeList,
+}
+
+/// `a, b = <values>`, where `values` is one expression or a `ValueList` node.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ASTMultiAssign {
+    pub targets: NodeList,
+    pub values: *mut ASTNode,
+}
+
+/// A value already in a register. The compiler makes these nodes; the parser
+/// never does.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ASTRegister {
+    pub reg: c_int,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ASTExternDecl {
@@ -1051,7 +1131,7 @@ pub struct ASTExternDecl {
 }
 
 // AST Node
-// The `as` field is a C union. We use #[repr(C)] union in Rust.
+// The `as` field is a C union, mirrored as a #[repr(C)] union.
 // Access requires unsafe since only one variant is active at a time.
 
 #[repr(C)]
@@ -1090,6 +1170,9 @@ pub union ASTNodeAs {
     pub export_stmt: ASTExport,
     pub directive: ASTDirective,
     pub type_alias: ASTTypeAlias,
+    pub value_list: ASTValueList,
+    pub multi_assign: ASTMultiAssign,
+    pub reg_ref: ASTRegister,
     pub extern_decl: ASTExternDecl,
 }
 
@@ -1097,5 +1180,8 @@ pub union ASTNodeAs {
 pub struct ASTNode {
     pub type_: NodeType,
     pub line: c_int,
+    /// The source text errors about this node point at; null when none.
+    pub start: *const c_char,
+    pub length: c_int,
     pub as_: ASTNodeAs,
 }

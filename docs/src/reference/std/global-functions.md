@@ -112,7 +112,7 @@ return null, Err("ConfigError", "Missing port")
 
 ## assert(cond, msg?)
 
-Stop the script with a runtime error if `cond` is `false` or `null`. The message is `msg`, or "assertion failed" without one.
+Stop the script with a runtime error if `cond` is `false` or `null`. The message is `msg`, or "Assertion failed." without one.
 
 ```magnesium
 fn divide(a, b)

@@ -1,1 +1,6 @@
-[line 2] Error at '"modules\math"': Import paths cannot contain backslashes; use '/' to separate directories.
+error: An import path cannot contain '\'.
+ --> tests/test_error_import_backslash.mg:2:8
+  |
+2 | import "modules\math"
+  |        ^^^^^^^^^^^^^^
+  = hint: Use '/' between folders.

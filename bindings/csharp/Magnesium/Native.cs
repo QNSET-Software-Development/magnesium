@@ -183,10 +183,124 @@ namespace Magnesium
         public static extern int vm_last_error_line(IntPtr vm);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int vm_last_error_column(IntPtr vm);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr vm_last_error_hint(IntPtr vm);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MgCompileError
+        {
+            public IntPtr File;
+            public int Line;
+            public int Column;
+            public int Length;
+            public IntPtr Message;
+            public IntPtr Label;
+            public IntPtr Hint;
+            public IntPtr RelatedFile;
+            public int RelatedLine;
+            public int RelatedColumn;
+            public int RelatedLength;
+            public IntPtr RelatedLabel;
+        }
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int vm_compile_error_count(IntPtr vm);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        public static extern bool vm_compile_error(IntPtr vm, int index, out MgCompileError error);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int vm_frame_count(IntPtr vm);
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern UIntPtr vm_bytes_allocated(IntPtr vm);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern UIntPtr vm_peak_bytes_allocated(IntPtr vm);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void vm_reset_peak_bytes_allocated(IntPtr vm);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern unsafe int vm_call(
+            IntPtr vm, ulong callable, int argc, ulong* args,
+            ulong* results, int maxResults, out int resultCount);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern unsafe int vm_resume(
+            IntPtr vm, ulong coroutine, ulong* results, int maxResults, out int resultCount);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        public static extern bool vm_save_bytecode(
+            IntPtr vm, IntPtr function, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr vm_load_bytecode(
+            IntPtr vm, [MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern unsafe IntPtr vm_load_bytecode_from_memory(
+            IntPtr vm, byte* data, UIntPtr size);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        public delegate bool ModuleResolverDelegate(
+            IntPtr vm, IntPtr importer, IntPtr path, IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void vm_set_module_resolver(
+            IntPtr vm, ModuleResolverDelegate? resolver, IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        public static extern unsafe bool vm_provide_module(
+            IntPtr vm, [MarshalAs(UnmanagedType.LPUTF8Str)] string canonicalName,
+            byte* source, UIntPtr length);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        public static extern bool vm_forget_module(
+            IntPtr vm, [MarshalAs(UnmanagedType.LPUTF8Str)] string? canonicalName);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MgHookInfo
+        {
+            public ulong Ticks;
+            public IntPtr Function;
+            public IntPtr File;
+            public int Line;
+            public int Depth;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        public delegate bool HookDelegate(IntPtr vm, IntPtr info, IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void vm_set_hook(
+            IntPtr vm, HookDelegate? hook, uint interval, IntPtr userdata);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern ulong vm_ticks(IntPtr vm);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void vm_raise_error(
+            IntPtr vm,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string kind,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string message);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr mg_version();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int mg_version_number();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern uint mg_bytecode_format();
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr vm_string_chars(ulong value);

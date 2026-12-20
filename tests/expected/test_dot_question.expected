@@ -1,0 +1,8 @@
+found:	80	null
+missing:	null	KeyError	The dict has no key 'port'.
+field:	7	null
+no field:	null	FieldError	Point has no field 'nope'.
+sum:	3	null
+sum missing:	null	KeyError
+enum:	1
+caught:	KeyError

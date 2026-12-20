@@ -1,0 +1,5 @@
+error: 'step' works only on a range, as in 'for i in 0..10 step 2'.
+ --> tests/test_error_range_step_collection.mg:2:23
+  |
+2 | for item in [1, 2, 3] step 2
+  |                       ^^^^

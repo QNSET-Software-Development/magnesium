@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #ifndef _WIN32
 #include <pthread.h>
@@ -27,9 +28,9 @@
 
 /* Configuration */
 #define MG_VERSION_MAJOR 1
-#define MG_VERSION_MINOR 2
+#define MG_VERSION_MINOR 3
 #define MG_VERSION_PATCH 0
-#define MG_VERSION_STRING "1.2.0"
+#define MG_VERSION_STRING "1.3.0"
 
 #define MAX_REGISTERS   256
 #define MAX_CONSTANTS   65536
@@ -92,6 +93,16 @@ typedef void (*MgFatalErrorHandler)(const char *message);
 MG_API void mg_set_fatal_error_handler(MgFatalErrorHandler handler);
 MG_NORETURN void mg_fatal(const char *message);
 
+/* Versions. MG_VERSION_* above are the header a program was compiled
+   against; these report the runtime it runs with, which can be a different
+   shared library. mg_version_number() is major * 10000 + minor * 100 + patch,
+   like MG_VERSION_NUMBER. A .mgc file loads only in a runtime with the same
+   bytecode format; there is no compatibility promise between formats. */
+#define MG_VERSION_NUMBER (MG_VERSION_MAJOR * 10000 + MG_VERSION_MINOR * 100 + MG_VERSION_PATCH)
+MG_API const char *mg_version(void);
+MG_API int mg_version_number(void);
+MG_API uint32_t mg_bytecode_format(void);
+
 /* malloc, calloc and realloc that call mg_fatal instead of returning NULL. */
 void *mg_xmalloc(size_t size);
 void *mg_xcalloc(size_t count, size_t size);
@@ -118,6 +129,18 @@ typedef struct ObjCoroutine ObjCoroutine;
 typedef struct VMRoot VMRoot;
 typedef struct NativeArgRoot NativeArgRoot;
 typedef struct VM VM;
+/* See vm_set_module_resolver. */
+typedef bool (*MgModuleResolver)(VM *vm, const char *importer, const char *path,
+                                 void *userdata);
+/* See vm_set_hook. */
+typedef struct {
+    uint64_t ticks;        /* the VM's tick count (vm_ticks) */
+    const char *function;  /* the running function, named as in error traces */
+    const char *file;      /* its source name, or "" */
+    int line;              /* the line being run */
+    int depth;             /* frames on the call stack */
+} MgHookInfo;
+typedef bool (*MgHook)(VM *vm, const MgHookInfo *info, void *userdata);
 
 /* ========================================================================
  * Token Types
@@ -151,7 +174,7 @@ typedef enum {
     TOKEN_EXPORT, TOKEN_FALSE, TOKEN_FN, TOKEN_FOR,
     TOKEN_IF, TOKEN_IMPORT, TOKEN_IN, TOKEN_LET,
     TOKEN_LOOP, TOKEN_NOT, TOKEN_NULL, TOKEN_OR, TOKEN_RETURN,
-    TOKEN_STRUCT, TOKEN_THEN, TOKEN_TRUE, TOKEN_TRY,
+    TOKEN_STRUCT, TOKEN_THEN, TOKEN_TRUE, TOKEN_TRY, TOKEN_WHILE,
 
     TOKEN_AMPERSAND,
     TOKEN_ERROR, TOKEN_EOF,
@@ -170,6 +193,102 @@ typedef struct {
     const char *current;
     int line;
 } Scanner;
+
+/* ========================================================================
+ * Diagnostics: errors that point into the source text
+ *
+ * The compiler reports its errors here instead of printing them, so the
+ * CLI can show the code with the error marked, the language server can
+ * underline the exact text and hosts can read them (vm_compile_error).
+ * Lines and columns are 1-based; columns and lengths count bytes. A line
+ * or column of 0 means unknown.
+ * ======================================================================== */
+typedef struct {
+    char *file;
+    int line;
+    int column;
+    int length;
+    char *message;
+    char *label;          /* short text under the marked code, or NULL */
+    char *hint;           /* how to fix it, or NULL */
+    char *source_line;    /* the text of `line`, or NULL */
+    /* A second place that explains the error, such as where an unclosed
+       bracket opened. related_file is NULL when there is none. */
+    char *related_file;
+    int related_line;
+    int related_column;
+    int related_length;
+    char *related_label;
+    char *related_source_line;
+} MgDiagnostic;
+
+/* The source text being compiled, so errors can find their line and
+   column from a pointer into it. Frames nest for imported modules. */
+typedef struct MgDiagSource {
+    const char *text;
+    size_t length;
+    const char *file;
+    struct MgDiagSource *outer;
+} MgDiagSource;
+
+void mg_diag_begin(MgDiagSource *frame, const char *text, const char *file);
+void mg_diag_end(MgDiagSource *frame);
+/* Reports an error at `at`, a pointer into the source being compiled, with
+   `length` bytes marked. When `at` is not in that source only `line` is
+   known. The label, hint and related place below attach to this error. */
+void mg_diag_error(const char *at, int length, int line, const char *format, ...);
+void mg_diag_label(const char *format, ...);
+void mg_diag_hint(const char *format, ...);
+void mg_diag_related(const char *at, int length, int line, const char *format, ...);
+/* Stops the calls above from attaching to the last error, for a reporter
+   that skipped an error. */
+void mg_diag_detach(void);
+/* Makes error `index` (counted as mg_diag_count counts) the related place
+   of the last error, with its message as the label. */
+void mg_diag_related_from(int index);
+/* The 1-based byte column of `at` in the source being compiled, or 0. */
+int mg_diag_column(const char *at);
+int mg_diag_count(void);
+/* Hands over the errors reported since the outermost mg_diag_begin; the
+   caller frees them with mg_diag_free. */
+MgDiagnostic *mg_diag_take(int *count);
+void mg_diag_free(MgDiagnostic *diagnostics, int count);
+/* Prints one error the way the CLI shows it: the heading ("error" or a
+   kind such as "error[TypeError]"), the place, the marked source line and
+   the hint. */
+void mg_diag_print(FILE *out, const MgDiagnostic *diagnostic, const char *heading,
+                   bool color);
+/* `path` as errors show it: relative to the working directory when it is
+   inside it, so traces stay short. */
+const char *mg_display_path(const char *path);
+/* The name among `candidates` closest to `name`, for a hint, or
+   NULL when none is close enough. */
+typedef struct {
+    const char *name;
+    int name_length;
+    const char *best;
+    int best_length;
+    int best_distance;
+} MgSuggestion;
+void mg_suggest_begin(MgSuggestion *suggestion, const char *name, int length);
+void mg_suggest_offer(MgSuggestion *suggestion, const char *candidate, int length);
+/* A hint that lists names, such as "Its fields are x, y." or "Its only
+   member is Ok.", built a name at a time in declared order. Names past
+   about 100 characters are counted instead: "Its fields are a, b and 12
+   more." */
+typedef struct {
+    char text[128];
+    int used;
+    int listed;
+    int count;
+} MgNameList;
+void mg_names_begin(MgNameList *list);
+void mg_names_add(MgNameList *list, const char *name, int length);
+/* Writes the hint to `out`, calling the names `singular` or `plural`
+   ("field", "fields"). Returns `out`, or NULL when there is nothing to
+   list. */
+const char *mg_names_hint(const MgNameList *list, const char *singular, const char *plural,
+                          char *out, size_t size);
 
 /* ========================================================================
  * Value Representation (NaN-boxing)
@@ -237,6 +356,9 @@ static inline Value NUMBER_AUTO_VAL(double num) {
 #define AS_INT(value)      AS_INT_VALUE(value)
 #define IS_NUMBER(value)   (((value) & QNAN) != QNAN)
 #define IS_NUMERIC(value)  (IS_INT_VALUE(value) || IS_NUMBER(value))
+/* NaN equals nothing, itself included (IEEE 754), although every NaN the VM
+   makes has the same bits. */
+#define IS_NAN_NUMBER(value) (IS_NUMBER(value) && AS_DOUBLE(value) != AS_DOUBLE(value))
 #define IS_NULL(value)     ((value) == NULL_VAL)
 #define IS_BOOL(value)     (((value) | 1) == TRUE_VAL)
 #define IS_OBJ(value)      (((value) & (SIGN_BIT | QNAN)) == (SIGN_BIT | QNAN))
@@ -299,7 +421,8 @@ struct Obj {
 #define IS_NATIVE_HANDLE(v) (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_NATIVE_HANDLE)
 #define IS_STRUCT(v)       (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_STRUCT)
 #define IS_INSTANCE(v)     (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_INSTANCE)
-#define IS_ERROR(v)        (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_ERROR)
+/* Not IS_ERROR: <windows.h> defines that name as a status-code test. */
+#define IS_ERROR_OBJ(v)    (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_ERROR)
 #define IS_VM_TASK(v)      (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_VM_TASK)
 #define IS_COROUTINE(v)    (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_COROUTINE)
 
@@ -340,11 +463,15 @@ struct ObjArray {
 
 /* Dictionary Entry */
 typedef struct {
-    ObjString *key;    /* NULL = empty slot, TOMBSTONE_KEY = deleted */
-    uint32_t hash;     /* key->hash, 0 if empty/deleted */
+    Value key;         /* any value but null and NaN; DICT_DELETED_KEY once deleted */
+    uint32_t hash;     /* dict_key_hash(key), 0 once deleted */
     Value value;
 } DictEntry;
 
+/* A deleted dict entry's key: a NaN bit pattern, and NaN is never a key. */
+#define DICT_DELETED_KEY ((Value)0x7FF4000000000001ULL)
+
+/* A deleted Table entry's key */
 #define TOMBSTONE_KEY ((ObjString *)(uintptr_t)1)
 
 /* Dictionary
@@ -356,9 +483,13 @@ typedef struct {
  *   0         = empty slot
  *   >0        = active entry at entries[value - 1]
  *   TOMBSTONE_IDX = deleted slot (still probes)
- * entries[key] values:
- *   key == NULL       = never used (tail of entries array)
- *   key == TOMBSTONE_KEY = deleted entry
+ * entries[] below entry_count are active, or deleted with the key
+ * DICT_DELETED_KEY.
+ *
+ * Keys: any value except null and NaN. Numbers are stored by value (a whole
+ * number that fits an int as an int, -0 as 0), so two keys are the same key
+ * exactly when == says they are equal: 1 and 1.0 match, 1 and "1" do not.
+ * Strings match by contents, everything else by identity.
  */
 #define TOMBSTONE_IDX (-1)
 
@@ -504,10 +635,13 @@ typedef uint32_t Instruction;
     X(LOOP)                /* sBx: pc -= sBx; checks for interrupts */                                \
     X(FORPREP)             /* A: range start R[A], end R[A+1]: check both are numbers, R[A] -= 1 */   \
     X(FORPREP_NUM)         /* A: FORPREP that makes both bounds doubles */                            \
-    X(FORLOOP)             /* A sBx: R[A] += 1; if R[A] >= R[A+1], pc += sBx */                       \
-    X(FORLOOP_INC)         /* A sBx: R[A] += 1; if R[A] >  R[A+1], pc += sBx (inclusive range) */     \
+    X(FORLOOP)             /* A sBx: R[A] += 1; if R[A] <  R[A+1], pc += sBx back to the body */      \
+    X(FORLOOP_INC)         /* A sBx: R[A] += 1; if R[A] <= R[A+1], pc += sBx (inclusive range) */     \
     X(FORLOOP_NUM)         /* A sBx: FORLOOP on the doubles FORPREP_NUM set up */                     \
     X(FORLOOP_INC_NUM)     /* A sBx: FORLOOP_INC on the doubles FORPREP_NUM set up */                 \
+    X(FORPREP_STEP)        /* A sBx: range R[A]..R[A+1] by step R[A+2], inclusive if R[A+3]:          \
+                              check them, set up R[A+3..A+4], pc += sBx past the loop if empty */      \
+    X(FORLOOP_STEP)        /* A sBx: R[A] += R[A+2]; while within R[A+1], pc += sBx back to the body */ \
                                                                                                       \
     /* Functions */                                                                                   \
     X(CLOSURE)             /* A Bx + one word per upvalue: R[A] = closure of K[Bx]; a capture word    \
@@ -537,7 +671,7 @@ typedef uint32_t Instruction;
     X(SUBLOCAL_DIVI)       /* A B sC: R[A] -= R[B] / sC */                                            \
     X(ADDLOCAL_MODI)       /* A B sC: R[A] += R[B] % sC */                                            \
     X(SUBLOCAL_MODI)       /* A B sC: R[A] -= R[B] % sC */                                            \
-    X(RETURN)              /* A B: return R[A..A+B-1] */                                              \
+    X(RETURN)              /* A B: return R[A..A+B-1]; B = 0 returns null, using R[A] */              \
                                                                                                       \
     /* Arrays, indexing and dicts */                                                                  \
     X(NEWARRAY)            /* A B: R[A] = [] with room for B items */                                 \
@@ -614,6 +748,10 @@ typedef struct {
     int capacity;
     Instruction *code;
     int *lines;          /* line number per instruction for errors */
+    /* Where in its line each instruction came from, for errors: the 1-based
+       byte column in the low 16 bits and the length of the source text it
+       marks in the next 15, or 0 when unknown. */
+    int *columns;
 
     int const_count;
     int const_capacity;
@@ -824,6 +962,9 @@ typedef enum {
     NODE_ARRAY_LITERAL,
     NODE_DICT_LITERAL,
     NODE_STRUCT_LITERAL,
+    NODE_VALUE_LIST,
+    NODE_MULTI_ASSIGN,
+    NODE_REGISTER,
 
     /* Statements */
     NODE_EXPRESSION_STMT,
@@ -924,6 +1065,11 @@ typedef struct {
 struct ASTNode {
     NodeType type;
     int line;
+    /* The source text an error about this node points at, such as the
+       operator of a binary expression or the name of a variable; NULL when
+       the node has no place in the source. */
+    const char *start;
+    int length;
 
     union {
         /* NODE_NUMBER */
@@ -954,7 +1100,9 @@ struct ASTNode {
         struct { ASTNode *callee; NodeList args; } call;
 
         /* NODE_INDEX: <object>[<index>], or the dict lookup <object><<key>> */
-        struct { ASTNode *object; ASTNode *index; } index_expr;
+        /* field_syntax: written d.name?, which the parser turns into
+           d["name"]? so the type checker checks it as a field. */
+        struct { ASTNode *object; ASTNode *index; bool field_syntax; } index_expr;
 
         /* NODE_TRY: <expr>? */
         struct { ASTNode *expr; } try_expr;
@@ -999,14 +1147,16 @@ struct ASTNode {
             ASTNode *else_branch;    /* NULL or another NODE_IF (elseif) or NODE_BLOCK */
         } if_stmt;
 
-        /* NODE_LOOP: loop <body> end */
-        struct { ASTNode *body; } loop_stmt;
+        /* NODE_LOOP: loop <body> end, or while <condition> <body> end with a
+           condition (NULL for loop) */
+        struct { ASTNode *condition; ASTNode *body; } loop_stmt;
 
-        /* NODE_FOR_RANGE: for <var> in <start>..<end> <body> end */
+        /* NODE_FOR_RANGE: for <var> in <start>..<end> [step <step>] <body> end */
         struct {
             Token var;
             ASTNode *start;
             ASTNode *end;
+            ASTNode *step;          /* NULL for a step of 1 */
             bool inclusive;         /* ..= vs .. */
             ASTNode *body;
         } for_range;
@@ -1072,6 +1222,18 @@ struct ASTNode {
 
         /* NODE_TYPE_ALIAS: type Name = <type> */
         struct { Token name; MgTypeRef *type; } type_alias;
+
+        /* NODE_VALUE_LIST: the values of let a, b = 1, 2 or a, b = 1, 2, one
+           for each name or target */
+        struct { NodeList items; } value_list;
+
+        /* NODE_MULTI_ASSIGN: a, b = <values>, where <values> is one
+           expression or a NODE_VALUE_LIST */
+        struct { NodeList targets; ASTNode *values; } multi_assign;
+
+        /* NODE_REGISTER: a value the compiler already holds in register
+           `reg`; made only by the compiler, never by the parser */
+        struct { int reg; } reg_ref;
 
         /* NODE_EXTERN_DECL: extern fn name(params): type, or extern const name: type */
         struct {
@@ -1191,7 +1353,15 @@ struct VM {
     atomic_bool cancel_requested;
     uint64_t deadline_ms;         /* monotonic ms; 0 means no deadline */
     int32_t interrupt_counter;    /* calls and back edges left before the next check */
+    int32_t interrupt_period;     /* length of the countdown interrupt_counter is in */
+    uint64_t ticks;               /* calls and back edges counted at the checks */
+    MgHook hook;                  /* vm_set_hook */
+    void *hook_userdata;
+    uint32_t hook_interval;
+    uint32_t hook_remaining;      /* ticks left before the hook runs */
+    bool hook_running;            /* the hook is not called while it runs */
     uint32_t strings_interned_since_minor;
+    uint64_t random_state[4];     /* xoshiro256** state of math.random */
 
     /* Upvalue cache: direct-mapped by stack slot offset for O(1) capture */
     ObjUpvalue **upvalue_cache;
@@ -1220,6 +1390,13 @@ struct VM {
     int module_path_count;
     int module_path_capacity;
 
+    /* Host module resolver (vm_set_module_resolver), and the module it
+       handed over with vm_provide_module during its current call. */
+    MgModuleResolver module_resolver;
+    void *module_resolver_userdata;
+    char *provided_module_name;
+    char *provided_module_source;
+
     /* Free-lists for frequently allocated objects */
     ObjClosure *closure_free_list;
     ObjUpvalue *upvalue_free_list;
@@ -1240,6 +1417,7 @@ struct VM {
     Obj *young_objects;       /* young generation object list */
     Obj *old_objects;         /* old generation object list */
     size_t bytes_allocated;
+    size_t peak_bytes_allocated;  /* highest bytes_allocated seen at a collection */
     size_t young_bytes;       /* bytes in young generation only */
     size_t next_gc;
     size_t nursery_limit;     /* young_bytes that start a minor collection */
@@ -1262,8 +1440,17 @@ struct VM {
     char *last_error_trace;
     char *last_error_file;
     char *last_error_function;
+    char *last_error_hint;
     int last_error_line;
+    int last_error_column;
+    int last_error_length;       /* bytes of source the error marks at the column */
+    /* The errors of the last compile that failed (see vm_compile_error). */
+    MgDiagnostic *compile_errors;
+    int compile_error_count;
     bool suppress_error_output;  /* capture diagnostics without writing to stderr */
+    bool color_errors;           /* print errors with ANSI colors (the CLI on a console) */
+    bool collect_returns;        /* keep the bottom frame's results for vm_call */
+    int host_call_depth;         /* vm_call calls made inside a running script */
     bool sandboxed;              /* see vm_set_sandbox */
 
     /* See vm_set_memory_limit. Where memory grows but no collection can run,
@@ -1308,9 +1495,82 @@ MG_API InterpretResult vm_interpret(VM *vm, const char *source);
 MG_API InterpretResult vm_interpret_named(VM *vm, const char *source,
                                           const char *name);
 MG_API InterpretResult vm_run_function(VM *vm, ObjFunction *function);
+/* Calls `callable`, a Magnesium function or a native function, with `argc`
+   arguments, and returns its results. It works between runs and from inside
+   a native function while a script runs (up to MG_MAX_HOST_CALL_DEPTH calls
+   deep), under the same deadline, cancellation and memory limit as the
+   script.
+   On INTERPRET_OK, *result_count (when not NULL) is the number of values
+   the call returned, and the first `max_results` of them are written to
+   `results`. A native that fails returns null and its error, as two
+   results, like a Magnesium function that returns `null, err`. The results
+   are not rooted: root any that must survive later allocation.
+   On INTERPRET_RUNTIME_ERROR, vm_last_error and the other vm_last_error_*
+   functions describe the failure. A native function that called vm_call and
+   wants to go on after a failure must call vm_clear_error first, since the
+   VM stops a script when a native returns with an error set. */
+#define MG_MAX_HOST_CALL_DEPTH 32
+MG_API InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
+                               Value *results, int max_results, int *result_count);
+/* Resumes a coroutine (made with coroutine.create) until it yields, returns
+   or fails, as coroutine.resume does, so a host can drive one step at a time,
+   for example once per frame. Returns INTERPRET_YIELD with the yielded values,
+   INTERPRET_OK with the returned values once the coroutine has finished, or
+   INTERPRET_RUNTIME_ERROR. Results work as in vm_call. Resuming a finished or
+   running coroutine, or a value that is not a coroutine, fails with the kind
+   "StateError" or "TypeError". */
+MG_API InterpretResult vm_resume(VM *vm, Value coroutine, Value *results,
+                                 int max_results, int *result_count);
+/* Ticks measure the work a VM does: one for each function call and each loop
+   iteration. The count depends only on the script, its input and the runtime
+   version, never on the machine, so a limit in ticks stops a script at the
+   same point everywhere. vm_ticks returns the VM's count so far.
+   vm_set_hook makes the VM call `hook` every `interval` ticks (at least 1)
+   with the running function, file, line and call depth, for example to
+   enforce a tick budget, to sample where time goes, or to watch a script.
+   Hooks run at calls and loop iterations, not on every line. While the hook
+   runs it is not called again; it may read values and use vm_call. Returning
+   false stops the script: with the error the hook raised with
+   vm_raise_error, or else a "HookError". A hook set while a script runs
+   first fires within 1,024 ticks. NULL removes it. */
+MG_API void vm_set_hook(VM *vm, MgHook hook, uint32_t interval, void *userdata);
+MG_API uint64_t vm_ticks(VM *vm);
+/* Raises a runtime error with an error kind, as vm_runtime_error does with
+   "RuntimeError": the running script stops when control returns to it. */
+MG_API void vm_raise_error(VM *vm, const char *kind, const char *message);
+/* Compile without running. On failure they return NULL, print the errors
+   to stderr (unless the VM was told not to) and keep them for
+   vm_compile_error; vm_last_error then holds the first one, with the kind
+   "CompileError". */
 MG_API ObjFunction *vm_compile(VM *vm, const char *source);
 MG_API ObjFunction *vm_compile_named(VM *vm, const char *source,
                                      const char *name);
+
+/* One error of the last compile that failed. Lines and columns are 1-based,
+   columns and lengths count bytes, and 0 means unknown. The texts are ""
+   when absent, and stay valid until the next compile or vm_clear_error. */
+typedef struct {
+    const char *file;
+    int line;
+    int column;
+    int length;
+    const char *message;
+    const char *label;   /* short text for the marked code */
+    const char *hint;    /* how to fix it */
+    /* A second place that explains the error, such as where an unclosed
+       bracket opened; related_line is 0 when there is none. */
+    const char *related_file;
+    int related_line;
+    int related_column;
+    int related_length;
+    const char *related_label;
+} MgCompileError;
+
+/* The number of errors the last failed compile reported (0 after a compile
+   that worked), and error `index` of them. Returns false when `index` is out
+   of range. */
+MG_API int vm_compile_error_count(VM *vm);
+MG_API bool vm_compile_error(VM *vm, int index, MgCompileError *out);
 
 /* Module search directories. A relative import or vm.spawn path is looked up
    in the importing script's directory, then in these directories in the
@@ -1318,6 +1578,25 @@ MG_API ObjFunction *vm_compile_named(VM *vm, const char *source,
    the directory is empty or memory runs out. */
 MG_API bool vm_add_module_path(VM *vm, const char *directory);
 MG_API void vm_clear_module_paths(VM *vm);
+/* Host module resolver. Imports are compiled when the importing code is
+   compiled, and the resolver is asked first for each one, in sandbox mode
+   too. It receives the importing file's name (as given to vm_compile_named;
+   for a module it provided, its canonical name) and the import path as
+   written. To supply the module it calls vm_provide_module, which copies the
+   source and the canonical name, and returns true. Returning false leaves the
+   import to the usual file search. The canonical name names the module in
+   errors and is its key in the module cache, so the same name means the same
+   module; a scheme of its own, such as "plugin:tools/brush", keeps it apart
+   from file paths. A resolver must not compile or run code in this VM. NULL
+   removes it. */
+MG_API void vm_set_module_resolver(VM *vm, MgModuleResolver resolver, void *userdata);
+MG_API bool vm_provide_module(VM *vm, const char *canonical_name, const char *source,
+                              size_t length);
+/* Drops a module from the cache, so the next import of it runs the module
+   again (as compiled into the importing code; compile again to pick up new
+   source). NULL drops every module. Returns false if the module was not
+   cached. */
+MG_API bool vm_forget_module(VM *vm, const char *canonical_name);
 /* Finds the file a relative path names, trying `importer`'s directory, the
    module paths and then the working directory. With `try_mg_extension`,
    "name" also matches "name.mg" in each directory. Writes the path that
@@ -1326,7 +1605,14 @@ bool vm_resolve_module_path(VM *vm, const char *importer, const char *path,
                             bool try_mg_extension, char *out, size_t out_size);
 
 MG_API bool vm_save_bytecode(VM *vm, ObjFunction *function, const char *path);
+/* Load a .mgc image from a file or from memory. Both check the format and
+   run the verifier before anything can execute. On failure they return NULL
+   and vm_last_error says why, with the kind "BytecodeError" (or "MemoryError"
+   when the VM's memory limit stopped the load). */
 MG_API ObjFunction *vm_load_bytecode(VM *vm, const char *path);
+MG_API ObjFunction *vm_load_bytecode_from_memory(VM *vm, const void *data, size_t size);
+/* Records an error for the host without printing it, as a failed load does. */
+void vm_record_error(VM *vm, const char *kind, const char *format, ...);
 MG_API void vm_push(VM *vm, Value value);
 MG_API Value vm_pop(VM *vm);
 MG_API VMRoot *vm_root_value(VM *vm, Value value);
@@ -1336,14 +1622,24 @@ MG_API void vm_unroot_value(VM *vm, VMRoot *root);
 
 /* Runtime error reporting */
 MG_API void vm_runtime_error(VM *vm, const char *format, ...);
+/* vm_runtime_error with a hint on how to fix the error, shown under it. */
+void vm_runtime_error_hint(VM *vm, const char *hint, const char *format, ...);
 MG_API const char *vm_last_error(VM *vm);
 /* "RuntimeError", "DeadlineError" (see vm_set_deadline) or "CancelledError"
-   for the last runtime error; "" when there is none. */
+   for the last runtime error, "CompileError" after a failed compile; ""
+   when there is none. */
 MG_API const char *vm_last_error_kind(VM *vm);
+/* The calls that led to the error, innermost first, one per line, as in
+   "  at area (shapes.mg:12:9)". */
 MG_API const char *vm_last_error_trace(VM *vm);
+/* Where the error happened: line, 1-based byte column (0 when unknown) and
+   file, and the function that was running. */
 MG_API int vm_last_error_line(VM *vm);
+MG_API int vm_last_error_column(VM *vm);
 MG_API const char *vm_last_error_file(VM *vm);
 MG_API const char *vm_last_error_function(VM *vm);
+/* How to fix the last error, or "" when there is no hint. */
+MG_API const char *vm_last_error_hint(VM *vm);
 MG_API void vm_clear_error(VM *vm);
 
 /* Execution deadlines. Once `ms_from_now` milliseconds have passed, the
@@ -1401,6 +1697,11 @@ MG_API void *mg_get_native_userdata(VM *vm);
 MG_API int vm_frame_count(VM *vm);
 MG_API int vm_stack_top(VM *vm);
 MG_API size_t vm_bytes_allocated(VM *vm);
+/* The most memory the VM has had allocated at once (as vm_bytes_allocated
+   counts it) since it was created or the peak was last reset. Resetting sets
+   the peak to the current amount, for example to measure one call. */
+MG_API size_t vm_peak_bytes_allocated(VM *vm);
+MG_API void vm_reset_peak_bytes_allocated(VM *vm);
 MG_API bool vm_last_error_value(VM *vm, Value *out);
 
 /* String introspection. vm_string_chars() returns NULL for non-strings and
@@ -1450,6 +1751,15 @@ MG_API bool dict_get(ObjDict *dict, ObjString *key, Value *value);
    return false. */
 MG_API bool dict_set(VM *vm, ObjDict *dict, ObjString *key, Value value);
 DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int *indices_slot);
+/* Keys of any value. A key may be anything but null and NaN; two keys are
+   the same key exactly when == says they are equal (see ObjDict).
+   dict_set_value stores nothing and returns false for a key that is not
+   valid, so check dict_key_is_valid first to tell that apart from an update
+   of an existing key. */
+MG_API bool dict_key_is_valid(Value key);
+MG_API bool dict_get_value(ObjDict *dict, Value key, Value *value);
+MG_API bool dict_set_value(VM *vm, ObjDict *dict, Value key, Value value);
+MG_API bool dict_delete_value(ObjDict *dict, Value key);
 MG_API void dict_adjust_capacity(VM *vm, ObjDict *dict, int capacity);
 MG_API bool dict_delete(ObjDict *dict, ObjString *key);
 

@@ -27,3 +27,9 @@ let scores: &<string, number> = &<
 scores<"low"> = clamp_score(5)
 print(player.name)
 print(scores<"low">)
+
+// A declared field can be set by name or by key.
+player["name"] = "Grace"
+player.score = 20
+print(player["name"])
+print(player.score)

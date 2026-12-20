@@ -19,7 +19,8 @@
  *   statement   -> 'if' expression 'then' block
  *                      ('elseif' expression 'then' block)* ['else' block] 'end'
  *                | 'loop' block 'end'
- *                | 'for' NAME [',' NAME] 'in' expression block 'end'
+ *                | 'while' expression block 'end'
+ *                | 'for' NAME [',' NAME] 'in' expression ['step' expression] block 'end'
  *                | 'return' [expression, ...]
  *                | 'defer' expression
  *                | 'try' block 'catch' NAME block 'end'
@@ -47,6 +48,7 @@
  * literal values are parsed at range precedence, so a value that uses a
  * comparison, '==', '!=', 'and' or 'or' needs parentheses.
  * ======================================================================== */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +66,24 @@ typedef struct {
     /* Start of the token right after a dict lookup's '>' on the same line.
        An error there is most likely a comparison chain like `a < b > c`. */
     const char *after_lookup;
+    /* The source text of the last lexical error, whose token holds only
+       the message. */
+    const char *lex_error_at;
+    int lex_error_length;
+    /* The text being parsed, for indentation. */
+    const char *source;
+    /* The first block closed by an 'end' indented left of the block's own
+       line, which most likely belongs to an outer block. When the file
+       then ends with a block open, this is the block missing its 'end'. */
+    bool has_misaligned;
+    Token misaligned_opener;
+    Token misaligned_end;
+    /* The last 'function' that was followed by '(', which is a call unless
+       an error shows that a function was meant, as in `function(x) return
+       x end`; the text after its ')'; and whether it was reported. */
+    Token function_word;
+    const char *function_body;
+    bool function_reported;
 } ParserState;
 
 static MG_THREAD_LOCAL ParserState ps;
@@ -186,6 +206,7 @@ void ast_free(ASTNode *node) {
         case NODE_IDENTIFIER:
         case NODE_BREAK:
         case NODE_CONTINUE:
+        case NODE_REGISTER:
             break;
 
         case NODE_STRING:
@@ -322,13 +343,30 @@ void ast_free(ASTNode *node) {
             ast_free(node->as.if_stmt.else_branch);
             break;
 
+        case NODE_VALUE_LIST:
+            for (int i = 0; i < node->as.value_list.items.count; i++) {
+                ast_free(node->as.value_list.items.nodes[i]);
+            }
+            node_list_free(&node->as.value_list.items);
+            break;
+
+        case NODE_MULTI_ASSIGN:
+            for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
+                ast_free(node->as.multi_assign.targets.nodes[i]);
+            }
+            node_list_free(&node->as.multi_assign.targets);
+            ast_free(node->as.multi_assign.values);
+            break;
+
         case NODE_LOOP:
+            ast_free(node->as.loop_stmt.condition);
             ast_free(node->as.loop_stmt.body);
             break;
 
         case NODE_FOR_RANGE:
             ast_free(node->as.for_range.start);
             ast_free(node->as.for_range.end);
+            ast_free(node->as.for_range.step);
             ast_free(node->as.for_range.body);
             break;
 
@@ -405,24 +443,56 @@ void ast_free(ASTNode *node) {
 /* ========================================================================
  * Error Reporting
  * ======================================================================== */
-static void error_at(Token *token, const char *message) {
-    if (ps.panic_mode) return;
+/* Starts reporting an error. After the first error of a statement the
+   parser is in panic mode until it finds the next statement, and reports
+   nothing in between, since those errors usually follow from the first. */
+static bool begin_error(void) {
+    if (ps.panic_mode) {
+        mg_diag_detach();
+        return false;
+    }
     ps.panic_mode = true;
-    fprintf(stderr, "[line %d] Error", token->line);
-
-    if (token->type == TOKEN_EOF) {
-        fprintf(stderr, " at end");
-    } else if (token->type != TOKEN_ERROR) {
-        fprintf(stderr, " at '%.*s'", token->length, token->start);
-    }
-
-    fprintf(stderr, ": %s", message);
-    if (ps.after_lookup != NULL && token->start == ps.after_lookup) {
-        fprintf(stderr, " Note: 'x<y>' is a dict lookup; write a comparison "
-                        "chain as 'a < b and b > c'.");
-    }
-    fprintf(stderr, "\n");
     ps.had_error = true;
+    return true;
+}
+
+static void advance_token(void);
+static Token peek_next_token(void);
+static bool skip_bracketed(Scanner *scanner);
+static int line_indent(const char *at);
+static void unparenthesized_key_error(const Token *first);
+
+static bool is_keyword(MgTokenType type) {
+    return type >= TOKEN_AND && type <= TOKEN_WHILE;
+}
+
+/* Where an error about `token` points. The end of the file points just
+   after the last token, on the last line with code. */
+static void token_place(Token *token, const char **at, int *length) {
+    if (token->type == TOKEN_ERROR) {
+        *at = ps.lex_error_at;
+        *length = ps.lex_error_length;
+    } else if (token->type == TOKEN_EOF && ps.previous.start && ps.previous.line > 0 &&
+               ps.previous.type != TOKEN_EOF) {
+        *at = ps.previous.start + ps.previous.length;
+        *length = 1;
+    } else {
+        *at = token->start;
+        *length = token->length;
+    }
+}
+
+static void error_at(Token *token, const char *message) {
+    if (!begin_error()) return;
+    const char *at;
+    int length;
+    token_place(token, &at, &length);
+    mg_diag_error(at, length, token->line, "%s", message);
+    if (token->type == TOKEN_EOF) mg_diag_label("the file ends here");
+    if (ps.after_lookup != NULL && token->start == ps.after_lookup) {
+        mg_diag_hint("'a<b>' reads as a dict lookup. To compare twice, write "
+                     "'a < b and b > c'.");
+    }
 }
 
 static void error(const char *message) {
@@ -431,6 +501,166 @@ static void error(const char *message) {
 
 static void error_current(const char *message) {
     error_at(&ps.current, message);
+}
+
+/* The error for `token`, a word from another language, where Magnesium
+   has `word`. */
+static void wrong_word_error(const Token *token, const char *word) {
+    if (!begin_error()) return;
+    mg_diag_error(token->start, token->length, token->line, "Use '%s', not '%.*s'.", word,
+                  token->length, token->start);
+}
+
+/* A short description of a token for "found ..." labels. */
+static void describe_token(Token *token, char *out, size_t size) {
+    switch (token->type) {
+        case TOKEN_EOF: snprintf(out, size, "the end of the file"); break;
+        case TOKEN_STRING:
+        case TOKEN_INTERP_STRING: snprintf(out, size, "a string"); break;
+        case TOKEN_NUMBER: snprintf(out, size, "the number %.*s", token->length, token->start); break;
+        case TOKEN_IDENTIFIER: snprintf(out, size, "the name '%.*s'", token->length, token->start); break;
+        default:
+            if (is_keyword(token->type)) {
+                snprintf(out, size, "the keyword '%.*s'", token->length, token->start);
+            } else {
+                snprintf(out, size, "'%.*s'", token->length, token->start);
+            }
+            break;
+    }
+}
+
+/* What a token type looks like in "expected ... here" labels, or NULL. */
+static const char *expected_text(MgTokenType type) {
+    switch (type) {
+        case TOKEN_LEFT_PAREN: return "'('";
+        case TOKEN_RIGHT_PAREN: return "')'";
+        case TOKEN_LEFT_BRACE: return "'{'";
+        case TOKEN_RIGHT_BRACE: return "'}'";
+        case TOKEN_RIGHT_BRACKET: return "']'";
+        case TOKEN_COMMA: return "','";
+        case TOKEN_COLON: return "':'";
+        case TOKEN_EQUAL: return "'='";
+        case TOKEN_GREATER: return "'>'";
+        case TOKEN_LESS: return "'<'";
+        case TOKEN_IDENTIFIER: return "a name";
+        case TOKEN_STRING: return "a string";
+        case TOKEN_NUMBER: return "a number";
+        case TOKEN_THEN: return "'then'";
+        case TOKEN_END: return "'end'";
+        case TOKEN_IN: return "'in'";
+        case TOKEN_CATCH: return "'catch'";
+        default: return NULL;
+    }
+}
+
+/* The error for a missing `type`: at the token found instead, or just
+   after the previous token when the next one starts a new line, since the
+   missing text most likely belongs at the end of that line. `hint` may be
+   NULL; a hint about what was found instead takes its place. */
+static void error_expected_hint(MgTokenType type, const char *message, const char *hint) {
+    Token *found = &ps.current;
+    if (ps.function_word.start && found->start == ps.function_body && !ps.function_reported) {
+        wrong_word_error(&ps.function_word, "fn");
+        ps.function_reported = true;
+        return;
+    }
+    /* A keyword followed by what follows a name, as in `let while = 1`,
+       was meant as a name. Otherwise, as in `fn f( return 1 end`, something
+       before it is missing and the usual error says what. */
+    MgTokenType after = TOKEN_EOF;
+    if (type == TOKEN_IDENTIFIER && is_keyword(found->type)) after = peek_next_token().type;
+    if (type == TOKEN_IDENTIFIER && is_keyword(found->type) &&
+        (after == TOKEN_EQUAL || after == TOKEN_COMMA || after == TOKEN_COLON ||
+         after == TOKEN_RIGHT_PAREN || after == TOKEN_LEFT_PAREN || after == TOKEN_DOT ||
+         after == TOKEN_IN)) {
+        if (!begin_error()) return;
+        mg_diag_error(found->start, found->length, found->line,
+                      "'%.*s' is a keyword, so it cannot be a name.", found->length,
+                      found->start);
+        mg_diag_label("keyword");
+        mg_diag_hint("Use another name, such as '%.*s_value'.", found->length, found->start);
+        /* Read on with the keyword as the name, so it does not also start
+           a statement of its own. */
+        advance_token();
+        ps.panic_mode = false;
+        return;
+    }
+    const char *what = expected_text(type);
+    bool after_previous = found->type == TOKEN_EOF ||
+                          (ps.previous.start && ps.previous.line > 0 &&
+                           found->line > ps.previous.line &&
+                           ps.previous.type != TOKEN_ERROR);
+    if (found->type == TOKEN_ERROR) after_previous = false;
+    if (after_previous && ps.previous.start && ps.previous.line > 0) {
+        if (!begin_error()) return;
+        mg_diag_error(ps.previous.start + ps.previous.length, 1, ps.previous.line, "%s",
+                      message);
+        if (what) mg_diag_label("expected %s here", what);
+    } else {
+        if (!begin_error()) return;
+        const char *at;
+        int length;
+        token_place(found, &at, &length);
+        mg_diag_error(at, length, found->line, "%s", message);
+        char text[96];
+        describe_token(found, text, sizeof(text));
+        mg_diag_label("found %s", text);
+    }
+    if (found->type == TOKEN_EQUAL && type != TOKEN_EQUAL) {
+        mg_diag_hint("To compare two values, use '=='.");
+    } else if (ps.after_lookup != NULL && found->start == ps.after_lookup) {
+        mg_diag_hint("'a<b>' reads as a dict lookup. To compare twice, write "
+                     "'a < b and b > c'.");
+    } else if (hint) {
+        mg_diag_hint("%s", hint);
+    }
+}
+
+static void error_expected(MgTokenType type, const char *message) {
+    error_expected_hint(type, message, NULL);
+}
+
+/* A lexical error, at the text the scanner could not read. */
+static void lexical_error(const char *message) {
+    if (!begin_error()) return;
+    const char *at = ps.lex_error_at;
+    char c = at ? at[0] : '\0';
+    if (strcmp(message, "Unexpected character.") == 0) {
+        unsigned char byte = (unsigned char)c;
+        if (byte >= 0x21 && byte < 0x7f) {
+            mg_diag_error(at, 1, ps.current.line, "Unexpected character '%c'.", c);
+        } else {
+            mg_diag_error(at, 1, ps.current.line, "Unexpected byte 0x%02X.", byte);
+            mg_diag_hint("Outside strings and comments, Magnesium uses only ASCII.");
+        }
+        mg_diag_label("not valid here");
+        switch (c) {
+            case '#': mg_diag_hint("Comments start with //."); break;
+            case '\'': mg_diag_hint("Strings use double quotes, as in \"text\"."); break;
+            case '|': mg_diag_hint("Use 'or', or bit.bor(a, b) for a bitwise or."); break;
+            case '^': mg_diag_hint("Use math.pow(a, b) for a power, or bit.bxor(a, b) for a "
+                                   "bitwise xor."); break;
+            case '~': mg_diag_hint("Use bit.bnot(a) for a bitwise not."); break;
+            case '$': mg_diag_hint("To put a value in a string, write _\"total: {x}\"."); break;
+            case '`': mg_diag_hint("Strings use double quotes. To put a value in one, write "
+                                   "_\"total: {x}\"."); break;
+            default: break;
+        }
+        return;
+    }
+    mg_diag_error(at, ps.lex_error_length, ps.current.line, "%s", message);
+    if (strcmp(message, "This string is never closed.") == 0) {
+        mg_diag_label("no closing '\"'");
+        mg_diag_hint("End it with '\"'. Inside a string, write a quote as \\\".");
+    } else if (strcmp(message, "Expected hex digits after '0x'.") == 0) {
+        mg_diag_hint("For example: 0xFF.");
+    } else if (strcmp(message, "A '_' in a number must stand between two digits.") == 0) {
+        mg_diag_hint("For example: 1_000_000.");
+    } else if (strcmp(message, "Expected digits after the 'e' in a number.") == 0) {
+        mg_diag_hint("For example: 1e6 or 2.5e-3.");
+    } else if (strcmp(message, "A number cannot be followed by a letter.") == 0) {
+        mg_diag_hint("Put a space or an operator between them.");
+    }
 }
 
 /* ========================================================================
@@ -442,7 +672,10 @@ static void advance_token(void) {
     for (;;) {
         ps.current = scan_token(&ps.scanner);
         if (ps.current.type != TOKEN_ERROR) break;
-        error_current(ps.current.start);
+        ps.lex_error_at = ps.scanner.start;
+        ps.lex_error_length = (int)(ps.scanner.current - ps.scanner.start);
+        if (ps.lex_error_length < 1) ps.lex_error_length = 1;
+        lexical_error(ps.current.start);
     }
 }
 
@@ -461,10 +694,141 @@ static void consume(MgTokenType type, const char *message) {
         advance_token();
         return;
     }
-    error_current(message);
+    error_expected(type, message);
 }
 
-/* Synchronize after an error -- skip tokens until we find a statement boundary */
+/* consume, with a hint on how to fix it. */
+static void consume_hint(MgTokenType type, const char *message, const char *hint) {
+    if (ps.current.type == type) {
+        advance_token();
+        return;
+    }
+    error_expected_hint(type, message, hint);
+}
+
+/* Consumes the bracket that closes `opener`, or reports it missing and
+   points back at where `opener` opened `what` ("the array", ...). */
+static void consume_closing(MgTokenType type, Token *opener, const char *message,
+                            const char *what) {
+    if (ps.current.type == type) {
+        advance_token();
+        return;
+    }
+    if (ps.panic_mode) {
+        mg_diag_detach();
+        return;
+    }
+    error_expected(type, message);
+    if (ps.function_reported && ps.current.start == ps.function_body) return;
+    if (opener && opener->start && opener->type != TOKEN_EOF) {
+        mg_diag_related(opener->start, opener->length, opener->line, "%s starts here", what);
+    }
+}
+
+/* The indentation of the line that holds `at`: its leading spaces and
+   tabs, a tab counting as four. */
+static int line_indent(const char *at) {
+    if (!at || !ps.source || at < ps.source) return -1;
+    const char *start = at;
+    while (start > ps.source && start[-1] != '\n') start--;
+    int indent = 0;
+    for (const char *p = start; p < at && (*p == ' ' || *p == '\t'); p++) {
+        indent += *p == '\t' ? 4 : 1;
+    }
+    return indent;
+}
+
+/* What each opener's block is called in errors. */
+static const char *block_name(MgTokenType type) {
+    switch (type) {
+        case TOKEN_IF: return "'if' block";
+        case TOKEN_FOR: return "'for' loop";
+        case TOKEN_WHILE: return "'while' loop";
+        case TOKEN_LOOP: return "'loop'";
+        case TOKEN_TRY: return "'try' block";
+        case TOKEN_STRUCT: return "struct";
+        default: return "function";
+    }
+}
+
+/* Consumes the 'end' of the block that `opener` ('if', 'fn', ...) began.
+   At the end of the file the error points at the opener, which is the
+   block that was left open, or at a block an 'end' indented like an outer
+   block closed instead. */
+static void consume_end(Token *opener, const char *what) {
+    if (ps.current.type == TOKEN_END) {
+        if (!ps.has_misaligned && opener && opener->start) {
+            int opener_indent = line_indent(opener->start);
+            int end_indent = line_indent(ps.current.start);
+            if (end_indent >= 0 && end_indent < opener_indent &&
+                ps.current.line > opener->line) {
+                ps.has_misaligned = true;
+                ps.misaligned_opener = *opener;
+                ps.misaligned_end = ps.current;
+            }
+        }
+        advance_token();
+        return;
+    }
+    if (ps.panic_mode) {
+        mg_diag_detach();
+        return;
+    }
+    if (ps.current.type == TOKEN_EOF && ps.has_misaligned) {
+        if (!begin_error()) return;
+        Token *open = &ps.misaligned_opener;
+        const char *name = block_name(open->type);
+        mg_diag_error(open->start, open->length, open->line, "This %s has no 'end'.", name);
+        mg_diag_label("never closed");
+        mg_diag_related(ps.misaligned_end.start, ps.misaligned_end.length,
+                        ps.misaligned_end.line, "this 'end' is indented like the outer block");
+        mg_diag_hint("Add 'end' after the last line of the %s.", name);
+        return;
+    }
+    if (ps.current.type == TOKEN_EOF && opener && opener->start) {
+        if (!begin_error()) return;
+        mg_diag_error(opener->start, opener->length, opener->line, "This %s has no 'end'.",
+                      what);
+        mg_diag_label("never closed");
+        mg_diag_hint("Add 'end' after the last line of the %s.", what);
+        return;
+    }
+    char message[160];
+    snprintf(message, sizeof(message), "Expected 'end' to close the %s from line %d.", what,
+             opener ? opener->line : ps.previous.line);
+    error_expected(TOKEN_END, message);
+    if (opener && opener->start) {
+        mg_diag_related(opener->start, opener->length, opener->line, "the %s starts here", what);
+    }
+}
+
+/* Records the source text that errors about `node` point at. */
+static ASTNode *place_at(ASTNode *node, const Token *token) {
+    node->start = token->start;
+    node->length = token->length;
+    return node;
+}
+
+static ASTNode *place_like(ASTNode *node, const ASTNode *from) {
+    if (from) {
+        node->start = from->start;
+        node->length = from->length;
+    }
+    return node;
+}
+
+/* Marks from `open` through the token just consumed, when both are on one
+   line, as for `[i]` or `<key>`. */
+static ASTNode *place_span(ASTNode *node, const Token *open) {
+    node->start = open->start;
+    node->length = open->length;
+    if (ps.previous.line == open->line && ps.previous.start >= open->start) {
+        node->length = (int)(ps.previous.start + ps.previous.length - open->start);
+    }
+    return node;
+}
+
+/* After an error, skips tokens up to the next statement boundary. */
 static void synchronize(void) {
     ps.panic_mode = false;
 
@@ -479,6 +843,7 @@ static void synchronize(void) {
             case TOKEN_IF:
             case TOKEN_FOR:
             case TOKEN_LOOP:
+            case TOKEN_WHILE:
             case TOKEN_RETURN:
             case TOKEN_DEFER:
             case TOKEN_IMPORT:
@@ -558,13 +923,17 @@ static char *decode_string_body(const char *body, int length, bool interpolated,
                 char message[96];
                 unsigned char byte = (unsigned char)escape;
                 if (byte >= 0x20 && byte < 0x7f) {
-                    snprintf(message, sizeof(message),
-                             "Unknown escape sequence '\\%c' in string.", escape);
+                    snprintf(message, sizeof(message), "Unknown escape '\\%c'.", escape);
                 } else {
-                    snprintf(message, sizeof(message),
-                             "Unknown escape sequence '\\' followed by byte 0x%02X in string.", byte);
+                    snprintf(message, sizeof(message), "Unknown escape: '\\' and byte 0x%02X.",
+                             byte);
                 }
-                error_at(token, message);
+                if (begin_error()) {
+                    mg_diag_error(body + i - 1, 2, token->line, "%s", message);
+                    mg_diag_label("unknown escape");
+                    mg_diag_hint("Write \\\\ for a backslash. The escapes are \\n, \\t, \\r, "
+                                 "\\0, \\\\ and \\\"%s.", interpolated ? ", and \\{ and \\}" : "");
+                }
                 out[n++] = escape;
                 break;
             }
@@ -590,34 +959,36 @@ static MgTypeRef *parse_shape_or_dict_type(void) {
             MgTypeRef *shape = type_ref_alloc(MG_TYPE_SHAPE, ps.current.line);
             if (!check(TOKEN_GREATER)) {
                 do {
-                    consume(TOKEN_IDENTIFIER, "Expected field name in data shape type.");
+                    if (check(TOKEN_GREATER)) break;  /* a trailing comma */
+                    consume(TOKEN_IDENTIFIER, "Expected a field name in the data shape.");
                     Token field_name = ps.previous;
-                    consume(TOKEN_COLON, "Expected ':' after data shape field name.");
+                    consume(TOKEN_COLON, "Expected ':' after the field name.");
                     MgTypeRef *field_type = parse_type_ref();
                     type_field_list_write(shape, field_name, field_type);
                     if (check(TOKEN_GREATER)) break;
                 } while (match_token(TOKEN_COMMA));
             }
-            consume(TOKEN_GREATER, "Expected '>' after data shape type.");
+            consume(TOKEN_GREATER, "Expected '>' to close the data shape.");
             return shape;
         }
     }
 
     MgTypeRef *dict = type_ref_alloc(MG_TYPE_DICT, line);
     dict->as.dict.key = parse_type_ref();
-    consume(TOKEN_COMMA, "Expected ',' between dict key and value types.");
+    consume(TOKEN_COMMA, "Expected ',' between the key and value types.");
     dict->as.dict.value = parse_type_ref();
-    consume(TOKEN_GREATER, "Expected '>' after dict type.");
+    consume(TOKEN_GREATER, "Expected '>' to close the dict type.");
     return dict;
 }
 
 static MgTypeRef *parse_function_type(void) {
     MgTypeRef *type = type_ref_alloc(MG_TYPE_FUNCTION, ps.previous.line);
-    consume(TOKEN_LEFT_PAREN, "Expected '(' after 'fn' in function type.");
+    consume(TOKEN_LEFT_PAREN, "Expected '(' after 'fn'.");
 
     int capacity = 0;
     if (!check(TOKEN_RIGHT_PAREN)) {
         do {
+            if (check(TOKEN_RIGHT_PAREN)) break;  /* a trailing comma */
             if (type->as.function.param_count >= capacity) {
                 capacity = capacity < 4 ? 4 : capacity * 2;
                 type->as.function.params = (MgTypeRef **)mg_xrealloc(
@@ -627,7 +998,7 @@ static MgTypeRef *parse_function_type(void) {
         } while (match_token(TOKEN_COMMA));
     }
 
-    consume(TOKEN_RIGHT_PAREN, "Expected ')' after function type parameters.");
+    consume(TOKEN_RIGHT_PAREN, "Expected ')' after the parameter types.");
     if (match_token(TOKEN_COLON)) {
         type->as.function.return_type = parse_type_ref();
     } else {
@@ -643,12 +1014,12 @@ static MgTypeRef *parse_type_ref(void) {
     if (match_token(TOKEN_LEFT_BRACKET)) {
         MgTypeRef *type = type_ref_alloc(MG_TYPE_ARRAY, ps.previous.line);
         type->as.array.element = parse_type_ref();
-        consume(TOKEN_RIGHT_BRACKET, "Expected ']' after array element type.");
+        consume(TOKEN_RIGHT_BRACKET, "Expected ']' after the element type.");
         return type;
     }
 
     if (match_token(TOKEN_AMPERSAND)) {
-        consume(TOKEN_LESS, "Expected '<' after '&' in dict or data shape type.");
+        consume(TOKEN_LESS, "Expected '<' after '&'.");
         return parse_shape_or_dict_type();
     }
 
@@ -671,22 +1042,53 @@ static MgTypeRef *parse_type_ref(void) {
 /* --- Primary expressions --- */
 
 static ASTNode *parse_number(void) {
-    ASTNode *node = ast_alloc(NODE_NUMBER, ps.previous.line);
-    node->as.number.value = mg_decimal_to_double(ps.previous.start, (size_t)ps.previous.length);
+    Token token = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_NUMBER, token.line), &token);
+    if (token.length > 2 && token.start[0] == '0' &&
+        (token.start[1] == 'x' || token.start[1] == 'X')) {
+        /* Numbers are doubles, which hold whole numbers exactly up to 2^53. */
+        const uint64_t exact_limit = (uint64_t)1 << 53;
+        uint64_t value = 0;
+        bool too_large = false;
+        for (int i = 2; i < token.length; i++) {
+            char c = token.start[i];
+            if (c == '_') continue;
+            int digit = c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
+            if (value > (exact_limit - (uint64_t)digit) / 16) {
+                too_large = true;
+                break;
+            }
+            value = value * 16 + (uint64_t)digit;
+        }
+        if (too_large) {
+            error("This hex number is too large.");
+            mg_diag_hint("The limit is 0x20_0000_0000_0000 (2^53). Past it, whole numbers are "
+                         "not exact.");
+        }
+        node->as.number.value = (double)value;
+        return node;
+    }
+    double value = mg_decimal_to_double(token.start, (size_t)token.length);
+    if (isinf(value)) {
+        error("This number is too large.");
+        mg_diag_hint("The largest number is about 1.8e308.");
+    }
+    node->as.number.value = value;
     return node;
 }
 
 static ASTNode *parse_string_node(void) {
     Token token = ps.previous;
-    ASTNode *node = ast_alloc(NODE_STRING, token.line);
+    ASTNode *node = place_at(ast_alloc(NODE_STRING, token.line), &token);
     node->as.string.value = decode_string_body(token.start + 1, token.length - 2, false,
                                                &token, &node->as.string.length);
     return node;
 }
 
-static ASTNode *append_interp_part(ASTNode *result, ASTNode *part, int line) {
+static ASTNode *append_interp_part(ASTNode *result, ASTNode *part, int line,
+                                   const Token *string) {
     if (!result) return part;
-    ASTNode *cat = ast_alloc(NODE_BINARY, line);
+    ASTNode *cat = place_at(ast_alloc(NODE_BINARY, line), string);
     cat->as.binary.op = TOKEN_PLUS;
     cat->as.binary.left = result;
     cat->as.binary.right = part;
@@ -719,10 +1121,10 @@ static ASTNode *parse_interp_string(void) {
 
         /* Emit literal segment if non-empty */
         if (pos > seg_start) {
-            ASTNode *lit = ast_alloc(NODE_STRING, line);
+            ASTNode *lit = place_at(ast_alloc(NODE_STRING, line), &token);
             lit->as.string.value = decode_string_body(src + seg_start, pos - seg_start, true,
                                                       &token, &lit->as.string.length);
-            result = append_interp_part(result, lit, line);
+            result = append_interp_part(result, lit, line, &token);
         }
 
         if (pos >= total_len) break;
@@ -775,22 +1177,22 @@ static ASTNode *parse_interp_string(void) {
             if (interpolation_error) ps.had_error = true;
 
             /* Wrap in __builtin_tostring() call */
-            ASTNode *tostr_id = ast_alloc(NODE_IDENTIFIER, line);
+            ASTNode *tostr_id = place_like(ast_alloc(NODE_IDENTIFIER, line), expr);
             Token ts_tok = {TOKEN_IDENTIFIER, "__builtin_tostring", 18, line};
             tostr_id->as.identifier.name = ts_tok;
             tostr_id->as.identifier.is_global = false;
 
-            ASTNode *call = ast_alloc(NODE_CALL, line);
+            ASTNode *call = place_like(ast_alloc(NODE_CALL, line), expr);
             call->as.call.callee = tostr_id;
             node_list_init(&call->as.call.args);
             node_list_write(&call->as.call.args, expr);
 
-            result = append_interp_part(result, call, line);
+            result = append_interp_part(result, call, line, &token);
         }
     }
 
     if (!result) {
-        result = ast_alloc(NODE_STRING, line);
+        result = place_at(ast_alloc(NODE_STRING, line), &token);
         result->as.string.value = (char *)mg_xmalloc(1);
         result->as.string.value[0] = '\0';
         result->as.string.length = 0;
@@ -800,60 +1202,67 @@ static ASTNode *parse_interp_string(void) {
 }
 
 static ASTNode *parse_bool(bool value) {
-    ASTNode *node = ast_alloc(NODE_BOOL, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_BOOL, ps.previous.line), &ps.previous);
     node->as.boolean.value = value;
     return node;
 }
 
 static ASTNode *parse_null(void) {
-    return ast_alloc(NODE_NULL, ps.previous.line);
+    return place_at(ast_alloc(NODE_NULL, ps.previous.line), &ps.previous);
 }
 
 static ASTNode *parse_identifier_node(void) {
-    ASTNode *node = ast_alloc(NODE_IDENTIFIER, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_IDENTIFIER, ps.previous.line), &ps.previous);
     node->as.identifier.name = ps.previous;
     node->as.identifier.is_global = false;
     return node;
 }
 
 static ASTNode *parse_global_identifier(void) {
-    consume(TOKEN_IDENTIFIER, "Expected identifier after '@'.");
-    ASTNode *node = ast_alloc(NODE_IDENTIFIER, ps.previous.line);
+    consume(TOKEN_IDENTIFIER, "Expected a name after '@'.");
+    ASTNode *node = place_at(ast_alloc(NODE_IDENTIFIER, ps.previous.line), &ps.previous);
     node->as.identifier.name = ps.previous;
     node->as.identifier.is_global = true;
     return node;
 }
 
 static ASTNode *parse_grouping(void) {
+    Token open = ps.previous;
     ASTNode *expr = parse_expression();
-    consume(TOKEN_RIGHT_PAREN, "Expected ')' after expression.");
+    consume_closing(TOKEN_RIGHT_PAREN, &open, "Expected ')' to close the parenthesis.",
+                    "the parenthesis");
     return expr;
 }
 
 static ASTNode *parse_array_literal(void) {
-    ASTNode *node = ast_alloc(NODE_ARRAY_LITERAL, ps.previous.line);
+    Token open = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_ARRAY_LITERAL, ps.previous.line), &open);
     node_list_init(&node->as.array_literal.items);
 
     if (!check(TOKEN_RIGHT_BRACKET)) {
         do {
+            if (check(TOKEN_RIGHT_BRACKET)) break;  /* a trailing comma */
             node_list_write(&node->as.array_literal.items, parse_expression());
         } while (match_token(TOKEN_COMMA));
     }
 
-    consume(TOKEN_RIGHT_BRACKET, "Expected ']' after array elements.");
+    consume_closing(TOKEN_RIGHT_BRACKET, &open, "Expected ']' to close the array.",
+                    "the array");
     return node;
 }
 
-static ASTNode *parse_dict_literal(void) {
-    ASTNode *node = ast_alloc(NODE_DICT_LITERAL, ps.previous.line);
+static ASTNode *parse_dict_literal(Token *open) {
+    ASTNode *node = place_at(ast_alloc(NODE_DICT_LITERAL, ps.previous.line), open);
+    node->length = (int)(ps.previous.start + ps.previous.length - open->start);
     kv_list_init(&node->as.dict_literal.entries);
 
     if (!check(TOKEN_GREATER)) {
         do {
+            if (check(TOKEN_GREATER)) break;  /* a trailing comma */
             ASTNode *key;
             if (check(TOKEN_IDENTIFIER)) {
                 advance_token();
-                key = ast_alloc(NODE_STRING, ps.previous.line);
+                key = place_at(ast_alloc(NODE_STRING, ps.previous.line), &ps.previous);
                 key->as.string.value = (char *)mg_xmalloc(ps.previous.length + 1);
                 memcpy(key->as.string.value, ps.previous.start, ps.previous.length);
                 key->as.string.value[ps.previous.length] = '\0';
@@ -861,12 +1270,26 @@ static ASTNode *parse_dict_literal(void) {
             } else if (check(TOKEN_STRING)) {
                 advance_token();
                 key = parse_string_node();
+            } else if (check(TOKEN_NUMBER)) {
+                advance_token();
+                key = parse_number();
+            } else if (check(TOKEN_MINUS)) {
+                advance_token();
+                consume(TOKEN_NUMBER, "Expected a number after '-' in a dict key.");
+                Token minus_place = ps.previous;
+                key = place_at(parse_number(), &minus_place);
+                key->as.number.value = -key->as.number.value;
+            } else if (check(TOKEN_TRUE) || check(TOKEN_FALSE)) {
+                advance_token();
+                key = parse_bool(ps.previous.type == TOKEN_TRUE);
             } else {
-                error_current("Expected key in dictionary literal.");
+                error_current("Expected a key in the dict literal: a name, a string, a number, "
+                              "true or false. Set any other key with d[key] = value.");
                 key = ast_alloc(NODE_NULL, ps.current.line);
             }
 
-            consume(TOKEN_EQUAL, "Expected '=' after dictionary key.");
+            consume_hint(TOKEN_EQUAL, "Expected '=' after the key.",
+                 "A dict entry is written as 'name = value'.");
             ASTNode *value = parse_precedence(6); /* PREC_RANGE, so the closing '>' is not read as greater-than */
             kv_list_write(&node->as.dict_literal.entries, key, value);
 
@@ -874,12 +1297,74 @@ static ASTNode *parse_dict_literal(void) {
         } while (match_token(TOKEN_COMMA));
     }
 
-    consume(TOKEN_GREATER, "Expected '>' after dictionary entries.");
+    consume_closing(TOKEN_GREATER, open, "Expected '>' to close the dict.", "the dict");
     return node;
 }
 
 static ASTNode *parse_fn_literal(void);
 static ASTNode *parse_try_expression(void);
+
+/* The error for a token that cannot start an expression, saying what it
+   most likely means. */
+static void expected_expression_error(void) {
+    Token *found = &ps.current;
+    if (found->type == TOKEN_END && ps.function_word.start &&
+        (found->line == ps.function_word.line ||
+         line_indent(found->start) == line_indent(ps.function_word.start))) {
+        /* This 'end' closes a function written with 'function'. */
+        if (ps.function_reported) {
+            ps.panic_mode = true;
+            mg_diag_detach();
+        } else {
+            wrong_word_error(&ps.function_word, "fn");
+        }
+        ps.function_word.start = NULL;
+        return;
+    }
+    const char *message = "Expected an expression.";
+    const char *hint = NULL;
+    switch (found->type) {
+        case TOKEN_END:
+            message = "This 'end' does not close anything.";
+            hint = "Remove it, or check that the block it should close starts with 'if', "
+                   "'fn', 'for', 'while', 'loop', 'try' or 'struct'.";
+            break;
+        case TOKEN_ELSE:
+        case TOKEN_ELSEIF:
+            message = found->type == TOKEN_ELSE ? "This 'else' has no 'if' before it."
+                                                : "This 'elseif' has no 'if' before it.";
+            hint = "An 'if' ends at its 'end', so put 'elseif' and 'else' before that 'end'.";
+            break;
+        case TOKEN_CATCH:
+            message = "This 'catch' has no 'try' before it.";
+            break;
+        case TOKEN_THEN:
+            message = "This 'then' has no 'if' before it.";
+            break;
+        case TOKEN_PLUS:
+            if (ps.previous.type == TOKEN_PLUS) {
+                message = "Magnesium has no '++' operator.";
+                hint = "Write x += 1.";
+            }
+            break;
+        case TOKEN_EOF:
+            message = "Expected an expression, but the file ends here.";
+            break;
+        default:
+            break;
+    }
+    if (!begin_error()) return;
+    const char *at;
+    int length;
+    token_place(found, &at, &length);
+    mg_diag_error(at, length, found->line, "%s", message);
+    if (found->type != TOKEN_EOF) {
+        char text[96];
+        describe_token(found, text, sizeof(text));
+        mg_diag_label("found %s", text);
+    }
+    if (hint) mg_diag_hint("%s", hint);
+}
 
 /* Primary */
 static ASTNode *parse_primary(void) {
@@ -894,27 +1379,38 @@ static ASTNode *parse_primary(void) {
         if (check(TOKEN_LEFT_BRACE)) {
             Token name = ps.previous;
             advance_token(); /* consume '{' */
-            ASTNode *node = ast_alloc(NODE_STRUCT_LITERAL, name.line);
+            Token open = ps.previous;
+            ASTNode *node = place_at(ast_alloc(NODE_STRUCT_LITERAL, name.line), &name);
             node->as.struct_literal.name = name;
             kv_list_init(&node->as.struct_literal.fields);
 
             if (!check(TOKEN_RIGHT_BRACE)) {
                 do {
-                    consume(TOKEN_IDENTIFIER, "Expected field name.");
-                    ASTNode *key = ast_alloc(NODE_STRING, ps.previous.line);
+                    if (check(TOKEN_RIGHT_BRACE)) break;  /* a trailing comma */
+                    consume(TOKEN_IDENTIFIER, "Expected a field name.");
+                    ASTNode *key = place_at(ast_alloc(NODE_STRING, ps.previous.line), &ps.previous);
                     key->as.string.value = (char *)mg_xmalloc(ps.previous.length + 1);
                     memcpy(key->as.string.value, ps.previous.start, ps.previous.length);
                     key->as.string.value[ps.previous.length] = '\0';
                     key->as.string.length = ps.previous.length;
 
-                    consume(TOKEN_EQUAL, "Expected '=' after field name.");
+                    consume_hint(TOKEN_EQUAL, "Expected '=' after the field name.",
+                                 "Set each field as in 'Point { x = 1 }'.");
                     ASTNode *value = parse_expression();
                     kv_list_write(&node->as.struct_literal.fields, key, value);
                 } while (match_token(TOKEN_COMMA));
             }
 
-            consume(TOKEN_RIGHT_BRACE, "Expected '}' after struct fields.");
+            consume_closing(TOKEN_RIGHT_BRACE, &open, "Expected '}' to close the struct value.",
+                            "the struct value");
             return node;
+        }
+        if (check(TOKEN_LEFT_PAREN) && token_matches(&ps.previous, "function")) {
+            Scanner lookahead = ps.scanner;
+            ps.function_word = ps.previous;
+            ps.function_body =
+                skip_bracketed(&lookahead) ? scan_token(&lookahead).start : NULL;
+            ps.function_reported = false;
         }
         return parse_identifier_node();
     }
@@ -922,15 +1418,16 @@ static ASTNode *parse_primary(void) {
     if (match_token(TOKEN_LEFT_PAREN)) return parse_grouping();
     if (match_token(TOKEN_LEFT_BRACKET)) return parse_array_literal();
     if (match_token(TOKEN_AMPERSAND)) {
-        consume(TOKEN_LESS, "Expected '<' after '&' for dict literal.");
-        return parse_dict_literal();
+        Token open = ps.previous;
+        consume_hint(TOKEN_LESS, "Expected '<' after '&'.", "A dict is written as &< a = 1 >.");
+        return parse_dict_literal(&open);
     }
     if (match_token(TOKEN_FN)) return parse_fn_literal();
     if (match_token(TOKEN_TRY)) return parse_try_expression();
 
-    error_current("Expected expression.");
+    expected_expression_error();
     advance_token();
-    return ast_alloc(NODE_NULL, ps.previous.line);
+    return place_at(ast_alloc(NODE_NULL, ps.previous.line), &ps.previous);
 }
 
 /* Postfix: calls, indexing, dict lookups, field access and '?'.
@@ -1109,6 +1606,7 @@ static bool unparenthesized_lookup_key(Scanner scanner, Token after_operand, int
             case TOKEN_IF:
             case TOKEN_FOR:
             case TOKEN_LOOP:
+            case TOKEN_WHILE:
             case TOKEN_BREAK:
             case TOKEN_CONTINUE:
             case TOKEN_DEFER:
@@ -1141,47 +1639,72 @@ static ASTNode *parse_postfix(ASTNode *left) {
     LessKind less_kind = LESS_IS_COMPARISON;
     for (;;) {
         if (match_token(TOKEN_LEFT_PAREN)) {
+            Token open = ps.previous;
             ASTNode *node = ast_alloc(NODE_CALL, ps.previous.line);
+            place_like(node, left);
+            if (!node->start) place_at(node, &open);
             node->as.call.callee = left;
             node_list_init(&node->as.call.args);
 
             if (!check(TOKEN_RIGHT_PAREN)) {
                 do {
+                    if (check(TOKEN_RIGHT_PAREN)) break;  /* a trailing comma */
                     node_list_write(&node->as.call.args, parse_expression());
                 } while (match_token(TOKEN_COMMA));
             }
 
-            consume(TOKEN_RIGHT_PAREN, "Expected ')' after arguments.");
+            consume_closing(TOKEN_RIGHT_PAREN, &open,
+                            "Expected ')' to close the call.", "the call");
             left = node;
         } else if (match_token(TOKEN_LEFT_BRACKET)) {
+            Token open = ps.previous;
             ASTNode *node = ast_alloc(NODE_INDEX, ps.previous.line);
             node->as.index_expr.object = left;
             node->as.index_expr.index = parse_expression();
-            consume(TOKEN_RIGHT_BRACKET, "Expected ']' after index.");
+            consume_closing(TOKEN_RIGHT_BRACKET, &open, "Expected ']' to close the index.",
+                            "the index");
+            place_span(node, &open);
             left = node;
         } else if (check(TOKEN_LESS) &&
                    (less_kind = classify_less()) != LESS_IS_COMPARISON) {
-            if (less_kind == LESS_IS_UNPARENTHESIZED_LOOKUP) {
-                error_current("Dict lookup keys that are expressions must be "
-                              "wrapped in parentheses, e.g. d<(a + b)>.");
-            }
             advance_token(); /* consume '<' */
+            Token open = ps.previous;
+            Token key_first = ps.current;
             ASTNode *node = ast_alloc(NODE_INDEX, ps.previous.line);
             node->as.index_expr.object = left;
             node->as.index_expr.index = less_kind == LESS_IS_LOOKUP
                 ? parse_unary()
                 : parse_precedence(6); /* PREC_RANGE, to recover from the error */
-            consume(TOKEN_GREATER, "Expected '>' after dict key.");
+            if (less_kind == LESS_IS_UNPARENTHESIZED_LOOKUP) unparenthesized_key_error(&key_first);
+            consume_closing(TOKEN_GREATER, &open, "Expected '>' to close the dict lookup.",
+                            "the lookup");
+            place_span(node, &open);
             ps.after_lookup = ps.current.line == ps.previous.line ? ps.current.start : NULL;
             left = node;
         } else if (match_token(TOKEN_DOT)) {
-            consume(TOKEN_IDENTIFIER, "Expected field name after '.'.");
-            ASTNode *node = ast_alloc(NODE_FIELD_GET, ps.previous.line);
+            consume(TOKEN_IDENTIFIER, "Expected a field name after '.'.");
+            ASTNode *node = place_at(ast_alloc(NODE_FIELD_GET, ps.previous.line), &ps.previous);
             node->as.field_get.object = left;
             node->as.field_get.name = ps.previous;
             left = node;
         } else if (match_token(TOKEN_QUESTION)) {
-            ASTNode *node = ast_alloc(NODE_TRY, ps.previous.line);
+            if (left->type == NODE_FIELD_GET) {
+                /* d.name? is d["name"]?: a lookup that fails with a KeyError,
+                   or a FieldError on a struct. */
+                Token name = left->as.field_get.name;
+                ASTNode *key = place_at(ast_alloc(NODE_STRING, name.line), &name);
+                key->as.string.value = (char *)mg_xmalloc((size_t)name.length + 1);
+                memcpy(key->as.string.value, name.start, (size_t)name.length);
+                key->as.string.value[name.length] = '\0';
+                key->as.string.length = name.length;
+                ASTNode *index = place_like(ast_alloc(NODE_INDEX, left->line), left);
+                index->as.index_expr.object = left->as.field_get.object;
+                index->as.index_expr.index = key;
+                index->as.index_expr.field_syntax = true;
+                free(left);
+                left = index;
+            }
+            ASTNode *node = place_at(ast_alloc(NODE_TRY, ps.previous.line), &ps.previous);
             node->as.try_expr.expr = left;
             left = node;
         } else {
@@ -1197,8 +1720,9 @@ static ASTNode *parse_unary(void) {
         MgTokenType op = ps.previous.type;
         if (op == TOKEN_NOT) op = TOKEN_BANG; /* normalize not to ! */
         int line = ps.previous.line;
+        Token op_token = ps.previous;
         ASTNode *operand = parse_unary();
-        ASTNode *node = ast_alloc(NODE_UNARY, line);
+        ASTNode *node = place_at(ast_alloc(NODE_UNARY, line), &op_token);
         node->as.unary.op = op;
         node->as.unary.operand = operand;
         return node;
@@ -1252,17 +1776,18 @@ static ASTNode *parse_precedence(int min_prec) {
         advance_token();
         MgTokenType op = ps.previous.type;
         int line = ps.previous.line;
+        Token op_token = ps.previous;
 
         if (op == TOKEN_AND || op == TOKEN_OR) {
             ASTNode *right = parse_precedence(get_infix_precedence(op) + 1);
-            ASTNode *node = ast_alloc(NODE_LOGICAL, line);
+            ASTNode *node = place_at(ast_alloc(NODE_LOGICAL, line), &op_token);
             node->as.logical.op = op;
             node->as.logical.left = left;
             node->as.logical.right = right;
             left = node;
         } else {
             ASTNode *right = parse_precedence(get_infix_precedence(op) + 1);
-            ASTNode *node = ast_alloc(NODE_BINARY, line);
+            ASTNode *node = place_at(ast_alloc(NODE_BINARY, line), &op_token);
             node->as.binary.op = op;
             node->as.binary.left = left;
             node->as.binary.right = right;
@@ -1277,25 +1802,135 @@ static ASTNode *parse_expression(void) {
     return parse_precedence(PREC_OR);
 }
 
+/* The right side of let a, b = ... or a, b = ...: one expression, or one
+   for each of the count names or targets, separated by commas. One
+   expression may be a call that returns several values. */
+static ASTNode *parse_value_list(int count, const char *singular, const char *plural) {
+    ASTNode *first = parse_expression();
+    if (!check(TOKEN_COMMA)) return first;
+    ASTNode *list = place_like(ast_alloc(NODE_VALUE_LIST, first->line), first);
+    node_list_init(&list->as.value_list.items);
+    node_list_write(&list->as.value_list.items, first);
+    while (match_token(TOKEN_COMMA)) {
+        node_list_write(&list->as.value_list.items, parse_expression());
+    }
+    int values = list->as.value_list.items.count;
+    if (values != count && begin_error()) {
+        /* Mark the values, or the first one when they span lines. */
+        const char *at = first->start ? first->start : ps.previous.start;
+        int length = first->start ? first->length : ps.previous.length;
+        if (first->start && ps.previous.line == first->line && ps.previous.start > at) {
+            length = (int)(ps.previous.start + ps.previous.length - at);
+        }
+        mg_diag_error(at, length, first->line, "This gives %d value%s to %d %s.", values,
+                      values == 1 ? "" : "s", count, count == 1 ? singular : plural);
+        mg_diag_label("%d values", values);
+        if (values > count) {
+            mg_diag_hint("Remove the extra value%s, or add a %s for %s.",
+                         values - count == 1 ? "" : "s", singular,
+                         values - count == 1 ? "it" : "each");
+        } else {
+            mg_diag_hint("Give each %s a value, or use one call that returns them all.",
+                         singular);
+        }
+    }
+    return list;
+}
+
+/* The error for a lookup key that is an expression, as in d<a + b>. The
+   key runs from `first` through the token just read. */
+static void unparenthesized_key_error(const Token *first) {
+    if (!begin_error()) return;
+    int length = first->length;
+    if (ps.previous.line == first->line && ps.previous.start >= first->start) {
+        length = (int)(ps.previous.start + ps.previous.length - first->start);
+    }
+    mg_diag_error(first->start, length, first->line,
+                  "A lookup key that is an expression needs parentheses.");
+    mg_diag_label("an expression");
+    mg_diag_hint("Use '[%.*s]' or '<(%.*s)>'.", length, first->start, length, first->start);
+}
+
 /* ========================================================================
  * Assignment (expression statements can also be assignments)
  * ======================================================================== */
+static bool is_assignment_target(ASTNode *node) {
+    return node->type == NODE_IDENTIFIER || node->type == NODE_FIELD_GET ||
+           (node->type == NODE_INDEX && !node->as.index_expr.field_syntax);
+}
+
+/* The error for an assignment to something that cannot hold a value. */
+static void invalid_target_error(ASTNode *target, Token *op) {
+    if (!begin_error()) return;
+    const char *what;
+    switch (target->type) {
+        case NODE_CALL: what = "the result of a call"; break;
+        case NODE_NUMBER:
+        case NODE_STRING:
+        case NODE_BOOL:
+        case NODE_NULL: what = "a literal value"; break;
+        case NODE_INDEX: what = "a lookup with '?'"; break;
+        case NODE_TRY: what = "an expression with '?'"; break;
+        default: what = "an expression"; break;
+    }
+    const char *at = target->start ? target->start : op->start;
+    int length = target->start ? target->length : op->length;
+    mg_diag_error(at, length, target->line, "Cannot assign to %s.", what);
+    mg_diag_label("this cannot hold a value");
+    mg_diag_hint("The left side of '%.*s' must be a variable (x), a field (p.x) or an index "
+                 "(a[i]).", op->length, op->start);
+}
+
 static ASTNode *parse_expression_or_assignment(void) {
     ASTNode *expr = parse_precedence(PREC_OR);
 
+    if (check(TOKEN_COMMA)) {
+        /* a, b = <values>: every value is computed first, then the targets
+           are assigned from left to right, so a, b = b, a swaps. */
+        ASTNode *node = place_like(ast_alloc(NODE_MULTI_ASSIGN, expr->line), expr);
+        node_list_init(&node->as.multi_assign.targets);
+        node_list_write(&node->as.multi_assign.targets, expr);
+        while (match_token(TOKEN_COMMA)) {
+            node_list_write(&node->as.multi_assign.targets, parse_precedence(PREC_OR));
+        }
+        for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
+            if (!is_assignment_target(node->as.multi_assign.targets.nodes[i])) {
+                invalid_target_error(node->as.multi_assign.targets.nodes[i], &ps.current);
+                break;
+            }
+        }
+        if (match_token(TOKEN_PLUS_EQUAL) || match_token(TOKEN_MINUS_EQUAL) ||
+            match_token(TOKEN_STAR_EQUAL) || match_token(TOKEN_SLASH_EQUAL) ||
+            match_token(TOKEN_PERCENT_EQUAL)) {
+            char message[96];
+            snprintf(message, sizeof(message), "'%.*s' can change only one variable at a time.",
+                     ps.previous.length, ps.previous.start);
+            error(message);
+            mg_diag_hint("Write one '%.*s' line for each variable.", ps.previous.length,
+                         ps.previous.start);
+            node->as.multi_assign.values = parse_expression();
+            return node;
+        }
+        consume(TOKEN_EQUAL, "Expected '=' after the variables.");
+        node->as.multi_assign.values = parse_value_list(node->as.multi_assign.targets.count,
+                                                        "variable", "variables");
+        return node;
+    }
+
     if (match_token(TOKEN_EQUAL)) {
         int line = ps.previous.line;
+        Token equal = ps.previous;
         ASTNode *value = parse_expression();
 
         if (expr->type == NODE_IDENTIFIER || expr->type == NODE_INDEX) {
-            ASTNode *node = ast_alloc(NODE_ASSIGN, line);
+            ASTNode *node = place_like(ast_alloc(NODE_ASSIGN, line), expr);
             node->as.assign.target = expr;
             node->as.assign.value = value;
             return node;
         }
 
         if (expr->type == NODE_FIELD_GET) {
-            ASTNode *set = ast_alloc(NODE_FIELD_SET, line);
+            ASTNode *set = place_like(ast_alloc(NODE_FIELD_SET, line), expr);
             set->as.field_set.object = expr->as.field_get.object;
             set->as.field_set.name = expr->as.field_get.name;
             set->as.field_set.value = value;
@@ -1303,13 +1938,14 @@ static ASTNode *parse_expression_or_assignment(void) {
             return set;
         }
 
-        error("Invalid assignment target.");
+        invalid_target_error(expr, &equal);
         ast_free(value);
     } else if (match_token(TOKEN_PLUS_EQUAL) || match_token(TOKEN_MINUS_EQUAL) ||
                match_token(TOKEN_STAR_EQUAL) || match_token(TOKEN_SLASH_EQUAL) ||
                match_token(TOKEN_PERCENT_EQUAL)) {
         int line = ps.previous.line;
         MgTokenType compound_op = ps.previous.type;
+        Token op_token = ps.previous;
         ASTNode *value = parse_expression();
 
         MgTokenType base_op;
@@ -1323,13 +1959,13 @@ static ASTNode *parse_expression_or_assignment(void) {
         }
 
         if (expr->type == NODE_IDENTIFIER) {
-            ASTNode *read = ast_alloc(NODE_IDENTIFIER, line);
+            ASTNode *read = place_like(ast_alloc(NODE_IDENTIFIER, line), expr);
             read->as.identifier = expr->as.identifier;
-            ASTNode *rhs = ast_alloc(NODE_BINARY, line);
+            ASTNode *rhs = place_at(ast_alloc(NODE_BINARY, line), &op_token);
             rhs->as.binary.op = base_op;
             rhs->as.binary.left = read;
             rhs->as.binary.right = value;
-            ASTNode *node = ast_alloc(NODE_ASSIGN, line);
+            ASTNode *node = place_like(ast_alloc(NODE_ASSIGN, line), expr);
             node->as.assign.target = expr;
             node->as.assign.value = rhs;
             return node;
@@ -1339,11 +1975,11 @@ static ASTNode *parse_expression_or_assignment(void) {
             ASTNode *read = ast_alloc(NODE_FIELD_GET, line);
             read->as.field_get.object = expr->as.field_get.object;
             read->as.field_get.name = expr->as.field_get.name;
-            ASTNode *rhs = ast_alloc(NODE_BINARY, line);
+            ASTNode *rhs = place_at(ast_alloc(NODE_BINARY, line), &op_token);
             rhs->as.binary.op = base_op;
             rhs->as.binary.left = expr;
             rhs->as.binary.right = value;
-            ASTNode *set = ast_alloc(NODE_FIELD_SET, line);
+            ASTNode *set = place_like(ast_alloc(NODE_FIELD_SET, line), expr);
             set->as.field_set.object = read->as.field_get.object;
             set->as.field_set.name = read->as.field_get.name;
             set->as.field_set.value = rhs;
@@ -1352,20 +1988,20 @@ static ASTNode *parse_expression_or_assignment(void) {
         }
 
         if (expr->type == NODE_INDEX) {
-            ASTNode *read = ast_alloc(NODE_INDEX, line);
+            ASTNode *read = place_like(ast_alloc(NODE_INDEX, line), expr);
             read->as.index_expr.object = expr->as.index_expr.object;
             read->as.index_expr.index = expr->as.index_expr.index;
-            ASTNode *rhs = ast_alloc(NODE_BINARY, line);
+            ASTNode *rhs = place_at(ast_alloc(NODE_BINARY, line), &op_token);
             rhs->as.binary.op = base_op;
             rhs->as.binary.left = expr;
             rhs->as.binary.right = value;
-            ASTNode *node = ast_alloc(NODE_ASSIGN, line);
+            ASTNode *node = place_like(ast_alloc(NODE_ASSIGN, line), expr);
             node->as.assign.target = read;
             node->as.assign.value = rhs;
             return node;
         }
 
-        error("Invalid compound assignment target.");
+        invalid_target_error(expr, &op_token);
         ast_free(value);
     }
 
@@ -1376,13 +2012,55 @@ static ASTNode *parse_expression_or_assignment(void) {
  * Statement Parsing
  * ======================================================================== */
 
+/* Whether a function starts here with another language's word for 'fn', as
+   in `function add(a, b)`: the word, a name and '(' or '.' on one line. A
+   statement that only names a variable does nothing, so no program means
+   anything else by it. */
+static bool starts_foreign_function(void) {
+    if (!check(TOKEN_IDENTIFIER) ||
+        !(token_matches(&ps.current, "function") || token_matches(&ps.current, "def") ||
+          token_matches(&ps.current, "func") || token_matches(&ps.current, "fun"))) {
+        return false;
+    }
+    Scanner lookahead = ps.scanner;
+    Token name = scan_token(&lookahead);
+    Token after = scan_token(&lookahead);
+    return name.type == TOKEN_IDENTIFIER && name.line == ps.current.line &&
+           (after.type == TOKEN_LEFT_PAREN || after.type == TOKEN_DOT);
+}
+
+/* Whether 'elif' or 'elsif' stands here for 'elseif': a 'then' follows on
+   its line with no 'if' before it, which is an error for any other name. */
+static bool starts_foreign_elseif(void) {
+    if (!check(TOKEN_IDENTIFIER) ||
+        !(token_matches(&ps.current, "elif") || token_matches(&ps.current, "elsif"))) {
+        return false;
+    }
+    Scanner lookahead = ps.scanner;
+    for (;;) {
+        Token token = scan_token(&lookahead);
+        if (token.line != ps.current.line || token.type == TOKEN_IF ||
+            token.type == TOKEN_ERROR || token.type == TOKEN_EOF) {
+            return false;
+        }
+        if (token.type == TOKEN_THEN) return true;
+    }
+}
+
+/* Reports the word at the current token and reads on as if it were `word`,
+   so the rest of the file is still checked. */
+static void replace_wrong_word(const char *word) {
+    wrong_word_error(&ps.current, word);
+    advance_token();
+    ps.panic_mode = false;
+}
+
 static ASTNode *parse_block(void) {
     ASTNode *block = ast_alloc(NODE_BLOCK, ps.current.line);
     node_list_init(&block->as.block.stmts);
 
     while (!check(TOKEN_END) && !check(TOKEN_ELSE) && !check(TOKEN_ELSEIF) &&
-           !check(TOKEN_CATCH) &&
-           !check(TOKEN_EOF)) {
+           !check(TOKEN_CATCH) && !check(TOKEN_EOF) && !starts_foreign_elseif()) {
         ASTNode *decl = parse_declaration();
         if (decl) {
             node_list_write(&block->as.block.stmts, decl);
@@ -1395,27 +2073,37 @@ static ASTNode *parse_block(void) {
 
 /* try <body> end, used as an expression */
 static ASTNode *parse_try_expression(void) {
-    ASTNode *node = ast_alloc(NODE_TRY_BLOCK, ps.previous.line);
+    Token opener = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_TRY_BLOCK, ps.previous.line), &opener);
     node->as.try_block.body = parse_block();
-    consume(TOKEN_END, "Expected 'end' after try expression.");
+    consume_end(&opener, "'try' block");
     return node;
 }
 
 /* try <body> catch <name> <body> end */
 static ASTNode *parse_try_statement(void) {
-    ASTNode *node = ast_alloc(NODE_TRY_CATCH, ps.previous.line);
+    Token opener = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_TRY_CATCH, ps.previous.line), &opener);
     node->as.try_catch.body = parse_block();
-    consume(TOKEN_CATCH, "Expected 'catch' after try block.");
-    consume(TOKEN_IDENTIFIER, "Expected error name after 'catch'.");
+    if (check(TOKEN_EOF)) {
+        consume_end(&opener, "'try' block");
+        node->as.try_catch.catch_body = ast_alloc(NODE_BLOCK, ps.previous.line);
+        node_list_init(&node->as.try_catch.catch_body->as.block.stmts);
+        return node;
+    }
+    consume_hint(TOKEN_CATCH, "Expected 'catch' after the 'try' block.",
+                 "Handle the error after 'catch err', then close with 'end'.");
+    consume_hint(TOKEN_IDENTIFIER, "Expected a name after 'catch'.",
+                 "Name the error, as in 'catch err'.");
     node->as.try_catch.err_name = ps.previous;
     node->as.try_catch.catch_body = parse_block();
-    consume(TOKEN_END, "Expected 'end' after catch block.");
+    consume_end(&opener, "'try' block");
     return node;
 }
 
 /* let [@]name [: type] [, name [: type] ...] [= expr] */
 static ASTNode *parse_let_declaration(void) {
-    ASTNode *node = ast_alloc(NODE_LET, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_LET, ps.previous.line), &ps.previous);
     node->as.var_decl.is_const = false;
     node->as.var_decl.extra_names = NULL;
     node->as.var_decl.extra_type_annotations = NULL;
@@ -1424,13 +2112,14 @@ static ASTNode *parse_let_declaration(void) {
 
     if (match_token(TOKEN_AT)) {
         node->as.var_decl.is_global = true;
-        consume(TOKEN_IDENTIFIER, "Expected variable name after '@'.");
+        consume(TOKEN_IDENTIFIER, "Expected a variable name after '@'.");
     } else {
         node->as.var_decl.is_global = false;
-        consume(TOKEN_IDENTIFIER, "Expected variable name.");
+        consume(TOKEN_IDENTIFIER, "Expected a variable name after 'let'.");
     }
 
     node->as.var_decl.name = ps.previous;
+    if (ps.previous.type == TOKEN_IDENTIFIER) place_at(node, &ps.previous);
     if (match_token(TOKEN_COLON)) {
         node->as.var_decl.type_annotation = parse_type_ref();
     }
@@ -1438,7 +2127,7 @@ static ASTNode *parse_let_declaration(void) {
     /* Check for additional names: let a, b, c = ... */
     int extra_cap = 0;
     while (match_token(TOKEN_COMMA)) {
-        consume(TOKEN_IDENTIFIER, "Expected variable name after ','.");
+        consume(TOKEN_IDENTIFIER, "Expected a variable name after ','.");
         if (node->as.var_decl.name_count - 1 >= extra_cap) {
             extra_cap = extra_cap < 4 ? 4 : extra_cap * 2;
             node->as.var_decl.extra_names = (Token *)mg_xrealloc(
@@ -1456,7 +2145,8 @@ static ASTNode *parse_let_declaration(void) {
     }
 
     if (match_token(TOKEN_EQUAL)) {
-        node->as.var_decl.initializer = parse_expression();
+        node->as.var_decl.initializer =
+            parse_value_list(node->as.var_decl.name_count, "variable", "variables");
     } else {
         node->as.var_decl.initializer = NULL;
     }
@@ -1466,7 +2156,7 @@ static ASTNode *parse_let_declaration(void) {
 
 /* const name [: type] = expr */
 static ASTNode *parse_const_declaration(void) {
-    ASTNode *node = ast_alloc(NODE_CONST, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_CONST, ps.previous.line), &ps.previous);
     node->as.var_decl.is_const = true;
     node->as.var_decl.is_global = false;
     node->as.var_decl.extra_names = NULL;
@@ -1474,66 +2164,128 @@ static ASTNode *parse_const_declaration(void) {
     node->as.var_decl.type_annotation = NULL;
     node->as.var_decl.name_count = 1;
 
-    consume(TOKEN_IDENTIFIER, "Expected constant name.");
+    consume(TOKEN_IDENTIFIER, "Expected a constant name after 'const'.");
     node->as.var_decl.name = ps.previous;
+    if (ps.previous.type == TOKEN_IDENTIFIER) place_at(node, &ps.previous);
 
     if (match_token(TOKEN_COLON)) {
         node->as.var_decl.type_annotation = parse_type_ref();
     }
 
-    consume(TOKEN_EQUAL, "Constants must be initialized.");
+    if (!check(TOKEN_EQUAL)) {
+        char hint[160];
+        snprintf(hint, sizeof(hint), "Give it one, as in 'const %.*s = 10'.",
+                 node->as.var_decl.name.length < 64 ? node->as.var_decl.name.length : 64,
+                 node->as.var_decl.name.start);
+        consume_hint(TOKEN_EQUAL, "A constant needs a value.", hint);
+    } else {
+        advance_token();
+    }
     node->as.var_decl.initializer = parse_expression();
 
     return node;
 }
 
-/* if <cond> then <body> [elseif <cond> then <body>]* [else <body>] end */
-static ASTNode *parse_if_statement(void) {
-    ASTNode *node = ast_alloc(NODE_IF, ps.previous.line);
+/* if <cond> then <body> [elseif <cond> then <body>]* [else <body>] end.
+   `opener` is the 'if' that the final 'end' closes. */
+static ASTNode *parse_if_rest(Token *opener) {
+    ASTNode *node = place_at(ast_alloc(NODE_IF, ps.previous.line), &ps.previous);
 
     node->as.if_stmt.condition = parse_expression();
-    consume(TOKEN_THEN, "Expected 'then' after if condition.");
+    consume(TOKEN_THEN, "Expected 'then' after the condition.");
 
     node->as.if_stmt.then_branch = parse_block();
 
-    if (match_token(TOKEN_ELSEIF)) {
-        node->as.if_stmt.else_branch = parse_if_statement();
+    bool has_elseif = match_token(TOKEN_ELSEIF);
+    if (!has_elseif && starts_foreign_elseif()) {
+        replace_wrong_word("elseif");
+        has_elseif = true;
+    }
+    if (has_elseif) {
+        node->as.if_stmt.else_branch = parse_if_rest(opener);
     } else if (match_token(TOKEN_ELSE)) {
+        if (check(TOKEN_IF) && ps.current.line == ps.previous.line) {
+            /* 'else if' opens a second if inside the else, which needs its
+               own 'end'. Usually 'elseif' was meant. */
+            Token else_token = ps.previous;
+            Token if_token = ps.current;
+            node->as.if_stmt.else_branch = parse_block();
+            if (!check(TOKEN_END) && !ps.panic_mode && begin_error()) {
+                mg_diag_error(else_token.start,
+                              (int)(if_token.start + if_token.length - else_token.start),
+                              else_token.line, "Use 'elseif', not 'else if'.");
+                mg_diag_label("this starts a new 'if' that needs its own 'end'");
+                return node;
+            }
+            consume_end(opener, "'if' block");
+            return node;
+        }
         node->as.if_stmt.else_branch = parse_block();
-        consume(TOKEN_END, "Expected 'end' after else block.");
+        consume_end(opener, "'if' block");
     } else {
         node->as.if_stmt.else_branch = NULL;
-        consume(TOKEN_END, "Expected 'end' after if block.");
+        consume_end(opener, "'if' block");
     }
 
     return node;
 }
 
+static ASTNode *parse_if_statement(void) {
+    Token opener = ps.previous;
+    return parse_if_rest(&opener);
+}
+
 /* loop <body> end */
 static ASTNode *parse_loop_statement(void) {
-    ASTNode *node = ast_alloc(NODE_LOOP, ps.previous.line);
+    Token opener = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_LOOP, ps.previous.line), &opener);
+    node->as.loop_stmt.condition = NULL;
     node->as.loop_stmt.body = parse_block();
-    consume(TOKEN_END, "Expected 'end' after loop body.");
+    consume_end(&opener, "'loop'");
     return node;
 }
 
+/* while <condition> <body> end */
+static ASTNode *parse_while_statement(void) {
+    Token opener = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_LOOP, ps.previous.line), &opener);
+    node->as.loop_stmt.condition = parse_expression();
+    if (check(TOKEN_THEN) && ps.current.line == ps.previous.line) {
+        /* Only 'if' takes 'then'. Report it, then read on as if it were not
+           there, so the body does not add errors of its own. */
+        error_current("A 'while' loop does not use 'then'.");
+        mg_diag_hint("Remove 'then'. The body starts after the condition.");
+        advance_token();
+        ps.panic_mode = false;
+    }
+    node->as.loop_stmt.body = parse_block();
+    consume_end(&opener, "'while' loop");
+    return node;
+}
+
+static bool is_step_word(Token *token) {
+    return token->type == TOKEN_IDENTIFIER && token->length == 4 &&
+           memcmp(token->start, "step", 4) == 0;
+}
+
 /* for <var> [, <var2>] in <expr> <body> end; a '..' or '..=' range makes a
-   range loop */
+   range loop, which can add `step <expr>` */
 static ASTNode *parse_for_statement(void) {
     int line = ps.previous.line;
+    Token opener = ps.previous;
 
-    consume(TOKEN_IDENTIFIER, "Expected variable name after 'for'.");
+    consume(TOKEN_IDENTIFIER, "Expected a loop variable after 'for'.");
     Token var1 = ps.previous;
 
     Token var2 = {0};
     bool has_var2 = false;
     if (match_token(TOKEN_COMMA)) {
-        consume(TOKEN_IDENTIFIER, "Expected second variable name.");
+        consume(TOKEN_IDENTIFIER, "Expected a second loop variable after ','.");
         var2 = ps.previous;
         has_var2 = true;
     }
 
-    consume(TOKEN_IN, "Expected 'in' after for variable.");
+    consume(TOKEN_IN, "Expected 'in' after the loop variable.");
 
     ASTNode *iterable = parse_expression();
 
@@ -1542,33 +2294,47 @@ static ASTNode *parse_for_statement(void) {
         (iterable->as.binary.op == TOKEN_DOT_DOT ||
          iterable->as.binary.op == TOKEN_DOT_DOT_EQUAL)) {
         if (has_var2) {
-            error_at(&var2, "Range loops accept exactly one loop variable.");
+            error_at(&var2, "A range loop takes one variable.");
+            mg_diag_hint("Two variables work with an array or a dict, as in "
+                         "'for i, item in list'.");
         }
-        ASTNode *node = ast_alloc(NODE_FOR_RANGE, line);
+        ASTNode *node = place_like(ast_alloc(NODE_FOR_RANGE, line), iterable);
         node->as.for_range.var = var1;
         node->as.for_range.start = iterable->as.binary.left;
         node->as.for_range.end = iterable->as.binary.right;
         node->as.for_range.inclusive = (iterable->as.binary.op == TOKEN_DOT_DOT_EQUAL);
         free(iterable);
 
+        /* `step` is a keyword only here, on the line of the range, so a
+           body may still use `step` as a name. */
+        node->as.for_range.step = NULL;
+        if (is_step_word(&ps.current) && ps.current.line == ps.previous.line) {
+            advance_token();
+            node->as.for_range.step = parse_expression();
+        }
+
         node->as.for_range.body = parse_block();
-        consume(TOKEN_END, "Expected 'end' after for body.");
+        consume_end(&opener, "'for' loop");
         return node;
     }
 
-    ASTNode *node = ast_alloc(NODE_FOR_IN, line);
+    if (is_step_word(&ps.current) && ps.current.line == ps.previous.line) {
+        error_current("'step' works only on a range, as in 'for i in 0..10 step 2'.");
+    }
+
+    ASTNode *node = place_like(ast_alloc(NODE_FOR_IN, line), iterable);
     node->as.for_in.var = var1;
     node->as.for_in.var2 = var2;
     node->as.for_in.has_var2 = has_var2;
     node->as.for_in.iterable = iterable;
     node->as.for_in.body = parse_block();
-    consume(TOKEN_END, "Expected 'end' after for body.");
+    consume_end(&opener, "'for' loop");
     return node;
 }
 
 /* return [expr [, expr]*] */
 static ASTNode *parse_return_statement(void) {
-    ASTNode *node = ast_alloc(NODE_RETURN, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_RETURN, ps.previous.line), &ps.previous);
     node_list_init(&node->as.return_stmt.values);
 
     if (!check(TOKEN_END) && !check(TOKEN_ELSE) && !check(TOKEN_ELSEIF) &&
@@ -1584,7 +2350,7 @@ static ASTNode *parse_return_statement(void) {
 
 /* defer <expr> */
 static ASTNode *parse_defer_statement(void) {
-    ASTNode *node = ast_alloc(NODE_DEFER, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_DEFER, ps.previous.line), &ps.previous);
     node->as.defer_stmt.call = parse_expression();
     return node;
 }
@@ -1592,7 +2358,8 @@ static ASTNode *parse_defer_statement(void) {
 /* fn [Name[.method]](params) [: type] <body> end; without a name it is a
    function literal */
 static ASTNode *parse_fn_declaration(void) {
-    ASTNode *node = ast_alloc(NODE_FN_DECL, ps.previous.line);
+    Token opener = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_FN_DECL, ps.previous.line), &opener);
     node->as.fn_decl.is_method = false;
     node->as.fn_decl.params = NULL;
     node->as.fn_decl.param_count = 0;
@@ -1601,11 +2368,13 @@ static ASTNode *parse_fn_declaration(void) {
     if (check(TOKEN_IDENTIFIER)) {
         advance_token();
         node->as.fn_decl.name = ps.previous;
+        place_at(node, &ps.previous);
 
         if (match_token(TOKEN_DOT)) {
             node->as.fn_decl.method_struct = node->as.fn_decl.name;
-            consume(TOKEN_IDENTIFIER, "Expected method name after '.'.");
+            consume(TOKEN_IDENTIFIER, "Expected a method name after '.'.");
             node->as.fn_decl.name = ps.previous;
+            if (ps.previous.type == TOKEN_IDENTIFIER) place_at(node, &ps.previous);
             node->as.fn_decl.is_method = true;
         }
     } else {
@@ -1615,19 +2384,23 @@ static ASTNode *parse_fn_declaration(void) {
         node->as.fn_decl.name.type = TOKEN_IDENTIFIER;
     }
 
-    consume(TOKEN_LEFT_PAREN, "Expected '(' after function name.");
+    consume(TOKEN_LEFT_PAREN, node->as.fn_decl.name.length > 0
+                                  ? "Expected '(' after the function name."
+                                  : "Expected '(' after 'fn'.");
+    Token params_open = ps.previous;
 
     int param_capacity = 8;
     node->as.fn_decl.params = (Param *)mg_xmalloc(sizeof(Param) * param_capacity);
 
     if (!check(TOKEN_RIGHT_PAREN)) {
         do {
+            if (check(TOKEN_RIGHT_PAREN)) break;  /* a trailing comma */
             if (node->as.fn_decl.param_count >= param_capacity) {
                 param_capacity *= 2;
                 node->as.fn_decl.params = (Param *)mg_xrealloc(
                     node->as.fn_decl.params, sizeof(Param) * param_capacity);
             }
-            consume(TOKEN_IDENTIFIER, "Expected parameter name.");
+            consume(TOKEN_IDENTIFIER, "Expected a parameter name.");
             node->as.fn_decl.params[node->as.fn_decl.param_count].name = ps.previous;
             node->as.fn_decl.params[node->as.fn_decl.param_count].type = NULL;
             if (match_token(TOKEN_COLON)) {
@@ -1637,7 +2410,8 @@ static ASTNode *parse_fn_declaration(void) {
         } while (match_token(TOKEN_COMMA));
     }
 
-    consume(TOKEN_RIGHT_PAREN, "Expected ')' after parameters.");
+    consume_closing(TOKEN_RIGHT_PAREN, &params_open, "Expected ')' after the parameters.",
+                    "the parameter list");
 
     if (match_token(TOKEN_COLON)) {
         node->as.fn_decl.return_type = parse_type_ref();
@@ -1646,7 +2420,7 @@ static ASTNode *parse_fn_declaration(void) {
     }
 
     node->as.fn_decl.body = parse_block();
-    consume(TOKEN_END, "Expected 'end' after function body.");
+    consume_end(&opener, "function");
 
     return node;
 }
@@ -1657,10 +2431,12 @@ static ASTNode *parse_fn_literal(void) {
 
 /* struct Name field [: type] ... end */
 static ASTNode *parse_struct_declaration(void) {
-    ASTNode *node = ast_alloc(NODE_STRUCT_DECL, ps.previous.line);
+    Token opener = ps.previous;
+    ASTNode *node = place_at(ast_alloc(NODE_STRUCT_DECL, ps.previous.line), &opener);
 
-    consume(TOKEN_IDENTIFIER, "Expected struct name.");
+    consume(TOKEN_IDENTIFIER, "Expected a struct name after 'struct'.");
     node->as.struct_decl.name = ps.previous;
+    if (ps.previous.type == TOKEN_IDENTIFIER) place_at(node, &ps.previous);
 
     int field_capacity = 8;
     node->as.struct_decl.fields = (Param *)mg_xmalloc(sizeof(Param) * field_capacity);
@@ -1673,7 +2449,25 @@ static ASTNode *parse_struct_declaration(void) {
                 node->as.struct_decl.fields, sizeof(Param) * field_capacity);
         }
 
-        consume(TOKEN_IDENTIFIER, "Expected field name in struct.");
+        if (!check(TOKEN_IDENTIFIER)) {
+            /* A field starts its own line, so the error is at what stands
+               there instead; skip to the struct's 'end'. */
+            if (is_keyword(ps.current.type)) {
+                error_expected(TOKEN_IDENTIFIER, "Expected a field name in the struct.");
+            } else if (begin_error()) {
+                char text[96];
+                describe_token(&ps.current, text, sizeof(text));
+                const char *at;
+                int length;
+                token_place(&ps.current, &at, &length);
+                mg_diag_error(at, length, ps.current.line, "Expected a field name in the struct.");
+                mg_diag_label("found %s", text);
+                mg_diag_hint("List the field names, one per line.");
+            }
+            while (!check(TOKEN_END) && !check(TOKEN_EOF)) advance_token();
+            break;
+        }
+        advance_token();
         node->as.struct_decl.fields[node->as.struct_decl.field_count].name = ps.previous;
         node->as.struct_decl.fields[node->as.struct_decl.field_count].type = NULL;
         if (match_token(TOKEN_COLON)) {
@@ -1682,18 +2476,21 @@ static ASTNode *parse_struct_declaration(void) {
         node->as.struct_decl.field_count++;
     }
 
-    consume(TOKEN_END, "Expected 'end' after struct declaration.");
+    consume_end(&opener, "struct");
     return node;
 }
 
 /* enum Name { Variant1, Variant2, ... } */
 static ASTNode *parse_enum_declaration(void) {
-    ASTNode *node = ast_alloc(NODE_ENUM_DECL, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_ENUM_DECL, ps.previous.line), &ps.previous);
 
-    consume(TOKEN_IDENTIFIER, "Expected enum name.");
+    consume(TOKEN_IDENTIFIER, "Expected an enum name after 'enum'.");
     node->as.enum_decl.name = ps.previous;
+    if (ps.previous.type == TOKEN_IDENTIFIER) place_at(node, &ps.previous);
 
-    consume(TOKEN_LEFT_BRACE, "Expected '{' after enum name.");
+    consume_hint(TOKEN_LEFT_BRACE, "Expected '{' after the enum name.",
+                 "An enum is written as 'enum Color { Red, Green }'.");
+    Token open = ps.previous;
 
     int var_capacity = 8;
     node->as.enum_decl.variants = (Token *)mg_xmalloc(sizeof(Token) * var_capacity);
@@ -1701,32 +2498,36 @@ static ASTNode *parse_enum_declaration(void) {
 
     if (!check(TOKEN_RIGHT_BRACE)) {
         do {
+            if (check(TOKEN_RIGHT_BRACE)) break;  /* a trailing comma */
             if (node->as.enum_decl.variant_count >= var_capacity) {
                 var_capacity *= 2;
                 node->as.enum_decl.variants = (Token *)mg_xrealloc(
                     node->as.enum_decl.variants, sizeof(Token) * var_capacity);
             }
-            consume(TOKEN_IDENTIFIER, "Expected variant name.");
+            consume(TOKEN_IDENTIFIER, "Expected an enum member name.");
             node->as.enum_decl.variants[node->as.enum_decl.variant_count++] = ps.previous;
         } while (match_token(TOKEN_COMMA));
     }
 
-    consume(TOKEN_RIGHT_BRACE, "Expected '}' after enum variants.");
+    consume_closing(TOKEN_RIGHT_BRACE, &open, "Expected '}' to close the enum.", "the enum");
     return node;
 }
 
 /* import "path" [as alias] */
 static ASTNode *parse_import(void) {
-    ASTNode *node = ast_alloc(NODE_IMPORT, ps.previous.line);
-    consume(TOKEN_STRING, "Expected module path string after 'import'.");
+    ASTNode *node = place_at(ast_alloc(NODE_IMPORT, ps.previous.line), &ps.previous);
+    consume_hint(TOKEN_STRING, "Expected a module path after 'import'.",
+                 "Write the path in quotes, as in 'import \"utils\"'.");
     node->as.import_stmt.path = ps.previous;
+    if (ps.previous.type == TOKEN_STRING) place_at(node, &ps.previous);
     if (ps.previous.type == TOKEN_STRING &&
         memchr(ps.previous.start, '\\', (size_t)ps.previous.length) != NULL) {
-        error("Import paths cannot contain backslashes; use '/' to separate directories.");
+        error("An import path cannot contain '\\'.");
+        mg_diag_hint("Use '/' between folders.");
     }
     node->as.import_stmt.has_alias = false;
     if (match_token(TOKEN_AS)) {
-        consume(TOKEN_IDENTIFIER, "Expected alias name after 'as'.");
+        consume(TOKEN_IDENTIFIER, "Expected a name after 'as'.");
         node->as.import_stmt.alias = ps.previous;
         node->as.import_stmt.has_alias = true;
     }
@@ -1735,7 +2536,7 @@ static ASTNode *parse_import(void) {
 
 /* export <declaration> */
 static ASTNode *parse_export(void) {
-    ASTNode *node = ast_alloc(NODE_EXPORT, ps.previous.line);
+    ASTNode *node = place_at(ast_alloc(NODE_EXPORT, ps.previous.line), &ps.previous);
     node->as.export_stmt.declaration = parse_declaration();
     return node;
 }
@@ -1743,15 +2544,19 @@ static ASTNode *parse_export(void) {
 /* !strict or !nocheck */
 static ASTNode *parse_directive(void) {
     int line = ps.previous.line; /* '!' already consumed */
-    consume(TOKEN_IDENTIFIER, "Expected directive name after '!'.");
-    ASTNode *node = ast_alloc(NODE_DIRECTIVE, line);
+    consume(TOKEN_IDENTIFIER, "Expected a directive name after '!'.");
+    ASTNode *node = place_at(ast_alloc(NODE_DIRECTIVE, line), &ps.previous);
     node->as.directive.name = ps.previous;
     if (token_matches(&ps.previous, "strict")) {
         node->as.directive.kind = MG_DIRECTIVE_STRICT;
     } else if (token_matches(&ps.previous, "nocheck")) {
         node->as.directive.kind = MG_DIRECTIVE_NOCHECK;
     } else {
-        error("Unknown directive. Expected '!strict' or '!nocheck'.");
+        char message[96];
+        snprintf(message, sizeof(message), "Unknown directive '!%.*s'.",
+                 ps.previous.length < 48 ? ps.previous.length : 48, ps.previous.start);
+        error(message);
+        mg_diag_hint("The directives are !strict and !nocheck.");
         node->as.directive.kind = MG_DIRECTIVE_NOCHECK;
     }
     return node;
@@ -1762,9 +2567,10 @@ static ASTNode *parse_type_alias(void) {
     consume(TOKEN_IDENTIFIER, "Expected 'type'.");
     int line = ps.previous.line;
     ASTNode *node = ast_alloc(NODE_TYPE_ALIAS, line);
-    consume(TOKEN_IDENTIFIER, "Expected type alias name.");
+    consume(TOKEN_IDENTIFIER, "Expected a name for the type.");
     node->as.type_alias.name = ps.previous;
-    consume(TOKEN_EQUAL, "Expected '=' after type alias name.");
+    place_at(node, &ps.previous);
+    consume(TOKEN_EQUAL, "Expected '=' after the type name.");
     node->as.type_alias.type = parse_type_ref();
     return node;
 }
@@ -1780,38 +2586,41 @@ static ASTNode *parse_extern_declaration(void) {
 
     if (match_token(TOKEN_FN)) {
         node->as.extern_decl.is_function = true;
-        consume(TOKEN_IDENTIFIER, "Expected extern function name.");
+        consume(TOKEN_IDENTIFIER, "Expected a function name after 'extern fn'.");
         node->as.extern_decl.name = ps.previous;
-        consume(TOKEN_LEFT_PAREN, "Expected '(' after extern function name.");
+        place_at(node, &ps.previous);
+        consume(TOKEN_LEFT_PAREN, "Expected '(' after the function name.");
 
         int param_capacity = 0;
         if (!check(TOKEN_RIGHT_PAREN)) {
             do {
+                if (check(TOKEN_RIGHT_PAREN)) break;  /* a trailing comma */
                 if (node->as.extern_decl.param_count >= param_capacity) {
                     param_capacity = param_capacity < 4 ? 4 : param_capacity * 2;
                     node->as.extern_decl.params = (Param *)mg_xrealloc(
                         node->as.extern_decl.params, sizeof(Param) * param_capacity);
                 }
-                consume(TOKEN_IDENTIFIER, "Expected extern parameter name.");
+                consume(TOKEN_IDENTIFIER, "Expected a parameter name.");
                 node->as.extern_decl.params[node->as.extern_decl.param_count].name = ps.previous;
                 node->as.extern_decl.params[node->as.extern_decl.param_count].type = NULL;
-                consume(TOKEN_COLON, "Expected ':' after extern parameter name.");
+                consume(TOKEN_COLON, "Expected ':' and a type after the parameter name.");
                 node->as.extern_decl.params[node->as.extern_decl.param_count].type = parse_type_ref();
                 node->as.extern_decl.param_count++;
             } while (match_token(TOKEN_COMMA));
         }
 
-        consume(TOKEN_RIGHT_PAREN, "Expected ')' after extern function parameters.");
-        consume(TOKEN_COLON, "Expected ':' before extern function return type.");
+        consume(TOKEN_RIGHT_PAREN, "Expected ')' after the parameters.");
+        consume(TOKEN_COLON, "Expected ':' and the return type after ')'.");
         node->as.extern_decl.type = parse_type_ref();
         return node;
     }
 
     if (match_token(TOKEN_CONST)) {
         node->as.extern_decl.is_function = false;
-        consume(TOKEN_IDENTIFIER, "Expected extern const name.");
+        consume(TOKEN_IDENTIFIER, "Expected a name after 'extern const'.");
         node->as.extern_decl.name = ps.previous;
-        consume(TOKEN_COLON, "Expected ':' after extern const name.");
+        place_at(node, &ps.previous);
+        consume(TOKEN_COLON, "Expected ':' and a type after the name.");
         node->as.extern_decl.type = parse_type_ref();
         return node;
     }
@@ -1858,6 +2667,10 @@ static ASTNode *parse_declaration(void) {
     if (match_token(TOKEN_ENUM)) return parse_enum_declaration();
     if (match_token(TOKEN_IMPORT)) return parse_import();
     if (match_token(TOKEN_EXPORT)) return parse_export();
+    if (starts_foreign_function()) {
+        replace_wrong_word("fn");
+        return parse_fn_declaration();
+    }
 
     return parse_statement();
 }
@@ -1865,15 +2678,20 @@ static ASTNode *parse_declaration(void) {
 static ASTNode *parse_statement(void) {
     if (match_token(TOKEN_IF)) return parse_if_statement();
     if (match_token(TOKEN_LOOP)) return parse_loop_statement();
+    if (match_token(TOKEN_WHILE)) return parse_while_statement();
     if (match_token(TOKEN_FOR)) return parse_for_statement();
     if (match_token(TOKEN_RETURN)) return parse_return_statement();
     if (match_token(TOKEN_DEFER)) return parse_defer_statement();
     if (match_token(TOKEN_TRY)) return parse_try_statement();
-    if (match_token(TOKEN_BREAK)) return ast_alloc(NODE_BREAK, ps.previous.line);
-    if (match_token(TOKEN_CONTINUE)) return ast_alloc(NODE_CONTINUE, ps.previous.line);
+    if (match_token(TOKEN_BREAK)) {
+        return place_at(ast_alloc(NODE_BREAK, ps.previous.line), &ps.previous);
+    }
+    if (match_token(TOKEN_CONTINUE)) {
+        return place_at(ast_alloc(NODE_CONTINUE, ps.previous.line), &ps.previous);
+    }
 
     ASTNode *expr = parse_expression_or_assignment();
-    ASTNode *stmt = ast_alloc(NODE_EXPRESSION_STMT, expr->line);
+    ASTNode *stmt = place_like(ast_alloc(NODE_EXPRESSION_STMT, expr->line), expr);
     stmt->as.expr_stmt.expr = expr;
     return stmt;
 }
@@ -1886,6 +2704,11 @@ ASTNode *parse(const char *source, bool *had_error) {
     ps.had_error = false;
     ps.panic_mode = false;
     ps.after_lookup = NULL;
+    ps.source = source;
+    ps.has_misaligned = false;
+    ps.function_word.start = NULL;
+    ps.function_body = NULL;
+    ps.function_reported = false;
 
     advance_token();
 

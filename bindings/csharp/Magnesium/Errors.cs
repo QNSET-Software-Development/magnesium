@@ -26,6 +26,48 @@ namespace Magnesium
     {
         InteriorNul,
         AllocationFailed,
+        InputTooLong,
+    }
+
+    /// <summary>
+    /// One error of a failed compile, from Vm.CompileErrors. Lines and columns are
+    /// 1-based, columns and lengths count bytes, and 0 means unknown. RelatedLine is
+    /// 0 when there is no second place, such as where an unclosed bracket opened.
+    /// </summary>
+    public sealed class CompileError
+    {
+        public string File { get; }
+        public int Line { get; }
+        public int Column { get; }
+        public int Length { get; }
+        public string Message { get; }
+        public string Label { get; }
+        public string Hint { get; }
+        public string RelatedFile { get; }
+        public int RelatedLine { get; }
+        public int RelatedColumn { get; }
+        public int RelatedLength { get; }
+        public string RelatedLabel { get; }
+
+        public CompileError(string file, int line, int column, int length, string message,
+                            string label, string hint, string relatedFile, int relatedLine,
+                            int relatedColumn, int relatedLength, string relatedLabel)
+        {
+            File = file;
+            Line = line;
+            Column = column;
+            Length = length;
+            Message = message;
+            Label = label;
+            Hint = hint;
+            RelatedFile = relatedFile;
+            RelatedLine = relatedLine;
+            RelatedColumn = relatedColumn;
+            RelatedLength = relatedLength;
+            RelatedLabel = relatedLabel;
+        }
+
+        public override string ToString() => $"{File}:{Line}:{Column}: {Message}";
     }
 
     public class InterpretError : Exception

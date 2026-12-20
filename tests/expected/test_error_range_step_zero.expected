@@ -1,0 +1,6 @@
+error[RuntimeError]: A range step cannot be 0.
+ --> tests/test_error_range_step_zero.mg:3:11
+  |
+3 | for i in 0..10 step by
+  |           ^^
+  = hint: The loop would never end.

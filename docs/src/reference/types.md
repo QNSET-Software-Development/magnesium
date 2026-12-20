@@ -13,9 +13,12 @@ Whole numbers and fractions are both `number`.
 ```mg
 let n = 42
 let pi = 3.14159
+let big = 1_000_000
+let mask = 0xFF
+let tiny = 2.5e-3
 ```
 
-Numbers are 64-bit floating point, so whole numbers are exact up to 2^53. The VM keeps some whole numbers, such as loop indexes and the results of adding, subtracting or multiplying them, in a faster 32-bit form, but scripts cannot tell the difference. Division by zero gives `inf`, `-inf` or `nan` rather than an error.
+See [Literals](syntax.md#literals) for every way to write a number. Numbers are 64-bit floating point, so whole numbers are exact up to 2^53. The VM keeps some whole numbers, such as loop indexes and the results of adding, subtracting or multiplying them, in a faster 32-bit form, but scripts cannot tell the difference. Division by zero gives `inf`, `-inf` or `nan` rather than an error.
 
 ### String
 
@@ -68,31 +71,29 @@ Use arrays when order matters.
 
 ### Dict
 
-Dicts are dynamic string-keyed maps. Dict literals use `&< >`.
+Dicts are dynamic key-value maps. Dict literals use `&< >`.
 
 ```mg
 let settings = &< width = 1280, height = 720 >
-print(settings<"width">)
-settings<"fullscreen"> = true
+print(settings["width"])
+settings["fullscreen"] = true
 ```
 
 Identifier-style literal keys become string keys:
 
 ```mg
 let player = &< name = "Ada", hp = 100 >
-print(player<"name">)
+print(player.name)
 ```
 
-Dict lookup puts the key in angle brackets, so it reads differently from array indexing. `dict["key"]` and `dict.key` look up the same key:
+`dict["key"]` and `dict.key` look up the same key. A key can be any value but `null` and `nan`, so numbers, booleans and structs work as keys too (see [Dict Keys](syntax.md#dict-keys)):
 
 ```mg
-array[0]
-dict<"key">
-dict["key"]
-dict.key
+let names = &< 1 = "one", 2 = "two" >
+print(names[2])
 ```
 
-A key that is an expression needs parentheses: `dict<(prefix + "name")>`. See [Dicts](syntax.md#dicts) for the exact rule. Keys are strings, and a missing key reads as `null`.
+A missing key reads as `null`. The angle-bracket form `dict<"key">` is the same lookup; see [Angle-Bracket Lookup](syntax.md#angle-bracket-lookup) for its rules.
 
 Magnesium does not have a public Lua-style table type. Use arrays, dicts, and structs directly.
 
@@ -195,7 +196,11 @@ end
 In dynamic mode, these annotations are metadata only. In `!strict`, a mismatch is a compile error:
 
 ```text
-[line 3] Error: Type error: Expected number for initializer, got string.
+error: This value is a string, but the variable is declared as a number.
+ --> typed.mg:3:21
+  |
+3 | let score: number = "ten"
+  |                     ^^^^^ this is a string
 ```
 
 ## Static Type Syntax
@@ -269,7 +274,7 @@ let player: PlayerData = &<
 >
 ```
 
-Shapes are open by default. Required fields must exist, but a value may carry extra fields. This matches dynamic data from config files, parsed payloads, and host APIs. In `!strict`, reading a field the shape does not declare, such as `player<"level">` above, is a type error.
+Shapes are open by default. Required fields must exist, but a value may carry extra fields. This matches dynamic data from config files, parsed payloads, and host APIs. In `!strict`, reading a field the shape does not declare, such as `player.level` above, is a type error.
 
 Use a struct instead when Magnesium owns the fixed runtime record:
 

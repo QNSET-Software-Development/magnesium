@@ -1,0 +1,5 @@
+error: Use 'elseif', not 'else if'.
+ --> tests/test_error_else_if.mg:5:1
+  |
+5 | else if x > 1 then
+  | ^^^^^^^ this starts a new 'if' that needs its own 'end'

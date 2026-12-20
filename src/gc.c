@@ -40,6 +40,19 @@ static void push_gray(VM *vm, Obj *obj) {
     vm->gray_stack[vm->gray_count++] = obj;
 }
 
+/* Slots from `top` up to `*size`, a stack's high-water mark, are dead: a
+   return leaves its frame's values there instead of clearing them, which
+   saves work on every call. A collection clears them before it frees
+   anything, so a slot that comes back into use, below a new frame's top,
+   never holds a freed object. */
+static void clear_dead_stack(Value *stack, int top, int *size, int capacity) {
+    if (!stack) return;
+    int end = *size > capacity ? capacity : *size;
+    for (int i = top < 0 ? 0 : top; i < end; i++) {
+        stack[i] = NULL_VAL;
+    }
+    if (*size > top) *size = top;
+}
 /* ========================================================================
  * Mark Phase
  * ======================================================================== */
@@ -106,6 +119,7 @@ static void mark_roots(VM *vm) {
         }
     }
 
+    clear_dead_stack(vm->stack, vm->stack_top, &vm->stack_size, vm->stack_capacity);
     int top = vm->stack_top > vm->stack_capacity ? vm->stack_capacity : vm->stack_top;
     for (int i = 0; i < top; i++) {
         gc_mark_value(vm, vm->stack[i]);
@@ -130,6 +144,7 @@ static void mark_roots(VM *vm) {
     }
 
     for (SavedVMContext *ctx = vm->saved_contexts; ctx; ctx = ctx->next) {
+        clear_dead_stack(ctx->stack, ctx->stack_top, &ctx->stack_size, ctx->stack_capacity);
         int saved_top = ctx->stack_top > ctx->stack_capacity ? ctx->stack_capacity : ctx->stack_top;
         for (int i = 0; i < saved_top; i++) {
             gc_mark_value(vm, ctx->stack[i]);
@@ -172,6 +187,7 @@ static void mark_roots_minor(VM *vm) {
         }
     }
 
+    clear_dead_stack(vm->stack, vm->stack_top, &vm->stack_size, vm->stack_capacity);
     int top = vm->stack_top > vm->stack_capacity ? vm->stack_capacity : vm->stack_top;
     for (int i = 0; i < top; i++) {
         gc_mark_value(vm, vm->stack[i]);
@@ -196,6 +212,7 @@ static void mark_roots_minor(VM *vm) {
     }
 
     for (SavedVMContext *ctx = vm->saved_contexts; ctx; ctx = ctx->next) {
+        clear_dead_stack(ctx->stack, ctx->stack_top, &ctx->stack_size, ctx->stack_capacity);
         int saved_top = ctx->stack_top > ctx->stack_capacity ? ctx->stack_capacity : ctx->stack_top;
         for (int i = 0; i < saved_top; i++) {
             gc_mark_value(vm, ctx->stack[i]);
@@ -306,8 +323,8 @@ static void blacken_object(VM *vm, Obj *object) {
         case OBJ_DICT: {
             ObjDict *dict = (ObjDict *)object;
             for (int i = 0; i < dict->entry_count; i++) {
-                if (dict->entries[i].key != NULL && dict->entries[i].key != TOMBSTONE_KEY) {
-                    gc_mark_object(vm, (Obj *)dict->entries[i].key);
+                if (dict->entries[i].key != DICT_DELETED_KEY) {
+                    gc_mark_value(vm, dict->entries[i].key);
                     gc_mark_value(vm, dict->entries[i].value);
                 }
             }
@@ -350,6 +367,12 @@ static void blacken_object(VM *vm, Obj *object) {
         case OBJ_COROUTINE: {
             ObjCoroutine *co = (ObjCoroutine *)object;
             gc_mark_object(vm, (Obj *)co->closure);
+            /* A running coroutine's stack is the VM's current stack, cleared
+               with it; its own top and size are up to date only while it is
+               suspended. */
+            if (co->state != COROUTINE_RUNNING) {
+                clear_dead_stack(co->stack, co->stack_top, &co->stack_size, co->stack_capacity);
+            }
             int top = co->stack_top > co->stack_capacity ? co->stack_capacity : co->stack_top;
             for (int i = 0; i < top; i++) {
                 gc_mark_value(vm, co->stack[i]);
@@ -522,6 +545,11 @@ void remembered_set_add(VM *vm, Obj *old_obj) {
  * ======================================================================== */
 void gc_minor_collect(VM *vm) {
     vm->minor_gc_active = true;
+    /* Only collections lower bytes_allocated, so its peak is reached just
+       before one. */
+    if (vm->bytes_allocated > vm->peak_bytes_allocated) {
+        vm->peak_bytes_allocated = vm->bytes_allocated;
+    }
 
     /* Inline caches are weak accelerators. They must never keep stale
        addresses to young objects across a collection. */
@@ -594,6 +622,9 @@ void gc_minor_collect(VM *vm) {
  * ======================================================================== */
 void gc_major_collect(VM *vm) {
     vm->minor_gc_active = false;
+    if (vm->bytes_allocated > vm->peak_bytes_allocated) {
+        vm->peak_bytes_allocated = vm->bytes_allocated;
+    }
     memset(vm->global_ic, 0, sizeof(vm->global_ic));
     memset(vm->field_ic, 0, sizeof(vm->field_ic));
     memset(vm->method_ic, 0, sizeof(vm->method_ic));
@@ -639,9 +670,10 @@ bool gc_memory_limit_reached(VM *vm, size_t incoming) {
         return false;
     }
     vm->memory_limit_reported = true;
-    vm_runtime_error(vm, "Memory limit of %llu bytes exceeded.",
-                     (unsigned long long)vm->memory_limit);
-    snprintf(vm->last_error_kind, sizeof(vm->last_error_kind), "MemoryError");
+    char message[96];
+    snprintf(message, sizeof(message), "Memory limit of %llu bytes exceeded.",
+             (unsigned long long)vm->memory_limit);
+    vm_raise_error(vm, "MemoryError", message);
     return true;
 }
 

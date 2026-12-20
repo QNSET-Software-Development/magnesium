@@ -4,8 +4,13 @@
 #include <mg/magnesium.hpp>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <string>
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <optional>
@@ -664,6 +669,14 @@ static void test_collection_mutators_report_success() {
     assert(dict.set(vm, key, mg::Value::int_val(1)));
     assert(dict.set(vm, key, mg::Value::int_val(2)));
     assert(dict.get(key)->as_int() == 2);
+
+    // Keys of any value: 1.0 and 1 are one key; null is not a key.
+    assert(dict.set_value(vm, mg::Value::number_val(1.0), mg::Value::int_val(3)));
+    assert(dict.get_value(mg::Value::int_val(1))->as_int() == 3);
+    assert(!mg::MgDict::is_valid_key(mg::Value::null()));
+    assert(!dict.set_value(vm, mg::Value::null(), mg::Value::int_val(1)));
+    assert(dict.del_value(mg::Value::int_val(1)));
+    assert(!dict.get_value(mg::Value::number_val(1.0)).has_value());
 }
 
 static void test_new_array_value() {
@@ -708,6 +721,31 @@ static void test_clear_error() {
     vm.clear_error();
 }
 
+static void test_compile_errors() {
+    mg::Vm vm;
+    assert(!vm.compile_named("let total = 0\nprint(totl)\n", "places.mg"));
+    auto errors = vm.compile_errors();
+    assert(errors.size() == 1);
+    assert(errors[0].file == "places.mg");
+    assert(errors[0].line == 2 && errors[0].column == 7 && errors[0].length == 4);
+    assert(errors[0].message == "Undefined variable 'totl'.");
+    assert(errors[0].hint == "The closest name is 'total'.");
+    assert(errors[0].related_line == 0);
+    assert(vm.last_error_column() == 7);
+
+    assert(!vm.compile_named("let items = [1, 2\nprint(items)\n", "places.mg"));
+    errors = vm.compile_errors();
+    assert(errors.size() == 1 && errors[0].related_line == 1 && errors[0].related_column == 13);
+    assert(errors[0].related_label == "the array starts here");
+
+    auto failed = vm.interpret("let x = \"a\" + 1");
+    assert(vm.last_error_hint().find("tostring") != std::string::npos);
+    assert(failed.is_err() && failed.error().mg_error().has_value());
+    assert(failed.error().mg_error()->hint().find("tostring") != std::string::npos);
+    assert(vm.compile_named("let fine = 1\n", "fine.mg"));
+    assert(vm.compile_errors().empty());
+}
+
 static void test_interpret_result_ok() {
     mg::Vm vm;
     auto result = vm.interpret("let x = 1");
@@ -729,6 +767,133 @@ struct TestEntry {
     const char* name;
     TestFn fn;
 };
+
+static std::string runtime_error_kind(const mg::InterpretResult& result) {
+    assert(result.is_err());
+    assert(result.error().kind() == mg::InterpretErrorKind::RuntimeError);
+    assert(result.error().mg_error().has_value());
+    return result.error().mg_error()->kind();
+}
+
+static void test_versions() {
+    assert(mg::version() == "1.3.0");
+    assert(mg::version_number() == 10300);
+    assert(mg::bytecode_format() == 0x0111);
+}
+
+static void test_host_call() {
+    mg::Vm vm;
+    assert(vm.interpret("@pair = fn(a, b) return a + b, a * b end\n"
+                        "@broken = fn() return 1 + \"x\" end\n").is_ok());
+    std::vector<mg::Value> results;
+    auto pair = *vm.get_global("pair");
+    assert(vm.call(pair, {mg::Value::auto_val(2), mg::Value::auto_val(3)}, &results).is_ok());
+    assert(results.size() == 2);
+    assert(results[0].as_numeric() == 5 && results[1].as_numeric() == 6);
+
+    auto result = vm.call(*vm.get_global("broken"), {}, &results);
+    assert(runtime_error_kind(result) == "RuntimeError");
+    assert(result.error().mg_error()->message().find("Arithmetic needs numbers") != std::string::npos);
+}
+
+static void test_host_call_from_native() {
+    mg::Vm vm;
+    vm.register_native_fn("apply", 2, [](mg::NativeContext& ctx) {
+        std::vector<mg::Value> out;
+        auto result = ctx.vm().call(ctx.expect_arg(0), {ctx.expect_arg(1)}, &out);
+        if (result.is_err()) return ctx.error("CallbackError", result.error().to_string());
+        return mg::Value::auto_val(out[0].as_numeric() * 10);
+    });
+    assert(vm.interpret("@ok = apply(fn(v) return v + 1 end, 4)\n"
+                        "let value, err = apply(fn(v) return v + \"x\" end, 1)\n"
+                        "@kind = err.kind\n").is_ok());
+    assert(vm.get_global("ok")->as_numeric() == 50);
+    assert(vm.get_global("kind")->try_as_string() == std::string_view("CallbackError"));
+}
+
+static void test_host_resume() {
+    mg::Vm vm;
+    assert(vm.interpret("@co = coroutine.create(fn() coroutine.yield(1, 2) return 3 end)").is_ok());
+    auto co = *vm.get_global("co");
+    std::vector<mg::Value> results;
+    bool finished = true;
+    assert(vm.resume(co, &results, &finished).is_ok());
+    assert(!finished && results.size() == 2 && results[1].as_numeric() == 2);
+    assert(vm.resume(co, &results, &finished).is_ok());
+    assert(finished && results.size() == 1 && results[0].as_numeric() == 3);
+    assert(runtime_error_kind(vm.resume(co, &results, &finished)) == "StateError");
+}
+
+static void test_module_resolver() {
+    mg::Vm vm;
+    vm.set_sandbox(true);
+    auto source = std::make_shared<std::string>("export fn twice(n) return n * 2 end");
+    vm.set_module_resolver([source](const std::string& importer, const std::string& path)
+            -> std::optional<std::pair<std::string, std::string>> {
+        if (path == "util") return std::make_pair(std::string("plugin:util"), *source);
+        if (path == "throws") throw std::runtime_error("resolver failure");
+        (void)importer;
+        return std::nullopt;
+    });
+    const std::string plugin = "import \"util\" as u\n@result = u.twice(21)\n";
+    assert(vm.interpret_named(plugin, "plugin:main").is_ok());
+    assert(vm.get_global("result")->as_numeric() == 42);
+
+    *source = "export fn twice(n) return n * 3 end";
+    assert(vm.forget_module("plugin:util"));
+    assert(vm.interpret_named(plugin, "plugin:main").is_ok());
+    assert(vm.get_global("result")->as_numeric() == 63);
+    assert(vm.forget_all_modules());
+
+    assert(!vm.compile_named("import \"throws\"\n", "plugin:main").has_value());
+    vm.clear_module_resolver();
+    assert(!vm.compile_named(plugin, "plugin:main").has_value());
+}
+
+static void test_hook_budget_and_ticks() {
+    mg::Vm vm;
+    int calls = 0;
+    vm.set_hook(5000, [&calls](const mg::HookInfo& info, mg::Vm& owner) {
+        calls++;
+        if (info.ticks >= 5000) {
+            owner.raise_error("BudgetError", "The tick budget is used up.");
+            return false;
+        }
+        return true;
+    });
+    assert(runtime_error_kind(vm.interpret("let i = 0\nloop\n    i += 1\nend\n")) == "BudgetError");
+    assert(calls == 1 && vm.ticks() >= 5000);
+
+    vm.set_hook(1, [](const mg::HookInfo&, mg::Vm&) -> bool { throw std::runtime_error("hook failure"); });
+    assert(runtime_error_kind(vm.interpret("for i in 0..10\n    let x = i\nend\n")) == "HookError");
+    vm.clear_hook();
+    assert(vm.interpret("for i in 0..10\n    let x = i\nend\n").is_ok());
+}
+
+static void test_bytecode_from_memory_and_peak_memory() {
+    mg::Vm vm;
+    auto fn = vm.compile_named("@answer = 6 * 7\n", "memory.mg");
+    assert(fn.has_value());
+    const std::string path = "mg_cpp_memory_load.mgc";
+    assert(vm.save_bytecode(*fn, path));
+    std::ifstream file(path, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    file.close();
+    std::remove(path.c_str());
+
+    mg::Vm loader;
+    auto loaded = loader.load_bytecode_from_memory(bytes.data(), bytes.size());
+    assert(loaded.has_value());
+    assert(loader.run_function(*loaded).is_ok());
+    assert(loader.get_global("answer")->as_numeric() == 42);
+    assert(!loader.load_bytecode_from_memory(bytes.data(), bytes.size() - 1).has_value());
+    assert(loader.last_error_message().find("truncated") != std::string::npos);
+
+    loader.reset_peak_bytes_allocated();
+    size_t before = loader.peak_bytes_allocated();
+    assert(loader.interpret("let rows = []\nfor i in 0..1000\n    push(rows, [i, i, i, i])\nend\n").is_ok());
+    assert(loader.peak_bytes_allocated() > before);
+}
 
 static TestEntry tests[] = {
     {"vm_create_and_drop", test_vm_create_and_drop},
@@ -789,8 +954,16 @@ static TestEntry tests[] = {
     {"set_global_number_and_bool", test_set_global_number_and_bool},
     {"set_global_string", test_set_global_string},
     {"clear_error", test_clear_error},
+    {"compile_errors", test_compile_errors},
     {"interpret_result_ok", test_interpret_result_ok},
     {"vm_introspection", test_vm_introspection},
+    {"versions", test_versions},
+    {"host_call", test_host_call},
+    {"host_call_from_native", test_host_call_from_native},
+    {"host_resume", test_host_resume},
+    {"module_resolver", test_module_resolver},
+    {"hook_budget_and_ticks", test_hook_budget_and_ticks},
+    {"bytecode_from_memory_and_peak_memory", test_bytecode_from_memory_and_peak_memory},
 };
 
 int main() {

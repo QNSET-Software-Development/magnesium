@@ -165,7 +165,7 @@ if (-not $Filter -or $cliNulTest -like "*$Filter*") {
         $nulStderr = [string]$run.Stderr
         if ($run.Exited -and $run.ExitCode -eq 65 -and
                 [string]::IsNullOrWhiteSpace($nulStdout) -and
-                $nulStderr -match "embedded NUL byte" -and
+                $nulStderr -match "contains a NUL byte" -and
                 $nulStderr -notmatch "before|after") {
             Write-Host "  PASS  $cliNulTest" -ForegroundColor Green
             $Passed++

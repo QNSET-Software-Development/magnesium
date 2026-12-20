@@ -1,0 +1,6 @@
+error: This hex number is too large.
+ --> tests/test_error_hex_too_large.mg:2:7
+  |
+2 | print(0x20_0000_0000_0001)
+  |       ^^^^^^^^^^^^^^^^^^^
+  = hint: The limit is 0x20_0000_0000_0000 (2^53). Past it, whole numbers are not exact.

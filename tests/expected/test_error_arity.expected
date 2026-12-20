@@ -1,2 +1,6 @@
-Expected 1 argument but got 0.
-[line 5] in tests/test_error_arity.mg()
+error[RuntimeError]: one() takes 1 argument, but this call passes 0.
+ --> tests/test_error_arity.mg:5:1
+  |
+5 | one()
+  | ^^^
+  = hint: Pass one value for each parameter.

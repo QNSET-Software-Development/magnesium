@@ -1,7 +1,69 @@
-[line 5] Error at 'Rde': Enum 'Color' has no member 'Rde'.
-[line 6] Error at 'Purple': Enum 'Color' has no member 'Purple'.
-[line 7] Error at 'Yellow': Enum 'Color' has no member 'Yellow'.
-[line 8] Error at 'Pink': Enum 'Color' has no member 'Pink'.
-[line 14] Error at 'Grene': Enum 'Color' has no member 'Grene'.
-[line 16] Error at 'Bleu': Enum 'Color' has no member 'Bleu'.
-[line 20] Error at 'Teal': Enum 'Color' has no member 'Teal'.
+error: Enum 'Color' has no member 'Rde'.
+ --> tests/test_error_enum_member.mg:5:13
+  |
+3 | enum Color { Red, Green, Blue }
+  |      ----- the enum is declared here
+ ...
+5 | print(Color.Rde)
+  |             ^^^ not a member of Color
+  = hint: The closest member is 'Red'.
+
+error: Enum 'Color' has no member 'Purple'.
+ --> tests/test_error_enum_member.mg:6:13
+  |
+3 | enum Color { Red, Green, Blue }
+  |      ----- the enum is declared here
+ ...
+6 | print(Color<"Purple">)
+  |             ^^^^^^^^ not a member of Color
+  = hint: Its members are Red, Green, Blue.
+
+error: Enum 'Color' has no member 'Yellow'.
+ --> tests/test_error_enum_member.mg:7:13
+  |
+3 | enum Color { Red, Green, Blue }
+  |      ----- the enum is declared here
+ ...
+7 | print(Color["Yellow"])
+  |             ^^^^^^^^ not a member of Color
+  = hint: Its members are Red, Green, Blue.
+
+error: Enum 'Color' has no member 'Pink'.
+ --> tests/test_error_enum_member.mg:8:19
+  |
+3 | enum Color { Red, Green, Blue }
+  |      ----- the enum is declared here
+ ...
+8 | let maybe = Color.Pink?
+  |                   ^^^^ not a member of Color
+  = hint: Its members are Red, Green, Blue.
+
+error: Enum 'Color' has no member 'Grene'.
+  --> tests/test_error_enum_member.mg:14:22
+   |
+ 3 | enum Color { Red, Green, Blue }
+   |      ----- the enum is declared here
+  ...
+14 |         return Color.Grene
+   |                      ^^^^^ not a member of Color
+   = hint: The closest member is 'Green'.
+
+error: Enum 'Color' has no member 'Bleu'.
+  --> tests/test_error_enum_member.mg:16:18
+   |
+ 3 | enum Color { Red, Green, Blue }
+   |      ----- the enum is declared here
+  ...
+16 |     return Color.Bleu()
+   |                  ^^^^ not a member of Color
+   = hint: The closest member is 'Blue'.
+
+error: Enum 'Color' has no member 'Teal'.
+  --> tests/test_error_enum_member.mg:20:11
+   |
+ 3 | enum Color { Red, Green, Blue }
+   |      ----- the enum is declared here
+  ...
+20 |     Color.Teal
+   |           ^^^^ not a member of Color
+   = hint: Its members are Red, Green, Blue.

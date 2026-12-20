@@ -1,0 +1,6 @@
+error[RuntimeError]: A dict key cannot be null.
+ --> tests/test_error_dict_key_null.mg:4:7
+  |
+4 | scores[player] = 10
+  |       ^^^^^^^^
+  = hint: null stands for a missing key.

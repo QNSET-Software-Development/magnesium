@@ -71,17 +71,23 @@ Block comments:
 
 ## How to Read Errors
 
-When Magnesium reports an error, start with the line number:
+When Magnesium reports an error, it shows where the problem is and how to fix it:
 
 ```text
-[line 3] Error at 'name': Undefined variable.
+error: Undefined variable 'name'.
+ --> hello.mg:3:7
+  |
+3 | print(name)
+  |       ^^^^ not found
+  = hint: Declare it first with 'let name = ...', or check the spelling.
 ```
 
 Read it as:
 
-- The problem is near line 3.
-- The token `name` is where the compiler got confused.
-- The message tells you what rule was broken.
+- The first line says what is wrong.
+- `hello.mg:3:7` is the file, then line 3, column 7.
+- The `^^^^` marks the exact code the error is about.
+- The hint tells you how to fix it.
 
 Fix the first error first. Later errors are sometimes caused by the first one.
 

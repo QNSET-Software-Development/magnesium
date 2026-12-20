@@ -1,3 +1,8 @@
-Struct 'P' has no field 'missing'.
-[line 7] in set()
-[line 10] in tests/test_error_unknown_field.mg()
+error[RuntimeError]: P has no field 'missing'.
+ --> tests/test_error_unknown_field.mg:7:10
+  |
+7 |     self.missing = 1
+  |          ^^^^^^^
+  = hint: Its only field is x.
+  at set (tests/test_error_unknown_field.mg:7:10)
+  at <script> (tests/test_error_unknown_field.mg:10:3)

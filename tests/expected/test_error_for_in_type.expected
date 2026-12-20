@@ -1,5 +1,9 @@
 3
 2
-A for loop expected an array or a dict, got string.
-[line 4] in count_items()
-[line 12] in tests/test_error_for_in_type.mg()
+error[RuntimeError]: A for loop needs an array or a dict, but got a string ("abc").
+ --> tests/test_error_for_in_type.mg:4:17
+  |
+4 |     for item in items
+  |                 ^^^^^
+  at count_items (tests/test_error_for_in_type.mg:4:17)
+  at <script> (tests/test_error_for_in_type.mg:12:7)

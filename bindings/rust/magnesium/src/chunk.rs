@@ -45,6 +45,20 @@ impl MgChunk {
         }
         Some(*(*self.0).lines.add(offset as usize))
     }
+
+    /// The 1-based byte column of the source text the instruction at
+    /// `offset` came from, and the length of that text; `(0, 0)` when
+    /// unknown.
+    pub unsafe fn column(&self, offset: libc::c_int) -> Option<(libc::c_int, libc::c_int)> {
+        if offset < 0 || offset >= (*self.0).count {
+            return None;
+        }
+        if (*self.0).columns.is_null() {
+            return Some((0, 0));
+        }
+        let place = *(*self.0).columns.add(offset as usize);
+        Some((place & 0xFFFF, (place >> 16) & 0x7FFF))
+    }
 }
 
 pub fn chunk_init(chunk: &mut sys::Chunk) {

@@ -1,5 +1,5 @@
 // ============================================
-// Magnesium v1.1: Feature Showcase
+// Magnesium: Feature Showcase
 // ============================================
 
 // --- Variables ---
@@ -26,6 +26,9 @@ print(6 * 7)
 print(100 / 4)
 print(17 % 5)
 print(-42)
+print(0xFF)
+print(1_000_000)
+print(2.5e3)
 
 // --- Comparison & Logic ---
 print("--- Comparison ---")
@@ -81,6 +84,24 @@ loop
 end
 print(n)
 
+// While loop
+let countdown = 3
+while countdown > 0
+    countdown -= 1
+end
+print(countdown)
+
+// Range with a step
+for i in 10..=0 step -5
+    print(i)
+end
+
+// Several targets at once: every value is computed first
+let a, b = 1, 2
+a, b = b, a
+print(a)
+print(b)
+
 // --- Arrays ---
 print("--- Arrays ---")
 let colors = ["red", "green", "blue"]
@@ -94,9 +115,25 @@ end
 // --- Dictionaries ---
 print("--- Dictionaries ---")
 let config = &< host = "localhost", port = 8080 >
-print(config<"host">)
-config<"debug"> = true
-print(config<"debug">)
+print(config["host"])
+config["debug"] = true
+print(config.debug)
+
+// Keys can be any value except null and nan
+let names = &< 1 = "one", 2 = "two" >
+print(names[2])
+
+// In a function, ? passes a missing key on as an error value
+fn lookup(d, key)
+    return d[key]?
+end
+let port, err = lookup(config, "timeout")
+print(err.message)
+
+// --- Bits ---
+print("--- Bits ---")
+print(bit.band(0xF0, 0x3C))
+print(bit.lshift(1, 4))
 
 // --- Functions ---
 print("--- Functions ---")

@@ -177,7 +177,7 @@ public:
                         vm_last_error_file(vm),
                         vm_last_error_line(vm),
                         vm_last_error_function(vm),
-                        "")));
+                        vm_last_error_hint(vm))));
         }
         return from_raw(raw);
     }

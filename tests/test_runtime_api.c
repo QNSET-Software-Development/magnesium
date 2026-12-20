@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <locale.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -7,6 +8,7 @@
 #include <string.h>
 
 #include "magnesium.h"
+#include "lsp.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -58,7 +60,15 @@ static Value assert_compact_stack(VM *vm, int arg_count, Value *args) {
         if (frame_top > expected_top) expected_top = frame_top;
     }
     assert(vm->stack_top == expected_top);
+    /* A return leaves its registers above the top until the next collection
+       clears them (see gc.c), so the high-water mark can be above the top. */
+    assert(vm->stack_size >= expected_top);
+    int high_water = vm->stack_size;
+    gc_collect(vm);
     assert(vm->stack_size == expected_top);
+    for (int i = expected_top; i < high_water; i++) {
+        assert(vm->stack[i] == NULL_VAL);
+    }
     return TRUE_VAL;
 }
 
@@ -1305,6 +1315,171 @@ static void test_host_cancel_stops_join_and_children(void) {
     vm_delete(vm);
 }
 
+/* The language server, driven in process: each message's responses and
+   notifications are collected, one per line. */
+typedef struct {
+    char text[65536];
+    size_t length;
+} LspCapture;
+
+static void lsp_capture(const char *json, void *userdata) {
+    LspCapture *capture = (LspCapture *)userdata;
+    size_t length = strlen(json);
+    assert(capture->length + length + 2 < sizeof(capture->text));
+    memcpy(capture->text + capture->length, json, length);
+    capture->length += length;
+    capture->text[capture->length++] = '\n';
+    capture->text[capture->length] = '\0';
+}
+
+static const char *lsp_send(LspCapture *capture, const char *message, int *exit_code) {
+    capture->length = 0;
+    capture->text[0] = '\0';
+    int code = mg_lsp_handle_message(message);
+    if (exit_code) *exit_code = code;
+    return capture->text;
+}
+
+static void test_language_server(void) {
+    static LspCapture capture;
+    mg_lsp_reset();
+    mg_lsp_set_sink(lsp_capture, &capture);
+    int code = 0;
+    const char *out;
+
+    /* Ids come back as the client wrote them, numbers or strings. */
+    out = lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+                   &code);
+    assert(code == -1);
+    assert(strstr(out, "\"id\":1,") != NULL);
+    assert(strstr(out, "\"enumMember\"") != NULL && strstr(out, "\"defaultLibrary\"") != NULL);
+    out = lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}", NULL);
+    assert(out[0] == '\0');
+
+    /* An unknown request gets "method not found"; an unknown notification
+       gets nothing. */
+    out = lsp_send(&capture,
+                   "{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"method\":\"workspace/unknown\"}", NULL);
+    assert(strstr(out, "\"id\":\"req-7\"") != NULL && strstr(out, "-32601") != NULL);
+    out = lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{}}",
+                   NULL);
+    assert(out[0] == '\0');
+
+    /* Diagnostics mark the exact text, with the hint and a related place. */
+    out = lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":"
+        "{\"uri\":\"untitled:a\",\"languageId\":\"magnesium\",\"version\":1,"
+        "\"text\":\"let total = 0\\nprint(totl)\\n\"}}}", NULL);
+    assert(strstr(out, "publishDiagnostics") != NULL);
+    assert(strstr(out, "\"start\":{\"line\":1,\"character\":6},"
+                       "\"end\":{\"line\":1,\"character\":10}") != NULL);
+    assert(strstr(out, "Undefined variable 'totl'.\\nhint: The closest name is 'total'.") != NULL);
+    out = lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":"
+        "{\"uri\":\"untitled:a\",\"version\":2},\"contentChanges\":[{"
+        "\"text\":\"let items = [1, 2\\nprint(items)\\n\"}]}}", NULL);
+    assert(strstr(out, "Expected ']' to close the array.") != NULL);
+    assert(strstr(out, "\"relatedInformation\":[{\"location\":{\"uri\":\"untitled:a\","
+                       "\"range\":{\"start\":{\"line\":0,\"character\":12}") != NULL);
+    assert(strstr(out, "the array starts here") != NULL);
+    out = lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":"
+        "{\"uri\":\"untitled:a\",\"version\":3},\"contentChanges\":[{"
+        "\"text\":\"fn add(a, b)\\n    return a + b\\nend\\nlet total = add(1, 2)\\n"
+        "print(math.sqrt(total))\\n\"}]}}", NULL);
+    assert(strstr(out, "\"diagnostics\":[]") != NULL);
+
+    /* Semantic tokens: names only, with standard types and modifiers. */
+    out = lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/semanticTokens/full\","
+        "\"params\":{\"textDocument\":{\"uri\":\"untitled:a\"}}}", NULL);
+    assert(strstr(out, "\"data\":[0,3,3,5,1,0,4,1,7,1,0,3,1,7,1,1,11,1,7,0,0,4,1,7,0,"
+                       "2,4,5,8,1,0,8,3,5,0,1,0,5,5,4,0,6,4,0,4,0,5,4,5,4,0,5,5,8,0]") != NULL);
+
+    /* The formatter indents a while loop, and completion knows while, step
+       and the bit module. */
+    lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":"
+        "{\"uri\":\"untitled:b\",\"languageId\":\"magnesium\",\"version\":1,"
+        "\"text\":\"while n < 3\\nn += 1\\nend\\nbit.\\n\"}}}", NULL);
+    out = lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\","
+        "\"params\":{\"textDocument\":{\"uri\":\"untitled:b\"}}}", NULL);
+    assert(strstr(out, "\"newText\":\"while n < 3\\n    n += 1\\nend\\nbit.\\n\"") != NULL);
+    out = lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{"
+        "\"textDocument\":{\"uri\":\"untitled:b\"},\"position\":{\"line\":3,\"character\":4}}}",
+        NULL);
+    assert(strstr(out, "\"label\":\"band\"") != NULL && strstr(out, "\"label\":\"while\"") == NULL);
+    out = lsp_send(&capture,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{"
+        "\"textDocument\":{\"uri\":\"untitled:b\"},\"position\":{\"line\":0,\"character\":2}}}",
+        NULL);
+    assert(strstr(out, "Repeats its body while the condition is true") != NULL);
+
+    /* exit says whether shutdown came first. */
+    lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", &code);
+    assert(code == 1);
+    out = lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\"}", NULL);
+    assert(strstr(out, "\"id\":6,\"result\":null") != NULL);
+    lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", &code);
+    assert(code == 0);
+
+    mg_lsp_set_sink(NULL, NULL);
+    mg_lsp_reset();
+}
+
+/* A failed compile keeps every error with its place, label, hint and
+   related place, and the first one is also the last error. */
+static void test_compile_errors(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm->suppress_error_output = true;
+    static const char *source =
+        "let total = 0\n"
+        "print(totl)\n"
+        "const LIMIT = 3\n"
+        "LIMIT = 4\n";
+    assert(vm_compile_named(vm, source, "errors_api.mg") == NULL);
+    assert(vm_compile_error_count(vm) == 2);
+    assert(strcmp(vm_last_error_kind(vm), "CompileError") == 0);
+    assert(strcmp(vm_last_error(vm), "Undefined variable 'totl'.") == 0);
+    assert(vm_last_error_line(vm) == 2 && vm_last_error_column(vm) == 7);
+
+    MgCompileError error;
+    assert(vm_compile_error(vm, 0, &error));
+    assert(strcmp(error.file, "errors_api.mg") == 0);
+    assert(error.line == 2 && error.column == 7 && error.length == 4);
+    assert(strcmp(error.label, "not found") == 0);
+    assert(strcmp(error.hint, "The closest name is 'total'.") == 0);
+    assert(error.related_line == 0 && strcmp(error.related_label, "") == 0);
+
+    assert(vm_compile_error(vm, 1, &error));
+    assert(strcmp(error.message, "Cannot assign to 'LIMIT': it is a constant.") == 0);
+    assert(error.line == 4 && error.column == 1 && error.length == 5);
+    assert(error.related_line == 3 && error.related_column == 7 && error.related_length == 5);
+    assert(strcmp(error.related_label, "declared as a constant here") == 0);
+    assert(!vm_compile_error(vm, 2, &error));
+    assert(!vm_compile_error(vm, -1, &error));
+
+    /* An unclosed block points at the line that opened it. */
+    assert(vm_compile_named(vm, "if true then\n    print(1)\n", "open.mg") == NULL);
+    assert(vm_compile_error_count(vm) == 1);
+    assert(vm_compile_error(vm, 0, &error));
+    assert(error.line == 1 && error.column == 1 && error.length == 2);
+    assert(strcmp(error.message, "This 'if' block has no 'end'.") == 0);
+    assert(strcmp(error.label, "never closed") == 0);
+
+    /* A compile that works, and vm_clear_error, leave no errors. */
+    assert(vm_compile_named(vm, "let ok = 1\n", "fine.mg") != NULL);
+    assert(vm_compile_error_count(vm) == 0);
+    assert(vm_compile_named(vm, "print(nope)\n", "again.mg") == NULL);
+    vm_clear_error(vm);
+    assert(vm_compile_error_count(vm) == 0);
+    assert(strcmp(vm_last_error_kind(vm), "") == 0);
+    vm_delete(vm);
+}
+
 static void test_anonymous_function_in_errors(void) {
     /* An anonymous function is <fn> in the error, not "script". */
     VM *vm = vm_new();
@@ -1318,7 +1493,10 @@ static void test_anonymous_function_in_errors(void) {
         "end)\n";
     assert(vm_interpret_named(vm, source, "anonymous_api.mg") == INTERPRET_RUNTIME_ERROR);
     assert(strcmp(vm_last_error_function(vm), "<fn>") == 0);
-    assert(strstr(vm_last_error_trace(vm), "[line 5] in <fn>()") != NULL);
+    assert(strstr(vm_last_error_trace(vm), "  at <fn> (anonymous_api.mg:5:") != NULL);
+    assert(strstr(vm_last_error_trace(vm), "  at apply (anonymous_api.mg:2:") != NULL);
+    assert(vm_last_error_line(vm) == 5 && vm_last_error_column(vm) == 14);
+    assert(strstr(vm_last_error_hint(vm), "tostring") != NULL);
 
     /* Top-level code compiled without a name is named "<script>", as with
        vm_compile, so it is never taken for an anonymous function. */
@@ -1910,12 +2088,15 @@ static void test_invalid_writes(void) {
         const char *message;
     } cases[] = {
         {"let n = null\nn.x = 1\n",
-         "Cannot set field 'x': only structs and dicts have fields, got null."},
+         "Cannot set the field 'x' on null."},
         {"let s = \"text\"\ns.x = 1\n",
-         "Cannot set field 'x': only structs and dicts have fields, got string."},
-        {"let items = [1]\nitems[\"x\"] = 1\n", "Array index must be a number, got string."},
-        {"let d = &<>\nd[1] = 2\n", "Dictionary key must be a string, got number."},
-        {"let n = 5\nn[0] = 1\n", "Only arrays and dicts can be assigned by index, got number."},
+         "Cannot set the field 'x' on a string (\"text\")."},
+        {"let items = [1]\nitems[\"x\"] = 1\n",
+         "An array index must be a number, but got a string (\"x\")."},
+        {"let d = &<>\nd[null] = 2\n",
+         "A dict key cannot be null."},
+        {"let n = 5\nn[0] = 1\n",
+         "Cannot set an index on a number (5)."},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         assert(vm_interpret_named(vm, cases[i].source, "<api-writes>") ==
@@ -2067,7 +2248,7 @@ static void test_enum_is_read_only(void) {
     };
     for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
         assert(vm_interpret_named(vm, writes[i], "<api-enum-write>") == INTERPRET_RUNTIME_ERROR);
-        assert(strstr(vm_last_error(vm), "enums are read-only") != NULL);
+        assert(strstr(vm_last_error(vm), "an enum") != NULL);
     }
     assert(dict->count == 2);
     assert(dict_get(dict, red, &value) && AS_NUMBER(value) == 0);
@@ -2152,6 +2333,584 @@ static void test_int_string_cache_is_weak(void) {
     vm_delete(vm);
 }
 
+static unsigned char *read_whole_file(const char *path, size_t *size) {
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    assert(fseek(file, 0, SEEK_END) == 0);
+    long length = ftell(file);
+    assert(length > 0);
+    rewind(file);
+    unsigned char *bytes = malloc((size_t)length);
+    assert(bytes != NULL);
+    assert(fread(bytes, 1, (size_t)length, file) == (size_t)length);
+    fclose(file);
+    *size = (size_t)length;
+    return bytes;
+}
+
+static void assert_load_error(VM *vm, const char *expected_part) {
+    assert(strcmp(vm_last_error_kind(vm), "BytecodeError") == 0);
+    assert(strstr(vm_last_error(vm), expected_part) != NULL);
+}
+
+static void test_versions_and_bytecode_from_memory(void) {
+    assert(strcmp(mg_version(), MG_VERSION_STRING) == 0);
+    assert(mg_version_number() == MG_VERSION_NUMBER);
+    assert(MG_VERSION_NUMBER == MG_VERSION_MAJOR * 10000 + MG_VERSION_MINOR * 100 + MG_VERSION_PATCH);
+    assert(mg_bytecode_format() == 0x0111);
+
+    const char *path = "tests/.runtime_api_memory_load.mgc";
+    VM *writer = vm_new();
+    assert(writer != NULL);
+    ObjFunction *function = vm_compile_named(writer,
+        "fn twice(n) return n * 2 end\n"
+        "let @answer = twice(21)\n", "<api-memory-load>");
+    assert(function != NULL);
+    assert(vm_save_bytecode(writer, function, path));
+    vm_delete(writer);
+
+    size_t size = 0;
+    unsigned char *bytes = read_whole_file(path, &size);
+    remove(path);
+
+    /* The image runs the same from memory as from a file. */
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    ObjFunction *loaded = vm_load_bytecode_from_memory(vm, bytes, size);
+    assert(loaded != NULL);
+    assert(vm_run_function(vm, loaded) == INTERPRET_OK);
+    Value answer = NULL_VAL;
+    assert(vm_get_global_value(vm, "answer", &answer));
+    assert(IS_NUMERIC(answer) && AS_NUMBER(answer) == 42);
+
+    /* Every rejection says why. */
+    assert(vm_load_bytecode_from_memory(vm, bytes, size - 1) == NULL);
+    assert_load_error(vm, "truncated, damaged or fails verification");
+
+    unsigned char *longer = malloc(size + 1);
+    assert(longer != NULL);
+    memcpy(longer, bytes, size);
+    longer[size] = 0;
+    assert(vm_load_bytecode_from_memory(vm, longer, size + 1) == NULL);
+    assert_load_error(vm, "truncated, damaged or fails verification");
+    free(longer);
+
+    bytes[0] = 0x10;  /* format 1.16, which 1.2.0 wrote, instead of 1.17 */
+    assert(vm_load_bytecode_from_memory(vm, bytes, size) == NULL);
+    assert_load_error(vm, "This bytecode is format 1.16; Magnesium " MG_VERSION_STRING
+                          " reads format 1.17.");
+    bytes[0] = 0x11;
+
+    bytes[3] = 'X';
+    assert(vm_load_bytecode_from_memory(vm, bytes, size) == NULL);
+    assert_load_error(vm, "Not a Magnesium bytecode file.");
+    bytes[3] = 0x4D;
+
+    assert(vm_load_bytecode_from_memory(vm, NULL, 0) == NULL);
+    assert_load_error(vm, "Not a Magnesium bytecode file.");
+    assert(vm_load_bytecode(vm, "tests/.runtime_api_missing.mgc") == NULL);
+    assert_load_error(vm, "Cannot open the file.");
+
+    /* A successful load clears the previous error. */
+    assert(vm_load_bytecode_from_memory(vm, bytes, size) != NULL);
+    assert(vm_last_error(vm)[0] == '\0');
+    free(bytes);
+    vm_delete(vm);
+}
+
+static Value global_or_fail(VM *vm, const char *name) {
+    Value value = NULL_VAL;
+    assert(vm_get_global_value(vm, name, &value));
+    return value;
+}
+
+/* host_apply(f, x): calls f(x) from inside the running script, returns 10x. */
+static Value host_apply(VM *vm, int argc, Value *args) {
+    assert(argc == 2);
+    Value result = NULL_VAL;
+    int count = 0;
+    if (vm_call(vm, args[0], 1, &args[1], &result, 1, &count) != INTERPRET_OK) {
+        /* Turn the failure into an error value the script can handle. */
+        char message[256];
+        snprintf(message, sizeof(message), "callback failed: %s", vm_last_error(vm));
+        vm_clear_error(vm);
+        return mg_error_value(vm, "CallbackError", message, NULL);
+    }
+    assert(count == 1);
+    assert(IS_NUMERIC(result));
+    return NUMBER_VAL(AS_NUMBER(result) * 10);
+}
+
+/* host_recurse(f): calls f() from inside the script, without limit. */
+static Value host_recurse(VM *vm, int argc, Value *args) {
+    assert(argc == 1);
+    if (vm_call(vm, args[0], 0, NULL, NULL, 0, NULL) != INTERPRET_OK) return NULL_VAL;
+    return TRUE_VAL;
+}
+
+static void test_host_call(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    assert(vm_interpret_named(vm,
+        "@pair = fn(a, b) return a + b, a * b end\n"
+        "@make_counter = fn()\n"
+        "    let n = 0\n"
+        "    return fn()\n"
+        "        n += 1\n"
+        "        return n\n"
+        "    end\n"
+        "end\n"
+        "@broken = fn(x) return x + \"text\" end\n"
+        "@forever = fn()\n"
+        "    let i = 0\n"
+        "    loop\n"
+        "        i += 1\n"
+        "    end\n"
+        "end\n"
+        "@queue = fn() task.run(fn() @ran = true end) return 1 end\n"
+        "@require = dict.require\n"
+        "@empty = &< >\n"
+        "@text = \"abc\"\n",
+        "<api-host-call>") == INTERPRET_OK);
+
+    /* Between runs, with every result, and with fewer slots than results. */
+    Value args[2] = {NUMBER_VAL(2), NUMBER_VAL(3)};
+    Value results[4] = {NULL_VAL, NULL_VAL, NULL_VAL, NULL_VAL};
+    int count = -1;
+    assert(vm_call(vm, global_or_fail(vm, "pair"), 2, args, results, 4, &count) == INTERPRET_OK);
+    assert(count == 2);
+    assert(AS_NUMBER(results[0]) == 5 && AS_NUMBER(results[1]) == 6);
+    results[1] = NULL_VAL;
+    assert(vm_call(vm, global_or_fail(vm, "pair"), 2, args, results, 1, &count) == INTERPRET_OK);
+    assert(count == 2 && AS_NUMBER(results[0]) == 5 && IS_NULL(results[1]));
+
+    /* Wrong argument count and a value that is not a function. */
+    assert(vm_call(vm, global_or_fail(vm, "pair"), 1, args, results, 4, &count) == INTERPRET_RUNTIME_ERROR);
+    assert(strcmp(vm_last_error(vm), "This function takes 2 arguments, but this call passes 1.") == 0);
+    assert(vm_call(vm, NUMBER_VAL(1), 0, NULL, results, 4, &count) == INTERPRET_RUNTIME_ERROR);
+    assert(strcmp(vm_last_error(vm), "vm_call() needs a function, but got a number (1).") == 0);
+
+    /* Native functions, including one that fails. (The arguments are globals,
+       so no collection can free them while the call is prepared.) */
+    Value text = global_or_fail(vm, "text");
+    assert(vm_call(vm, global_or_fail(vm, "len"), 1, &text, results, 4, &count) == INTERPRET_OK);
+    assert(count == 1 && AS_NUMBER(results[0]) == 3);
+    Value require_args[2] = {global_or_fail(vm, "empty"), text};
+    assert(vm_call(vm, global_or_fail(vm, "require"), 2, require_args, results, 4, &count) == INTERPRET_OK);
+    assert(count == 2 && IS_NULL(results[0]) && IS_ERROR_OBJ(results[1]));
+
+    /* A closure keeps its state from one host call to the next. */
+    assert(vm_call(vm, global_or_fail(vm, "make_counter"), 0, NULL, results, 1, &count) == INTERPRET_OK);
+    VMRoot *counter = vm_root_value(vm, results[0]);
+    for (int i = 1; i <= 3; i++) {
+        assert(vm_call(vm, vm_root_get(counter), 0, NULL, results, 1, &count) == INTERPRET_OK);
+        assert(count == 1 && AS_NUMBER(results[0]) == i);
+    }
+    vm_unroot_value(vm, counter);
+
+    /* A runtime error, the deadline, and tasks queued during the call. */
+    Value one = NUMBER_VAL(1);
+    assert(vm_call(vm, global_or_fail(vm, "broken"), 1, &one, results, 1, &count) == INTERPRET_RUNTIME_ERROR);
+    assert(strstr(vm_last_error(vm), "Arithmetic needs numbers") != NULL);
+    vm_set_deadline(vm, 50);
+    assert(vm_call(vm, global_or_fail(vm, "forever"), 0, NULL, results, 1, &count) == INTERPRET_RUNTIME_ERROR);
+    assert(strcmp(vm_last_error_kind(vm), "DeadlineError") == 0);
+    vm_clear_deadline(vm);
+    assert(vm_call(vm, global_or_fail(vm, "queue"), 0, NULL, results, 1, &count) == INTERPRET_OK);
+    assert(IS_BOOL(global_or_fail(vm, "ran")) && AS_BOOL(global_or_fail(vm, "ran")));
+
+    /* From inside a running script: the script's own state survives, the
+       call survives collections, and a failure reaches the script as an
+       error value. */
+    vm_register_native(vm, "host_apply", host_apply, 2, NULL, NULL);
+    vm_register_native(vm, "host_recurse", host_recurse, 1, NULL, NULL);
+    assert(vm_interpret_named(vm,
+        "let before = \"kept\"\n"
+        "let total = 0\n"
+        "for i in 0..3000\n"
+        "    total += host_apply(fn(v) return [v, [v]][1][0] + 1 end, i)\n"
+        "end\n"
+        "@total = total\n"
+        "@before = before\n"
+        "let value, err = host_apply(fn(v) return v + \"x\" end, 1)\n"
+        "@failed = err.kind\n"
+        "@failed_message = err.message\n",
+        "<api-host-call-nested>") == INTERPRET_OK);
+    assert(AS_NUMBER(global_or_fail(vm, "total")) == 10.0 * (2999.0 * 3000.0 / 2.0 + 3000.0));
+    assert(strcmp(vm_string_chars_resolved(vm, global_or_fail(vm, "before")), "kept") == 0);
+    assert(strcmp(vm_string_chars_resolved(vm, global_or_fail(vm, "failed")), "CallbackError") == 0);
+    assert(strstr(vm_string_chars_resolved(vm, global_or_fail(vm, "failed_message")),
+                  "Arithmetic needs numbers") != NULL);
+
+    /* Host calls inside host calls stop at MG_MAX_HOST_CALL_DEPTH. */
+    assert(vm_interpret_named(vm,
+        "@again = fn() return host_recurse(@again) end\n"
+        "host_recurse(@again)\n",
+        "<api-host-call-depth>") == INTERPRET_RUNTIME_ERROR);
+    assert(strstr(vm_last_error(vm), "host calls are nested") != NULL);
+    vm_delete(vm);
+}
+
+/* host_step(co): resumes co from inside the running script; returns what it
+   yielded or returned, or "failed". */
+static Value host_step(VM *vm, int argc, Value *args) {
+    assert(argc == 1);
+    Value result = NULL_VAL;
+    int count = 0;
+    InterpretResult status = vm_resume(vm, args[0], &result, 1, &count);
+    if (status == INTERPRET_RUNTIME_ERROR) {
+        vm_clear_error(vm);
+        return OBJ_VAL(copy_string(vm, "failed", 6));
+    }
+    return count > 0 ? result : NULL_VAL;
+}
+
+static void test_host_resume(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    assert(vm_interpret_named(vm,
+        "@steps = coroutine.create(fn()\n"
+        "    coroutine.yield(1, 2)\n"
+        "    coroutine.yield(3)\n"
+        "    return \"done\"\n"
+        "end)\n"
+        "@failing = coroutine.create(fn()\n"
+        "    coroutine.yield(1)\n"
+        "    return 1 + \"x\"\n"
+        "end)\n"
+        "@progress = coroutine.create(fn()\n"
+        "    let parts = []\n"
+        "    for i in 0..2000\n"
+        "        push(parts, [i, tostring(i)])\n"
+        "        coroutine.yield(i)\n"
+        "    end\n"
+        "    return len(parts)\n"
+        "end)\n",
+        "<api-host-resume>") == INTERPRET_OK);
+
+    Value results[4];
+    int count = -1;
+    Value steps = global_or_fail(vm, "steps");
+    assert(vm_resume(vm, steps, results, 4, &count) == INTERPRET_YIELD);
+    assert(count == 2 && AS_NUMBER(results[0]) == 1 && AS_NUMBER(results[1]) == 2);
+    assert(vm_resume(vm, steps, results, 4, &count) == INTERPRET_YIELD);
+    assert(count == 1 && AS_NUMBER(results[0]) == 3);
+    assert(vm_resume(vm, steps, results, 4, &count) == INTERPRET_OK);
+    assert(count == 1 && strcmp(vm_string_chars_resolved(vm, results[0]), "done") == 0);
+    assert(vm_resume(vm, steps, results, 4, &count) == INTERPRET_RUNTIME_ERROR);
+    assert(strcmp(vm_last_error_kind(vm), "StateError") == 0);
+    assert(strcmp(vm_last_error(vm), "This coroutine has finished.") == 0);
+    assert(vm_resume(vm, NUMBER_VAL(1), results, 4, &count) == INTERPRET_RUNTIME_ERROR);
+    assert(strcmp(vm_last_error_kind(vm), "TypeError") == 0);
+
+    Value failing = global_or_fail(vm, "failing");
+    assert(vm_resume(vm, failing, results, 4, &count) == INTERPRET_YIELD);
+    assert(vm_resume(vm, failing, results, 4, &count) == INTERPRET_RUNTIME_ERROR);
+    assert(strstr(vm_last_error(vm), "Arithmetic needs numbers") != NULL);
+
+    /* One step per "frame", with collections in between. */
+    Value progress = global_or_fail(vm, "progress");
+    int steps_seen = 0;
+    InterpretResult status;
+    while ((status = vm_resume(vm, progress, results, 1, &count)) == INTERPRET_YIELD) {
+        assert(count == 1 && AS_NUMBER(results[0]) == steps_seen);
+        steps_seen++;
+        if (steps_seen % 500 == 0) gc_collect(vm);
+    }
+    assert(status == INTERPRET_OK && steps_seen == 2000);
+    assert(count == 1 && AS_NUMBER(results[0]) == 2000);
+
+    /* From inside a running script. */
+    vm_register_native(vm, "host_step", host_step, 1, NULL, NULL);
+    assert(vm_interpret_named(vm,
+        "let co = coroutine.create(fn() coroutine.yield(\"a\") return \"b\" end)\n"
+        "@seen = host_step(co) + host_step(co) + host_step(co)\n",
+        "<api-host-resume-nested>") == INTERPRET_OK);
+    assert(strcmp(vm_string_chars_resolved(vm, global_or_fail(vm, "seen")), "abfailed") == 0);
+    vm_delete(vm);
+}
+
+typedef struct {
+    const char *util_source;   /* what "util" resolves to */
+    int calls;
+    char last_importer[64];
+} ResolverState;
+
+static bool test_resolver(VM *vm, const char *importer, const char *path, void *userdata) {
+    ResolverState *state = userdata;
+    state->calls++;
+    snprintf(state->last_importer, sizeof(state->last_importer), "%s", importer);
+    if (strcmp(path, "util") == 0) {
+        return vm_provide_module(vm, "plugin:util", state->util_source, strlen(state->util_source));
+    }
+    if (strcmp(path, "helpers") == 0) {
+        const char *source = "export fn plus_one(n) return n + 1 end\n";
+        return vm_provide_module(vm, "plugin:helpers", source, strlen(source));
+    }
+    if (strcmp(path, "broken") == 0) {
+        const char *source = "export fn oops( return 1 end\n";
+        return vm_provide_module(vm, "plugin:broken", source, strlen(source));
+    }
+    if (strcmp(path, "claimed") == 0) return true;  /* claims it without providing it */
+    return false;
+}
+
+static void test_module_resolver(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm_set_sandbox(vm, true);
+    ResolverState state = {
+        "import \"helpers\" as h\n"
+        "@loads = @loads + 1\n"
+        "export fn twice(n) return h.plus_one(n) * 2 - 2 end\n",
+        0, ""
+    };
+    vm_set_module_resolver(vm, test_resolver, &state);
+    assert(vm_set_global_value(vm, "loads", NUMBER_VAL(0)));
+
+    /* A provided module that imports another one, in sandbox mode. */
+    const char *plugin = "import \"util\" as u\n@result = u.twice(21)\n";
+    assert(vm_interpret_named(vm, plugin, "plugin:main") == INTERPRET_OK);
+    assert(AS_NUMBER(global_or_fail(vm, "result")) == 42);
+    assert(strcmp(state.last_importer, "plugin:util") == 0);
+    assert(AS_NUMBER(global_or_fail(vm, "loads")) == 1);
+
+    /* The module cache: importing again does not run the module again. */
+    assert(vm_interpret_named(vm, plugin, "plugin:main") == INTERPRET_OK);
+    assert(AS_NUMBER(global_or_fail(vm, "loads")) == 1);
+
+    /* Reloading: new source is compiled in, but the cached module is used
+       until it is forgotten. */
+    state.util_source =
+        "@loads = @loads + 1\n"
+        "export fn twice(n) return n * 3 end\n";
+    assert(vm_interpret_named(vm, plugin, "plugin:main") == INTERPRET_OK);
+    assert(AS_NUMBER(global_or_fail(vm, "result")) == 42);
+    assert(vm_forget_module(vm, "plugin:util"));
+    assert(!vm_forget_module(vm, "plugin:util"));
+    assert(vm_interpret_named(vm, plugin, "plugin:main") == INTERPRET_OK);
+    assert(AS_NUMBER(global_or_fail(vm, "result")) == 63);
+    assert(AS_NUMBER(global_or_fail(vm, "loads")) == 2);
+    assert(vm_forget_module(vm, NULL));
+    assert(!vm_forget_module(vm, NULL));
+
+    /* Errors in a provided module, and a module claimed but not provided. */
+    assert(vm_compile_named(vm, "import \"broken\"\n", "plugin:main") == NULL);
+    assert(vm_compile_named(vm, "import \"claimed\"\n", "plugin:main") == NULL);
+
+    /* Anything else falls through to the file search, which a sandbox limits
+       to the module paths. */
+    assert(vm_compile_named(vm, "import \"math\" as m\n", "plugin:main") == NULL);
+    assert(vm_add_module_path(vm, "tests/modules/"));
+    assert(vm_interpret_named(vm, "import \"math\" as m\n@squared = m.square(5)\n",
+                              "plugin:main") == INTERPRET_OK);
+    assert(AS_NUMBER(global_or_fail(vm, "squared")) == 25);
+
+    /* Without the resolver, provided modules are gone. */
+    vm_set_module_resolver(vm, NULL, NULL);
+    int calls = state.calls;
+    assert(vm_compile_named(vm, plugin, "plugin:main") == NULL);
+    assert(state.calls == calls);
+    vm_delete(vm);
+}
+
+typedef struct {
+    int events;
+    int in_f;
+    int on_line[16];
+    uint64_t stop_at;          /* budget: stop once ticks reach it (0 = never) */
+    uint64_t stopped_at;
+    bool remove_self;
+    bool call_back;            /* use vm_call from inside the hook */
+} HookState;
+
+static bool test_hook(VM *vm, const MgHookInfo *info, void *userdata) {
+    HookState *state = userdata;
+    state->events++;
+    if (strcmp(info->function, "f") == 0) state->in_f++;
+    if (info->line >= 0 && info->line < 16) state->on_line[info->line]++;
+    if (state->remove_self) vm_set_hook(vm, NULL, 0, NULL);
+    if (state->call_back) {
+        Value fn = NULL_VAL, result = NULL_VAL;
+        int count = 0;
+        assert(vm_get_global_value(vm, "observe", &fn));
+        assert(vm_call(vm, fn, 0, NULL, &result, 1, &count) == INTERPRET_OK);
+    }
+    if (state->stop_at && info->ticks >= state->stop_at) {
+        state->stopped_at = info->ticks;
+        vm_raise_error(vm, "BudgetError", "The tick budget is used up.");
+        return false;
+    }
+    return true;
+}
+
+static const char *hook_script =
+    "fn f()\n"                 /* line 1 */
+    "    let total = 0\n"      /* 2 */
+    "    for i in 0..10\n"     /* 3 */
+    "        total += i\n"     /* 4 */
+    "    end\n"                /* 5 */
+    "    return total\n"       /* 6 */
+    "end\n"                    /* 7 */
+    "let sum = 0\n"            /* 8 */
+    "for j in 0..5\n"          /* 9 */
+    "    sum += f()\n"         /* 10 */
+    "end\n";                   /* 11 */
+
+static void test_hooks_and_ticks(void) {
+    /* One tick per call, loop entry and loop iteration: in f, 5 loop entries
+       and 50 iterations; in the script, 1 loop entry, 5 calls and 5
+       iterations. A range loop's entry and iterations are on its `for` line.
+       The count is the same with and without a hook. */
+    HookState state = {0};
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm_set_hook(vm, test_hook, 1, &state);
+    assert(vm_interpret_named(vm, hook_script, "hooks.mg") == INTERPRET_OK);
+    assert(state.events == 66 && state.in_f == 55);
+    assert(state.on_line[3] == 55 && state.on_line[4] == 0);
+    assert(state.on_line[9] == 6 && state.on_line[10] == 5);
+    assert(vm_ticks(vm) == 66);
+    vm_delete(vm);
+
+    vm = vm_new();
+    assert(vm_interpret_named(vm, hook_script, "hooks.mg") == INTERPRET_OK);
+    assert(vm_ticks(vm) == 66);
+
+    /* A hook every 10 ticks sees every tenth tick. */
+    memset(&state, 0, sizeof(state));
+    vm_set_hook(vm, test_hook, 10, &state);
+    assert(vm_interpret_named(vm, hook_script, "hooks.mg") == INTERPRET_OK);
+    assert(state.events == 6);
+    assert(vm_ticks(vm) == 132);
+
+    /* A hook that removes itself runs once; one that returns false stops
+       the script with a HookError. */
+    memset(&state, 0, sizeof(state));
+    state.remove_self = true;
+    vm_set_hook(vm, test_hook, 1, &state);
+    assert(vm_interpret_named(vm, hook_script, "hooks.mg") == INTERPRET_OK);
+    assert(state.events == 1);
+    vm_delete(vm);
+
+    /* A tick budget stops a script at the same point on every run. */
+    int stopped_value[2];
+    for (int run = 0; run < 2; run++) {
+        memset(&state, 0, sizeof(state));
+        state.stop_at = 5000;
+        vm = vm_new();
+        vm_set_hook(vm, test_hook, 5000, &state);
+        assert(vm_interpret_named(vm,
+            "let @i = 0\n"
+            "loop\n"
+            "    @i = @i + 1\n"
+            "end\n", "budget.mg") == INTERPRET_RUNTIME_ERROR);
+        assert(strcmp(vm_last_error_kind(vm), "BudgetError") == 0);
+        assert(state.events == 1 && state.stopped_at == 5000);
+        stopped_value[run] = (int)AS_NUMBER(global_or_fail(vm, "i"));
+        vm_delete(vm);
+    }
+    assert(stopped_value[0] == stopped_value[1] && stopped_value[0] > 0);
+
+    /* The hook may call into the VM; it is not called again meanwhile. */
+    memset(&state, 0, sizeof(state));
+    state.call_back = true;
+    vm = vm_new();
+    assert(vm_interpret_named(vm,
+        "@observe = fn()\n"
+        "    let n = 0\n"
+        "    for i in 0..100\n"
+        "        n += i\n"
+        "    end\n"
+        "    return n\n"
+        "end\n", "observe.mg") == INTERPRET_OK);
+    vm_set_hook(vm, test_hook, 1, &state);
+    assert(vm_interpret_named(vm, hook_script, "hooks.mg") == INTERPRET_OK);
+    assert(state.events == 66);
+    vm_delete(vm);
+
+    /* An iteration that skips the body of an `if` jumps straight back to the
+       loop start from the fused test; it still counts as an iteration, so a
+       budget or deadline stops such a loop. */
+    vm = vm_new();
+    assert(vm_interpret_named(vm,
+        "let n = 0\n"
+        "for i in 0..100000\n"
+        "    if i < 0 then n = n + 2 end\n"
+        "end\n", "skip.mg") == INTERPRET_OK);
+    assert(vm_ticks(vm) == 100001);
+    vm_delete(vm);
+}
+
+static void test_dict_value_keys(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    assert(vm_interpret_named(vm, "let @d = &< >", "keys.mg") == INTERPRET_OK);
+    ObjDict *dict = AS_DICT(global_or_fail(vm, "d"));
+
+    assert(dict_key_is_valid(INT_VAL(1)) && dict_key_is_valid(NUMBER_VAL(1.5)));
+    assert(dict_key_is_valid(TRUE_VAL) && dict_key_is_valid(OBJ_VAL(dict)));
+    assert(!dict_key_is_valid(NULL_VAL) && !dict_key_is_valid(NUMBER_VAL(NAN)));
+
+    /* 1.0 and 1 are one key; the first set adds it, the second updates it. */
+    Value out = NULL_VAL;
+    assert(dict_set_value(vm, dict, NUMBER_VAL(1.0), TRUE_VAL));
+    assert(dict_get_value(dict, INT_VAL(1), &out) && out == TRUE_VAL);
+    assert(!dict_set_value(vm, dict, INT_VAL(1), FALSE_VAL));
+    assert(dict_get_value(dict, NUMBER_VAL(1.0), &out) && out == FALSE_VAL);
+
+    /* -0 is stored as 0. */
+    assert(dict_set_value(vm, dict, NUMBER_VAL(-0.0), INT_VAL(7)));
+    assert(dict_get_value(dict, INT_VAL(0), &out) && AS_INT(out) == 7);
+
+    /* An invalid key stores nothing and is never found. */
+    assert(!dict_set_value(vm, dict, NULL_VAL, TRUE_VAL));
+    assert(!dict_get_value(dict, NULL_VAL, &out));
+    assert(!dict_get_value(dict, NUMBER_VAL(NAN), &out));
+
+    assert(dict_set_value(vm, dict, TRUE_VAL, INT_VAL(3)));
+    assert(dict->count == 3);
+    assert(dict_delete_value(dict, NUMBER_VAL(1.0)));
+    assert(!dict_get_value(dict, INT_VAL(1), &out));
+    assert(!dict_delete_value(dict, INT_VAL(1)));
+
+    /* Scripts see the same keys. */
+    assert(vm_interpret_named(vm,
+        "assert(@d[0] == 7 and @d[-0] == 7 and @d[true] == 3 and @d[1] == null)",
+        "keys.mg") == INTERPRET_OK);
+    vm_delete(vm);
+}
+
+static void test_peak_memory(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    gc_collect(vm);
+    vm_reset_peak_bytes_allocated(vm);
+    size_t start = vm_bytes_allocated(vm);
+    assert(vm_peak_bytes_allocated(vm) == start);
+
+    /* About a megabyte of arrays, dropped when the script ends. */
+    assert(vm_interpret_named(vm,
+        "let rows = []\n"
+        "for i in 0..1000\n"
+        "    let row = []\n"
+        "    for j in 0..100\n"
+        "        push(row, j)\n"
+        "    end\n"
+        "    push(rows, row)\n"
+        "end\n", "<api-peak>") == INTERPRET_OK);
+    gc_collect(vm);
+    gc_collect(vm);
+    size_t after = vm_bytes_allocated(vm);
+    size_t peak = vm_peak_bytes_allocated(vm);
+    assert(peak >= start + (size_t)1000 * 100 * sizeof(Value));
+    assert(after < peak);
+
+    vm_reset_peak_bytes_allocated(vm);
+    assert(vm_peak_bytes_allocated(vm) == after);
+    vm_delete(vm);
+}
+
 static jmp_buf fatal_jump;
 static char fatal_message[64];
 
@@ -2199,6 +2958,8 @@ int main(void) {
     test_host_cancel();
     test_host_cancel_stops_join_and_children();
     test_anonymous_function_in_errors();
+    test_compile_errors();
+    test_language_server();
     test_native_error_value();
     test_fused_update_in_try_layout();
     test_host_native_failure_shape();
@@ -2213,6 +2974,13 @@ int main(void) {
     test_constant_limit();
     test_constant_index_matches_scan();
     test_invalid_writes();
+    test_versions_and_bytecode_from_memory();
+    test_host_call();
+    test_host_resume();
+    test_module_resolver();
+    test_hooks_and_ticks();
+    test_peak_memory();
+    test_dict_value_keys();
     test_fatal_error_handler();
     return 0;
 }

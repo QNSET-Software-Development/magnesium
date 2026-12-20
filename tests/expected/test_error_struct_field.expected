@@ -1,0 +1,6 @@
+error: Expected a field name in the struct.
+ --> tests/test_error_struct_field.mg:5:5
+  |
+5 |     5
+  |     ^ found the number 5
+  = hint: List the field names, one per line.

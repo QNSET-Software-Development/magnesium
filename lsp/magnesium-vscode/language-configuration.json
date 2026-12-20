@@ -24,7 +24,7 @@
         ["&<", ">"]
     ],
     "indentationRules": {
-        "increaseIndentPattern": "^\\s*(fn|if|else|elseif|for|loop|struct|enum|try|catch|defer)\\b(?!.*\\bend\\b).*$",
+        "increaseIndentPattern": "^(?!.*\\bend\\b)(\\s*(fn|if|else|elseif|for|while|loop|struct|try|catch)\\b|.*[=(,]\\s*fn\\s*\\().*$",
         "decreaseIndentPattern": "^\\s*(end|else|elseif|catch)\\b.*$"
     }
 }

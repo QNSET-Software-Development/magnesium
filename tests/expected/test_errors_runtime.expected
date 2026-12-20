@@ -1,2 +1,6 @@
-Cannot call value of type number. Only functions and structs are callable.
-[line 1] in tests/test_errors_runtime.mg()
+error[RuntimeError]: Cannot call a number (1).
+ --> tests/test_errors_runtime.mg:1:7
+  |
+1 | print(1())
+  |       ^
+  = hint: Only functions and structs can be called.

@@ -26,11 +26,21 @@ size_t vm_bytes_allocated(VM *vm) {
     return vm ? vm->bytes_allocated : 0;
 }
 
+size_t vm_peak_bytes_allocated(VM *vm) {
+    if (!vm) return 0;
+    return vm->bytes_allocated > vm->peak_bytes_allocated
+        ? vm->bytes_allocated : vm->peak_bytes_allocated;
+}
+
+void vm_reset_peak_bytes_allocated(VM *vm) {
+    if (vm) vm->peak_bytes_allocated = vm->bytes_allocated;
+}
+
 bool vm_last_error_value(VM *vm, Value *out) {
     if (out) *out = NULL_VAL;
     if (!vm || !out || vm->stack_top <= 0) return false;
     Value value = vm->stack[vm->stack_top - 1];
-    if (!IS_ERROR(value)) return false;
+    if (!IS_ERROR_OBJ(value)) return false;
     *out = value;
     return true;
 }

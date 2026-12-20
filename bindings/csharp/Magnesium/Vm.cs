@@ -40,7 +40,7 @@ namespace Magnesium
         }
     }
 
-    public class Vm : IDisposable
+    public partial class Vm : IDisposable
     {
         private IntPtr _raw;
         private bool _disposed;
@@ -89,6 +89,7 @@ namespace Magnesium
                 }
                 _nativeDelegates.Clear();
                 _nativeClosures.Clear();
+                ReleaseHostCallbacks();
                 _disposed = true;
             }
         }
@@ -425,6 +426,53 @@ namespace Magnesium
                 return Native.vm_last_error_line(_raw);
             }
         }
+
+        /// <summary>The 1-based byte column of the last error, or 0 when unknown.</summary>
+        public int LastErrorColumn
+        {
+            get
+            {
+                ThrowIfDisposed();
+                return Native.vm_last_error_column(_raw);
+            }
+        }
+
+        /// <summary>How to fix the last error, or "" when there is no hint.</summary>
+        public string LastErrorHint
+        {
+            get
+            {
+                ThrowIfDisposed();
+                var ptr = Native.vm_last_error_hint(_raw);
+                return ptr != IntPtr.Zero ? Marshal.PtrToStringUTF8(ptr) ?? "" : "";
+            }
+        }
+
+        /// <summary>
+        /// Every error of the last compile that failed, in the order reported; empty
+        /// after a compile that worked.
+        /// </summary>
+        public IReadOnlyList<CompileError> CompileErrors
+        {
+            get
+            {
+                ThrowIfDisposed();
+                var errors = new List<CompileError>();
+                int count = Native.vm_compile_error_count(_raw);
+                for (int i = 0; i < count; i++)
+                {
+                    if (!Native.vm_compile_error(_raw, i, out var raw)) continue;
+                    errors.Add(new CompileError(
+                        Text(raw.File), raw.Line, raw.Column, raw.Length, Text(raw.Message),
+                        Text(raw.Label), Text(raw.Hint), Text(raw.RelatedFile), raw.RelatedLine,
+                        raw.RelatedColumn, raw.RelatedLength, Text(raw.RelatedLabel)));
+                }
+                return errors;
+            }
+        }
+
+        private static string Text(IntPtr ptr) =>
+            ptr != IntPtr.Zero ? Marshal.PtrToStringUTF8(ptr) ?? "" : "";
 
         public void ClearError()
         {

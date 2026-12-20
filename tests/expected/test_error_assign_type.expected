@@ -1,0 +1,17 @@
+error: 'count' is declared as a number, but this value is a string.
+ --> tests/test_error_assign_type.mg:6:9
+  |
+6 | count = "two"
+  |         ^^^^^ this is a string
+
+error: 'count' is declared as a number, but this value is a string.
+ --> tests/test_error_assign_type.mg:7:16
+  |
+7 | count, label = label, count
+  |                ^^^^^ this is a string
+
+error: 'label' is declared as a string, but this value is a number.
+ --> tests/test_error_assign_type.mg:7:23
+  |
+7 | count, label = label, count
+  |                       ^^^^^ this is a number

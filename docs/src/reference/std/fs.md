@@ -1,6 +1,6 @@
 # fs
 
-Filesystem operations for whole files. A failed operation returns `null` and an `IOError`, such as `Could not open file: data.txt`. Operations that succeed without a result, such as `fs.write`, return `true`.
+Filesystem operations for whole files. A failed operation returns `null` and an `IOError`, such as `Cannot open 'data.txt'.`. Operations that succeed without a result, such as `fs.write`, return `true`.
 
 In a VM the host runs in a sandbox (see [Embedding](../embedding.md#sandbox)), these functions return a `PermissionError` instead of running.
 

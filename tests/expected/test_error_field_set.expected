@@ -1,2 +1,6 @@
-Struct 'Point' has no field 'y'.
-[line 6] in tests/test_error_field_set.mg()
+error[RuntimeError]: Point has no field 'y'.
+ --> tests/test_error_field_set.mg:6:3
+  |
+6 | p.y = 2
+  |   ^
+  = hint: Its only field is x.

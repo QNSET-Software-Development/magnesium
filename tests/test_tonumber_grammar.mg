@@ -3,7 +3,7 @@
 // fraction and exponent, or inf / nan, with spaces around allowed.
 
 let accepted = ["42", " 7 ", "\t-3.5\n", "+2", "0.125", "5.", ".5", "1e3", "1E-2",
-                "2.5e+2", "inf", "-inf", "Inf", "nan", "NaN"]
+    "2.5e+2", "inf", "-inf", "Inf", "nan", "NaN"]
 for text in accepted
     print(tonumber(text))
 end
@@ -11,7 +11,7 @@ end
 // Everything else is null, including hexadecimal and the other forms the
 // C library would read.
 let rejected = ["", "   ", "abc", "12abc", "1,5", "0x10", "0X1F", "infinity",
-                "nan(1)", "1e", "e3", "--1", "+-1", "1.2.3", ".", "-", "1e+"]
+    "nan(1)", "1e", "e3", "--1", "+-1", "1.2.3", ".", "-", "1e+"]
 for text in rejected
     print(tonumber(text))
 end

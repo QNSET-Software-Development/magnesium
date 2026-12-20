@@ -11,7 +11,34 @@
 
 <p>Magnesium is an embeddable, data-oriented scripting language with a register-based VM. Lua is a reference point for embedding expectations, not a syntax target. Files use the <code>.mg</code> extension. Compiled bytecode uses <code>.mgc</code>.</p>
 
-<p><strong>Version:</strong> 1.2.0</p>
+<p><strong>Version:</strong> 1.3.0. Everything below describes this version.</p>
+
+<h2>Changes Since 1.2.0</h2>
+
+<p>New in 1.3.0:</p>
+<ul>
+<li><code>while condition ... end</code>, and a range <code>step</code>: <code>for i in 10..=0 step -5</code>.</li>
+<li>Several targets in one assignment: <code>a, b = b, a</code> and <code>value, err = f()</code>. <code>let x, y = 1, 2</code> works too.</li>
+<li>Number literals <code>1e6</code>, <code>0xFF</code> and <code>1_000_000</code>; a trailing comma in every bracketed list.</li>
+<li>Dict keys of any value except <code>null</code> and <code>nan</code>; <code>d.name?</code> and <code>p.field?</code>.</li>
+<li>The <code>bit</code> module.</li>
+<li>Errors that mark the exact code, with a hint on how to fix it.</li>
+<li>For hosts: <code>vm_call</code>, <code>vm_resume</code>, a module resolver, hooks with a count of work, bytecode from memory, structured compile errors, version queries and peak memory.</li>
+</ul>
+
+<p>Code written for 1.2.0 may need these changes:</p>
+<ul>
+<li><code>while</code> is a keyword, so it cannot be a name.</li>
+<li><code>step</code> after a range on the same line starts a step. Put a call to a function named <code>step</code> on its own line.</li>
+<li><code>nan == nan</code> is <code>false</code>.</li>
+<li>Call arguments are evaluated left to right, and each is passed with the value it had at that point.</li>
+<li>A closure made in a block or a loop keeps that block's or iteration's variables.</li>
+<li>In <code>!strict</code>, every assignment is type-checked, not only the first value.</li>
+<li>Messages are reworded, both in printed errors and in <code>err.message</code>. Compare <code>err.kind</code>, whose values did not change.</li>
+<li><code>math.random</code> gives other numbers for the same seed than 1.2.0 did.</li>
+<li><code>.mgc</code> files must be rebuilt: the bytecode format is 1.17.</li>
+<li>Native code must be recompiled. <code>IS_ERROR</code> is now <code>IS_ERROR_OBJ</code>, and <code>DictEntry.key</code> is a <code>Value</code>.</li>
+</ul>
 
 <h2>Design Principles</h2>
 <table>
@@ -27,13 +54,13 @@
 
 <table>
 <tr><th>Type</th><th>Literal Syntax</th><th>Notes</th></tr>
-<tr><td>Number</td><td><code>42</code>, <code>3.14</code></td><td>Single type (64-bit float); VM optimizes int-shaped values internally. No exponent, hex or <code>_</code> literals</td></tr>
+<tr><td>Number</td><td><code>42</code>, <code>3.14</code>, <code>6.02e23</code>, <code>0xFF</code>, <code>1_000_000</code></td><td>Single type (64-bit float); VM optimizes int-shaped values internally. A <code>_</code> may stand between two digits. A hex literal is at most 2^53, a decimal one below about 1.8e308, and neither may start or end with <code>.</code>. <code>nan == nan</code> is <code>false</code></td></tr>
 <tr><td>String</td><td><code>"hello"</code></td><td>Immutable bytes. Concatenate with <code>+</code> (strings only; no implicit conversion). Interpolate with <code>_"...{expr}..."</code>. Escapes: <code>\n \t \r \0 \\ \"</code>, plus <code>\{ \}</code> inside <code>_"..."</code>; any other escape is a compile error</td></tr>
 <tr><td>Boolean</td><td><code>true</code>, <code>false</code></td><td><code>false</code> and <code>null</code> are falsey; everything else is truthy</td></tr>
 <tr><td>Null</td><td><code>null</code></td><td>Missing value</td></tr>
-<tr><td>Array</td><td><code>[1, 2, 3]</code></td><td>Zero-indexed, mutable</td></tr>
-<tr><td>Dict</td><td><code>&amp;&lt; key = val &gt;</code></td><td>String keys only, insertion order. Lookup: <code>d&lt;"key"&gt;</code>, <code>d["key"]</code> or <code>d.key</code></td></tr>
-<tr><td>Struct</td><td><code>Point { x = 1, y = 2 }</code> or <code>Point(1, 2)</code></td><td>Fixed-shape named fields. Faster than dicts. Writing an undeclared field is a runtime error</td></tr>
+<tr><td>Array</td><td><code>[1, 2, 3]</code></td><td>Zero-indexed, mutable. Setting an index past the end fills the gap with <code>null</code></td></tr>
+<tr><td>Dict</td><td><code>&amp;&lt; key = val &gt;</code></td><td>Keys of any value except <code>null</code> and <code>nan</code>, insertion order. Lookup: <code>d["key"]</code> or <code>d.key</code></td></tr>
+<tr><td>Struct</td><td><code>Point { x = 1, y = 2 }</code> or <code>Point(1, 2)</code></td><td>Fixed-shape named fields. Faster than dicts. A field left out is <code>null</code>. Writing an undeclared field is a runtime error; reading one gives <code>null</code></td></tr>
 <tr><td>Function</td><td><code>fn(x) return x end</code></td><td>First-class. Supports multi-return</td></tr>
 <tr><td>Error</td><td><code>Err("Kind", "msg")</code></td><td>Has <code>.kind</code>, <code>.message</code>, <code>.hint</code>, <code>.file</code>, <code>.line</code>, <code>.function</code>, <code>.report</code></td></tr>
 </table>
@@ -44,11 +71,19 @@
 const max = 100       // non-reassignable local
 let @debug = true     // global (explicit @)
 let a, b = func()     // multi-return binding
+let c, d = 1, 2       // one value per name
 x = 20                // reassign local
 @debug = false        // reassign global
+c, d = d, c           // swap: every value is computed first
 </code></pre>
 
-<p>An undeclared bare name is a compile error; an undefined <code>@name</code> is a runtime error. Assignment has one target: <code>a, b = b, a</code> is not valid.</p>
+<p>An undeclared bare name is a compile error; an undefined <code>@name</code> is a runtime error. With several targets, the number of values must match the number of targets, unless there is one value, such as a call that returns several (missing values are <code>null</code>); any other count is a compile error. Targets are variables, fields and indexes, assigned left to right. A compound assignment such as <code>+=</code> has one target.</p>
+
+<h3>Reserved Words</h3>
+<pre><code>and as break catch const continue defer else elseif end enum export false fn for
+if import in let loop not null or return struct then true try while
+</code></pre>
+<p>A reserved word cannot name a variable, function, parameter or field. As a dict key it needs quotes: <code>&amp;&lt; "end" = 1 &gt;</code>, read with <code>d["end"]</code>. <code>step</code>, <code>type</code>, <code>extern</code> and <code>self</code> are ordinary names.</p>
 
 <h2>Optional Static Types</h2>
 <pre><code>!strict
@@ -72,6 +107,13 @@ let tags: &amp;&lt;string, bool&gt; = &amp;&lt; boss = true &gt;
 
 <p>Type annotations are optional and do not change runtime semantics or emitted bytecode. <code>any</code> is the explicit escape hatch. <code>unknown</code> accepts any input but cannot be used as a concrete type without narrowing/checking.</p>
 
+<p>In <code>!strict</code> files:</p>
+<ul>
+<li>Every assignment is checked: variables, fields, indexes and each target of <code>a, b = b, a</code>. A variable without an annotation may change type.</li>
+<li>A data shape such as <code>PlayerData</code> is open: the dict may hold more fields than it declares. Reading or setting an undeclared one is a type error, as <code>p.level</code> and as <code>p["level"]</code>.</li>
+<li>A dict literal's key type comes from its keys: <code>&amp;&lt; 1 = "a" &gt;</code> is a <code>&amp;&lt;number, string&gt;</code>. An index of another key type is a type error.</li>
+</ul>
+
 <h2>Operators</h2>
 
 <pre><code>// Arithmetic
@@ -89,6 +131,7 @@ and  or  not  !
 // Range: only after `in` in a for loop (anywhere else is a compile error)
 ..    // exclusive: 1..5 -> 1,2,3,4
 ..=   // inclusive: 1..=5 -> 1,2,3,4,5
+step  // on the range's line: 0..10 step 3 -> 0,3,6,9
 
 // Fallible propagation
 ?
@@ -97,8 +140,10 @@ and  or  not  !
 <ul>
 <li><code>%</code> is truncated modulo: the result has the dividend's sign (<code>-7 % 3 == -1</code>, unlike Lua and Python).</li>
 <li>Division by zero is not an error: <code>1 / 0</code> is <code>inf</code>, <code>0 / 0</code> and <code>x % 0</code> are <code>nan</code>.</li>
+<li><code>==</code> and <code>!=</code> compare any values; arrays, dicts and structs are equal only to themselves. <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code> need numbers, so strings cannot be ordered with them.</li>
 <li>Only <code>false</code> and <code>null</code> are falsey; <code>0</code> and <code>""</code> are truthy. <code>and</code>/<code>or</code> return an operand.</li>
-<li>No bitwise, exponent or integer-division operators; <code>//</code> always starts a comment.</li>
+<li>No bitwise, exponent or integer-division operators; <code>//</code> always starts a comment. Bitwise operations are in the <code>bit</code> module.</li>
+<li>Every list in brackets may end with a comma: literals, call arguments, parameters, enum variants and type lists.</li>
 </ul>
 
 <h2>Control Flow</h2>
@@ -119,6 +164,11 @@ loop
     if done then break end
 end
 
+// Condition checked before every iteration
+while count &lt; 10
+    count += 1
+end
+
 // Range loop (exclusive)
 for i in 1..5
     print(i)       // 1, 2, 3, 4
@@ -127,6 +177,11 @@ end
 // Range loop (inclusive)
 for i in 1..=5
     print(i)       // 1, 2, 3, 4, 5
+end
+
+// Range loop with a step (negative counts down, fractions work)
+for i in 10..=0 step -5
+    print(i)       // 10, 5, 0
 end
 
 // Collection loop (array)
@@ -145,7 +200,7 @@ for key, value in settings
 end
 </code></pre>
 
-<p><code>break</code> and <code>continue</code> work inside loops. A <code>for ... in</code> over anything but an array or dict is a runtime error.</p>
+<p><code>break</code> and <code>continue</code> work inside loops. A <code>for ... in</code> over anything but an array or dict is a runtime error. A range that goes the other way from its step, such as <code>5..0</code>, runs no times; counting down needs a negative step. A step of <code>0</code> or <code>nan</code> is a runtime error, and so is setting a range's variable to a non-number. <code>step</code> is an ordinary name anywhere but on the range's line. A fractional step computes each value as start plus a whole number of steps, so <code>0..=1 step 0.1</code> runs 11 times and ends at exactly <code>1</code>. Each iteration has its own variables, so a closure made in a loop body keeps that iteration's values.</p>
 
 <h2>Functions</h2>
 
@@ -172,7 +227,9 @@ end
 let value, err = divide(10, 0)
 </code></pre>
 
-<p>A call used as an argument, or in <code>return f()</code>, passes on only its first value. To pass an error on, write <code>return f()?</code>.</p>
+<p>A call must pass exactly as many arguments as a function has parameters; any other count is a runtime error. The receiver and the arguments are evaluated left to right. A struct's constructor may be given fewer values than it has fields.</p>
+
+<p>A call used as an argument, in a list of several values, or in <code>return f()</code>, passes on only its first value. To pass an error on, write <code>return f()?</code>.</p>
 
 <h3>Methods</h3>
 <pre><code>struct Player
@@ -218,7 +275,7 @@ print(err.report)   // formatted diagnostic string
 
 <pre><code>// Fallible dict lookup
 fn get_score(scores, name)
-    return scores&lt;name&gt;?
+    return scores[name]?
 end
 
 // Fallible stdlib call
@@ -228,9 +285,44 @@ fn load_port(config)
 end
 </code></pre>
 
-<p>Supported forms: <code>dict&lt;key&gt;?</code>, <code>dict["key"]?</code>, <code>arr[index]?</code>, <code>str[index]?</code>, <code>fallible_call()?</code>. On a call, <code>?</code> checks the call's second value; a function that returns an error as its only value is not treated as failing. Built-ins (and host functions) that fail behave like a function returning <code>null, err</code>: a single binding gets <code>null</code>.</p>
+<p>Supported forms: <code>dict[key]?</code>, <code>dict.key?</code>, <code>struct.field?</code>, <code>arr[index]?</code>, <code>str[index]?</code>, <code>fallible_call()?</code>. On a call, <code>?</code> checks the call's second value; a function that returns an error as its only value is not treated as failing. Built-ins (and host functions) that fail behave like a function returning <code>null, err</code>: a single binding gets <code>null</code>.</p>
 
 <p>Runtime errors (<code>error()</code>, a failed <code>assert</code>, type errors such as <code>"n" + 1</code>, stack overflow, host deadline or memory limit) are not values: they stop the script (exit 70) and <code>try</code> cannot catch them. A coroutine or <code>vm.spawn</code> child that stops this way gives its caller an error value.</p>
+
+<h3>Error Kinds</h3>
+<p>Compare <code>err.kind</code>, not <code>err.message</code>: the kinds are stable and the messages are not.</p>
+<table>
+<tr><th>Kind</th><th>Given by</th></tr>
+<tr><td><code>KeyError</code></td><td><code>dict[key]?</code>, <code>dict.key?</code> and <code>dict.require</code> when the key is missing</td></tr>
+<tr><td><code>IndexError</code></td><td><code>arr[i]?</code>, <code>str[i]?</code>, <code>array.get</code>, <code>array.at</code> and <code>string.at</code> out of range</td></tr>
+<tr><td><code>FieldError</code></td><td><code>struct.field?</code> when the struct does not declare the field</td></tr>
+<tr><td><code>TypeError</code></td><td><code>?</code> on a value that cannot be looked up in, and a wrong kind of argument to a standard function that returns errors, such as <code>fs.read(5)</code></td></tr>
+<tr><td><code>ArgumentError</code>, <code>RangeError</code></td><td>a wrong number of arguments to <code>vm.spawn</code>, <code>vm.join</code> or <code>path.join</code>; a negative timeout</td></tr>
+<tr><td><code>IOError</code>, <code>PermissionError</code></td><td>file functions; functions the sandbox refuses</td></tr>
+<tr><td><code>StateError</code></td><td>resuming a finished or running coroutine; <code>coroutine.yield</code> outside one</td></tr>
+<tr><td><code>TimeoutError</code></td><td><code>vm.join</code> when its own timeout passes</td></tr>
+<tr><td><code>RuntimeError</code>, <code>DeadlineError</code>, <code>CancelledError</code>, <code>MemoryError</code></td><td>what stopped a coroutine or a <code>vm.spawn</code> child</td></tr>
+</table>
+
+<h3>Error Output</h3>
+<p>Compile errors, and runtime errors that stop a script, are printed to stderr with the place, the code they are about and, where one helps, a hint:</p>
+<pre><code>error: Undefined variable 'totl'.
+ --&gt; game.mg:2:7
+  |
+2 | print(totl)
+  |       ^^^^ not found
+  = hint: The closest name is 'total'.
+</code></pre>
+<pre><code>error[RuntimeError]: Arithmetic needs numbers, but got a string ("n").
+ --&gt; game.mg:2:17
+  |
+2 |     let sum = a + b
+  |                 ^
+  = hint: To join text, turn the other value into a string with tostring(x).
+  at add (game.mg:2:17)
+  at &lt;script&gt; (game.mg:6:7)
+</code></pre>
+<p>A compile can report several errors at once. The <code>at</code> lines are the calls that led to a runtime error, innermost first. On a terminal errors are colored unless <code>NO_COLOR</code> is set.</p>
 
 <h3>try / catch</h3>
 <pre><code>// Capture propagated error
@@ -250,7 +342,8 @@ end
 <h3>Plain vs Fallible Lookup</h3>
 <table>
 <tr><th>Expression</th><th>Plain result on failure</th><th><code>?</code> result on failure</th></tr>
-<tr><td><code>dict&lt;key&gt;</code></td><td><code>null</code></td><td>returns <code>null, Err("KeyError", ...)</code></td></tr>
+<tr><td><code>dict[key]</code></td><td><code>null</code></td><td>returns <code>null, Err("KeyError", ...)</code></td></tr>
+<tr><td><code>struct.field</code></td><td><code>null</code></td><td>returns <code>null, Err("FieldError", ...)</code></td></tr>
 <tr><td><code>arr[index]</code></td><td><code>null</code></td><td>returns <code>null, Err("IndexError", ...)</code></td></tr>
 <tr><td><code>str[index]</code></td><td><code>null</code></td><td>returns <code>null, Err("IndexError", ...)</code></td></tr>
 </table>
@@ -261,19 +354,22 @@ end
 <pre><code>let arr = [1, 2, 3]
 arr[0]          // 1 (0-based indexing)
 arr[5]          // null (out of range)
-arr[0]?        // fallible - returns err on out of range
-push(arr, 4)   // append
-len(arr)       // 4
+arr[-1]         // null: only array.get and array.at count from the end
+arr[0]?         // fallible: an IndexError when out of range
+push(arr, 4)    // append
+arr[5] = 6      // [1, 2, 3, 4, null, 6]; a negative index is a runtime error
+len(arr)        // 6
 </code></pre>
 
 <h3>Dicts</h3>
 <pre><code>let d = &amp;&lt; name = "Ada", hp = 100 &gt;
-d&lt;"name"&gt;           // "Ada"
-d&lt;"name"&gt;?          // fallible lookup
-d&lt;"hp"&gt; = 90        // set
+d["name"]            // "Ada"
+d.name               // the same lookup
+d["name"]?           // fallible lookup
+d.hp = 90            // set
 </code></pre>
 
-<p>Dict keys are always strings. <code>d["name"]</code> and <code>d.name</code> are the same lookup. <code>expr&lt;KEY&gt;</code> is a lookup when KEY is one operand followed directly by <code>&gt;</code>: a name, string, number, <code>true</code>/<code>false</code>/<code>null</code> or <code>@global</code>, optionally followed by <code>.field</code>, <code>[i]</code>, <code>(args)</code> or another <code>&lt;key&gt;</code>, or any expression in parentheses. Otherwise <code>&lt;</code> is less-than. An expression key needs parentheses: <code>d&lt;(prefix + "name")&gt;</code>; without them it is a compile error. Only structs and dicts have fields: reading <code>.x</code> on other values gives <code>null</code>, writing one is a runtime error.</p>
+<p>A dict key can be any value but <code>null</code> and <code>nan</code>; two keys match exactly when <code>==</code> says they are equal, so <code>1</code> and <code>1.0</code> are one key, <code>1</code> and <code>"1"</code> are two, and arrays, dicts and structs are keys by identity. Literal keys can be names, strings, numbers (negative ones too), <code>true</code> or <code>false</code>: <code>&amp;&lt; 1 = "one", true = "yes" &gt;</code>; set any other key with <code>d[key] = value</code>. Storing a <code>null</code> or <code>nan</code> key is a runtime error, and looking one up finds nothing. Iteration and <code>dict.keys</code> give each key back with its own type, in the order the keys were added. <code>d["name"]</code> and <code>d.name</code> are the same lookup, and <code>d.name?</code> is <code>d["name"]?</code>. The angle-bracket form <code>d&lt;key&gt;</code> is the same lookup too. <code>expr&lt;KEY&gt;</code> is a lookup when KEY is one operand followed directly by <code>&gt;</code>: a name, string, number, <code>true</code>/<code>false</code>/<code>null</code> or <code>@global</code>, optionally followed by <code>.field</code>, <code>[i]</code>, <code>(args)</code> or another <code>&lt;key&gt;</code>, or any expression in parentheses. Otherwise <code>&lt;</code> is less-than. An expression key needs parentheses: <code>d&lt;(prefix + "name")&gt;</code>; without them it is a compile error. Only structs and dicts have fields: reading <code>.x</code> on other values gives <code>null</code>, writing one is a runtime error.</p>
 
 <h3>Structs</h3>
 <pre><code>struct Point
@@ -304,7 +400,7 @@ import "systems/combat" as combat    // with alias
 print(math_utils.square(5))
 </code></pre>
 
-<p>Imported modules are cached. Repeated imports share the same exports. Import paths omit the <code>.mg</code> suffix and use <code>/</code> (a backslash is a compile error). A relative path is looked up next to the importing file, then in the host's module paths, then in the working directory. Without <code>as</code>, the binding is the file name.</p>
+<p>Imported modules are cached. Repeated imports share the same exports. A host can supply modules itself; its resolver is asked before any file is looked up. Import paths omit the <code>.mg</code> suffix and use <code>/</code> (a backslash is a compile error). A relative path is looked up next to the importing file, then in the host's module paths, then in the working directory. Without <code>as</code>, the binding is the file name.</p>
 
 <h2>Standard Library</h2>
 
@@ -341,11 +437,24 @@ print(math_utils.square(5))
 <tr><td><code>math.min(...)</code></td><td><code>number...</code></td><td><code>number</code></td><td>Smallest argument</td></tr>
 <tr><td><code>math.max(...)</code></td><td><code>number...</code></td><td><code>number</code></td><td>Largest argument</td></tr>
 <tr><td><code>math.random(low?, high?)</code></td><td><code>number...</code></td><td><code>number</code></td><td>[0, 1); or whole number in [1, n] / [low, high]</td></tr>
-<tr><td><code>math.randomseed(x)</code></td><td><code>number</code></td><td>-</td><td>Seed random generator</td></tr>
+<tr><td><code>math.randomseed(x)</code></td><td><code>number</code></td><td>-</td><td>Seed this VM's generator (xoshiro256**; same sequence on every platform)</td></tr>
 <tr><td><code>math.round(x)</code></td><td><code>number</code></td><td><code>number</code></td><td>Round to nearest; halves away from zero</td></tr>
 <tr><td><code>math.clamp(x, min, max)</code></td><td><code>number, number, number</code></td><td><code>number</code></td><td>Clamp to range; max &lt; min is a runtime error</td></tr>
 </table>
-<p>Constants: <code>math.pi</code>, <code>math.huge</code> (infinity, prints <code>inf</code>). Non-number arguments are runtime errors.</p>
+<p>Constants: <code>math.pi</code>, <code>math.huge</code> (infinity, prints <code>inf</code>). Non-number arguments are runtime errors. A script that never calls <code>math.randomseed</code> gets the same random numbers on every run; seed with <code>os.time()</code> for different ones.</p>
+
+<h3>bit</h3>
+<table>
+<tr><th>Function</th><th>Args</th><th>Returns</th><th>Description</th></tr>
+<tr><td><code>bit.band(a, ...)</code></td><td><code>number...</code></td><td><code>number</code></td><td>Bitwise and</td></tr>
+<tr><td><code>bit.bor(a, ...)</code></td><td><code>number...</code></td><td><code>number</code></td><td>Bitwise or</td></tr>
+<tr><td><code>bit.bxor(a, ...)</code></td><td><code>number...</code></td><td><code>number</code></td><td>Bitwise exclusive or</td></tr>
+<tr><td><code>bit.bnot(x)</code></td><td><code>number</code></td><td><code>number</code></td><td>Every bit flipped</td></tr>
+<tr><td><code>bit.lshift(x, n)</code></td><td><code>number, number</code></td><td><code>number</code></td><td>Shift left; 32 or more gives 0; negative n shifts right</td></tr>
+<tr><td><code>bit.rshift(x, n)</code></td><td><code>number, number</code></td><td><code>number</code></td><td>Shift right with zeros; negative n shifts left</td></tr>
+<tr><td><code>bit.arshift(x, n)</code></td><td><code>number, number</code></td><td><code>number</code></td><td>Shift right copying the top bit (signed 32-bit)</td></tr>
+</table>
+<p>Arguments are whole numbers taken modulo 2^32 (<code>-1</code> is <code>0xFFFFFFFF</code>); results are 0 to 4294967295. Fractions, <code>nan</code>, <code>inf</code> and non-numbers are runtime errors.</p>
 
 <h3>string</h3>
 <table>
@@ -392,13 +501,13 @@ print(math_utils.square(5))
 <table>
 <tr><th>Function</th><th>Args</th><th>Returns</th><th>Description</th></tr>
 <tr><td><code>dict.new()</code></td><td>-</td><td><code>dict</code></td><td>Create empty dict</td></tr>
-<tr><td><code>dict.has(d, key)</code></td><td><code>dict, string</code></td><td><code>bool</code></td><td>Key exists</td></tr>
-<tr><td><code>dict.get(d, key, def?)</code></td><td><code>dict, string...</code></td><td><code>any</code></td><td>Get value or default</td></tr>
-<tr><td><code>dict.set(d, key, val)</code></td><td><code>dict, string, any</code></td><td><code>any</code></td><td>Set key-value pair; returns val</td></tr>
-<tr><td><code>dict.delete(d, key)</code></td><td><code>dict, string</code></td><td><code>bool</code></td><td>Remove key; true if it existed</td></tr>
+<tr><td><code>dict.has(d, key)</code></td><td><code>dict, any</code></td><td><code>bool</code></td><td>Key exists</td></tr>
+<tr><td><code>dict.get(d, key, def?)</code></td><td><code>dict, any, any?</code></td><td><code>any</code></td><td>Get value or default</td></tr>
+<tr><td><code>dict.set(d, key, val)</code></td><td><code>dict, any, any</code></td><td><code>any</code></td><td>Set key-value pair; returns val</td></tr>
+<tr><td><code>dict.delete(d, key)</code></td><td><code>dict, any</code></td><td><code>bool</code></td><td>Remove key; true if it existed</td></tr>
 <tr><td><code>dict.keys(d)</code></td><td><code>dict</code></td><td><code>array</code></td><td>All keys</td></tr>
 <tr><td><code>dict.values(d)</code></td><td><code>dict</code></td><td><code>array</code></td><td>All values</td></tr>
-<tr><td><code>dict.require(d, key)</code></td><td><code>dict, string</code></td><td><code>any, err</code></td><td>Get value (fallible, for <code>?</code>)</td></tr>
+<tr><td><code>dict.require(d, key)</code></td><td><code>dict, any</code></td><td><code>any, err</code></td><td>Get value (fallible, for <code>?</code>)</td></tr>
 <tr><td><code>dict.len(d)</code></td><td><code>dict</code></td><td><code>number</code></td><td>Number of entries</td></tr>
 <tr><td><code>dict.clear(d)</code></td><td><code>dict</code></td><td>-</td><td>Remove all entries</td></tr>
 <tr><td><code>dict.clone(d)</code></td><td><code>dict</code></td><td><code>dict</code></td><td>Shallow copy</td></tr>
@@ -473,7 +582,7 @@ print(math_utils.square(5))
 <h3>vm</h3>
 <table>
 <tr><th>Function</th><th>Args</th><th>Returns</th><th>Description</th></tr>
-<tr><td><code>vm.spawn(path, timeout_ms?)</code></td><td><code>string, number?</code></td><td><code>vm_task, err</code></td><td>Spawn isolated VM on a native thread; path found like an import; <code>timeout_ms</code> gives the child a <code>DeadlineError</code> deadline</td></tr>
+<tr><td><code>vm.spawn(path, timeout_ms?)</code></td><td><code>string, number?</code></td><td><code>vm_task, err</code></td><td>Spawn isolated VM on a native thread; path found like an import, and a script that cannot be loaded fails at <code>vm.join</code>; <code>timeout_ms</code> gives the child a <code>DeadlineError</code> deadline</td></tr>
 <tr><td><code>vm.status(handle)</code></td><td><code>vm_task</code></td><td><code>string, err</code></td><td><code>"running"</code>, <code>"ok"</code> or <code>"error"</code></td></tr>
 <tr><td><code>vm.join(handle, timeout_ms?)</code></td><td><code>vm_task, number?</code></td><td><code>true/null, err</code></td><td>Wait for completion; <code>TimeoutError</code> after <code>timeout_ms</code> (child keeps running)</td></tr>
 <tr><td><code>vm.try_join(handle)</code></td><td><code>vm_task</code></td><td><code>bool/null, err</code></td><td><code>true</code> done, <code>false</code> running, <code>null, err</code> failed</td></tr>
@@ -492,6 +601,61 @@ print(math_utils.square(5))
 <tr><td><code>coroutine.create/resume/yield</code></td><td>Same VM</td><td>Cooperative pause/resume</td><td>Iterators, generators, state machines</td></tr>
 <tr><td><code>vm.spawn/status/join/cancel</code></td><td>Separate VM</td><td>Native thread</td><td>Isolated parallel work, engine integration</td></tr>
 </table>
+
+<h2>Embedding</h2>
+
+<p>A host creates a VM, registers native functions and globals, and runs source or bytecode. The C header is <code>magnesium.h</code>; the Rust, C++ and C# bindings wrap it.</p>
+
+<pre><code>#include "magnesium.h"
+#include &lt;stdio.h&gt;
+
+static Value host_add(VM *vm, int arg_count, Value *args) {
+    (void)arg_count;
+    if (!IS_NUMBER(args[0]) || !IS_NUMBER(args[1])) {
+        return mg_error_value(vm, "TypeError", "add() needs two numbers.", NULL);
+    }
+    return NUMBER_VAL(AS_NUMBER(args[0]) + AS_NUMBER(args[1]));
+}
+
+int main(void) {
+    VM *vm = vm_new();
+    vm_register_native(vm, "add", host_add, 2, NULL, NULL);
+    vm_set_deadline(vm, 2000);
+    const char *source = "let @on_hit = fn(hp) return add(hp, -10) end";
+    if (vm_interpret_named(vm, source, "game.mg") == INTERPRET_OK) {
+        Value on_hit;
+        Value hp = NUMBER_VAL(100);
+        Value result = NULL_VAL;
+        int count = 0;
+        if (vm_get_global_value(vm, "on_hit", &amp;on_hit) &amp;&amp;
+            vm_call(vm, on_hit, 1, &amp;hp, &amp;result, 1, &amp;count) == INTERPRET_OK) {
+            printf("%g\n", AS_NUMBER(result));   /* 90 */
+        }
+    }
+    vm_delete(vm);
+    return 0;
+}
+</code></pre>
+
+<table>
+<tr><th>Task</th><th>C API</th></tr>
+<tr><td>Run source</td><td><code>vm_interpret_named</code>; or <code>vm_compile_named</code>, then <code>vm_run_function</code></td></tr>
+<tr><td>Call a script function</td><td><code>vm_call</code>, also from inside a native function, nested up to 32 deep</td></tr>
+<tr><td>Step a coroutine</td><td><code>vm_resume</code>: <code>INTERPRET_YIELD</code> with the yielded values, then <code>INTERPRET_OK</code> with the returned ones</td></tr>
+<tr><td>Fail from a native function</td><td>return <code>mg_error_value</code> for an error the script can handle; <code>vm_runtime_error</code> or <code>vm_raise_error</code> to stop the script</td></tr>
+<tr><td>Read compile errors</td><td><code>vm_compile_error_count</code>, <code>vm_compile_error</code>: file, line, column, length, message, label, hint and a related place</td></tr>
+<tr><td>Read the last error</td><td><code>vm_last_error</code>, and <code>vm_last_error_kind</code>, <code>_hint</code>, <code>_file</code>, <code>_line</code>, <code>_column</code>, <code>_function</code> and <code>_trace</code></td></tr>
+<tr><td>Supply modules</td><td><code>vm_set_module_resolver</code> with <code>vm_provide_module</code>; <code>vm_forget_module</code> to reload one; <code>vm_add_module_path</code> for directories</td></tr>
+<tr><td>Bytecode</td><td><code>vm_save_bytecode</code>, <code>vm_load_bytecode</code>, <code>vm_load_bytecode_from_memory</code>; a rejected image is a <code>BytecodeError</code></td></tr>
+<tr><td>Limit an untrusted script</td><td><code>vm_set_sandbox</code>, <code>vm_set_deadline</code>, <code>vm_set_memory_limit</code>; <code>vm_request_cancel</code> is safe from another thread</td></tr>
+<tr><td>Count or limit work</td><td><code>vm_set_hook</code> every N ticks, <code>vm_ticks</code>. A tick is a call or a loop iteration, so the count is the same on every machine</td></tr>
+<tr><td>Keep a value</td><td><code>vm_root_value</code>, <code>vm_unroot_value</code></td></tr>
+<tr><td>Versions and memory</td><td><code>mg_version</code>, <code>mg_bytecode_format</code>, <code>vm_peak_bytes_allocated</code></td></tr>
+</table>
+
+<p>In the bindings most of these are methods of <code>Vm</code> without the <code>vm_</code> prefix, in PascalCase in C#: <code>vm.call</code> in Rust and C++, <code>vm.Call</code> in C#. Native functions are registered as closures with <code>register_native_fn</code> in Rust, globals are read and set with <code>get_global</code> and <code>set_global</code>, compile errors are <code>compile_errors()</code> and <code>CompileErrors</code>, the C# sandbox is the property <code>Sandboxed</code>, and another thread cancels through <code>cancel_handle()</code> or <code>GetCancelHandle()</code>. A Rust hook returns <code>HookResult</code>; C++ and C# hooks return a bool.</p>
+
+<p>Scripts describe what the host provides with <code>extern fn</code> and <code>extern const</code>. The declaration is for the checker and the language server only: the host still has to register the function or value.</p>
 
 <h2>Idiomatic Patterns</h2>
 
@@ -565,7 +729,7 @@ end
 <p><code>then</code> and <code>end</code> make block boundaries explicit without braces while keeping scripts beginner-readable.</p>
 
 <h3>Loop</h3>
-<p>An infinite loop should look explicit. Use <code>loop</code> when the exit condition is inside the body.</p>
+<p>An infinite loop should look explicit. Use <code>loop</code> when the exit condition is inside the body, and <code>while</code> when it is checked before each pass.</p>
 
 <h3>Range operators: <code>..</code> and <code>..=</code></h3>
 <p>Both exclusive and inclusive ranges are useful. The syntax makes the inclusive version visible at a glance.</p>
@@ -616,12 +780,12 @@ end
 <h3>Prefer <code>?</code> over manual error plumbing</h3>
 <pre><code>// PREFERRED
 fn get_player(players, name)
-    return players&lt;name&gt;?
+    return players[name]?
 end
 
 // AVOID
 fn get_player(players, name)
-    let player = players&lt;name&gt;
+    let player = players[name]
     if player == null then return null, "Key not found: " + name end
     return player, null
 end
@@ -646,10 +810,36 @@ end
 <pre><code>let tags = &amp;&lt; boss = true, flying = false &gt;
 </code></pre>
 
+<h2>Common Mistakes</h2>
+
+<p>Forms from other languages that are errors in Magnesium, and what to write:</p>
+<table>
+<tr><th>Not this</th><th>This</th></tr>
+<tr><td><code>function add(a, b)</code>, <code>def add(a, b):</code></td><td><code>fn add(a, b) ... end</code></td></tr>
+<tr><td><code>var x = 1</code>, <code>local x = 1</code></td><td><code>let x = 1</code></td></tr>
+<tr><td><code>elif</code>, <code>elsif</code>, <code>else if</code></td><td><code>elseif</code>; <code>else if</code> opens a second <code>if</code> that needs its own <code>end</code></td></tr>
+<tr><td><code>if x { ... }</code></td><td><code>if x then ... end</code></td></tr>
+<tr><td><code>while x do</code>, <code>while x then</code>, <code>for i in 0..3 do</code></td><td>no word after the condition or the range</td></tr>
+<tr><td><code>for i = 0, 3 do</code></td><td><code>for i in 0..=3</code></td></tr>
+<tr><td><code>nil</code>, <code>None</code>, <code>undefined</code></td><td><code>null</code></td></tr>
+<tr><td><code>&amp;&amp;</code>, <code>||</code>, <code>~=</code></td><td><code>and</code>, <code>or</code>, <code>!=</code></td></tr>
+<tr><td><code>x++</code></td><td><code>x += 1</code></td></tr>
+<tr><td><code>2 ** 3</code>, <code>2 ^ 3</code></td><td><code>math.pow(2, 3)</code></td></tr>
+<tr><td><code>a &amp; b</code>, <code>a | b</code>, <code>a &lt;&lt; n</code></td><td><code>bit.band(a, b)</code>, <code>bit.bor(a, b)</code>, <code>bit.lshift(a, n)</code></td></tr>
+<tr><td><code>"hp: " + 5</code>, <code>"a" .. "b"</code></td><td><code>_"hp: {hp}"</code> or <code>"hp: " + tostring(hp)</code>; <code>"a" + "b"</code></td></tr>
+<tr><td><code>'text'</code>, <code>f"{n}"</code></td><td><code>"text"</code>, <code>_"{n}"</code></td></tr>
+<tr><td><code>{ a = 1 }</code></td><td><code>&amp;&lt; a = 1 &gt;</code></td></tr>
+<tr><td><code>#items</code></td><td><code>len(items)</code></td></tr>
+<tr><td><code>p:move()</code>, <code>this.x</code>, <code>new Point(1, 2)</code></td><td><code>p.move()</code>, <code>self.x</code>, <code>Point(1, 2)</code></td></tr>
+<tr><td><code>c ? a : b</code></td><td><code>if</code> and <code>else</code>, or <code>c and a or b</code> when <code>a</code> is truthy</td></tr>
+<tr><td><code># comment</code>, <code>-- comment</code>, <code>/* comment */</code></td><td><code>// comment</code>, <code>//[[ comment ]]</code></td></tr>
+<tr><td>a semicolon after a statement</td><td>nothing: a line break or a space separates statements</td></tr>
+</table>
+
 <h2>Key Differences from Lua</h2>
 <ul>
 <li>Variables are local by default; globals need <code>@</code> prefix.</li>
-<li>Dict literals are <code>&amp;&lt; key = val &gt;</code>, not <code>{}</code>. Look up with <code>d&lt;"key"&gt;</code>; <code>d["key"]</code> and <code>d.key</code> also work.</li>
+<li>Dict literals are <code>&amp;&lt; key = val &gt;</code>, not <code>{}</code>. Look up with <code>d["key"]</code> or <code>d.key</code>. Any value but <code>null</code> and <code>nan</code> can be a key.</li>
 <li><code>%</code> keeps the dividend's sign (<code>-7 % 3 == -1</code>).</li>
 <li>Error handling uses <code>value, err</code> multi-return and <code>?</code> - no <code>pcall</code>/<code>xpcall</code>.</li>
 <li>Arrays are 0-indexed for <code>[]</code> access.</li>
@@ -661,7 +851,7 @@ end
 </ul>
 
 <h2>Limits</h2>
-<p>Per function: 256 registers, 256 captured variables, 65,536 constants; 255 call arguments (254 for methods), 255 return values, 255 struct fields; 255 nested calls ("Stack overflow."); an <code>if</code>, loop or error check can jump over at most 32,767 instructions. Exceeding a compile-time limit is a compile error.</p>
+<p>Per function: 256 registers, 256 captured variables, 65,536 constants; 255 call arguments (254 for methods), 255 return values, 255 struct fields; 255 nested calls, then a stack overflow runtime error; an <code>if</code>, loop or error check can jump over at most 32,767 instructions. Exceeding a compile-time limit is a compile error.</p>
 
 <h2>CLI Usage</h2>
 <pre><code>magnesium script.mg                    # Run a script
@@ -675,7 +865,7 @@ magnesium --timeout 500 script.mg      # DeadlineError after 500 ms
 magnesium --memory-limit 64 script.mg  # MemoryError past 64 MB
 magnesium --lsp                        # Language server over stdio
 </code></pre>
-<p>Exit codes: 0 finished, 65 compile error, 70 runtime error, 74 file not readable, 1 bad arguments.</p>
+<p>Exit codes: 0 finished, 65 compile error, 70 runtime error, 74 file not readable, 1 bad arguments or a <code>.mgc</code> file that cannot be loaded. The command line's own errors start with <code>error:</code>. A <code>.mgc</code> file runs only in a runtime with the same bytecode format, which is 1.17 in 1.3.0.</p>
 
 </body>
 </html>

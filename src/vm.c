@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <time.h>
 #include <errno.h>
+#include <float.h>
 #include <sys/stat.h>
 #include <limits.h>
 
@@ -23,10 +24,6 @@
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
   #include <direct.h>
-  #ifdef IS_ERROR
-    #undef IS_ERROR
-  #endif
-  #define IS_ERROR(v) (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_ERROR)
   #define mg_getcwd _getcwd
 #else
   #include <dlfcn.h>
@@ -119,10 +116,13 @@ static void set_error_text(char **slot, char *text, char *fallback) {
     *slot = text ? text : fallback;
 }
 
+static void report_runtime_error(VM *vm, const char *kind, const char *hint, char *message);
+static void describe_value(VM *vm, Value value, char *out, size_t size);
+
 static MG_NOINLINE Value invoke_native_with_stable_args(
     VM *vm, ObjNative *native, int arg_count, Value *args) {
     if (arg_count < 0 || arg_count > MAX_REGISTERS) {
-        vm_runtime_error(vm, "Native argument count %d is out of range.", arg_count);
+        vm_runtime_error(vm, "A native function cannot take %d arguments.", arg_count);
         return NULL_VAL;
     }
 
@@ -239,8 +239,10 @@ static MG_ALWAYS_INLINE int32_t int32_mod_immediate_nonzero(int32_t value,
 
 static bool ffi_read_number_arg(VM *vm, ObjFFI *ffi, int index, Value value, double *out) {
     if (!IS_NUMERIC(value)) {
-        vm_runtime_error(vm, "FFI %s argument %d expected number, got %s.",
-                         ffi->name->chars, index + 1, value_type_name(value));
+        char what[128];
+        describe_value(vm, value, what, sizeof(what));
+        vm_runtime_error(vm, "The C function %s needs a number for argument %d, but got %s.",
+                         ffi->name->chars, index + 1, what);
         return false;
     }
     *out = AS_NUMBER(value);
@@ -337,7 +339,7 @@ static bool sandbox_denies(VM *vm, const char *what, Value *error) {
     if (!vm->sandboxed) return false;
     *error = make_errorf_value(vm, "PermissionError",
                                "The host runs this script in a sandbox.",
-                               "%s is not available in a sandbox", what);
+                               "%s is not allowed in a sandbox.", what);
     return true;
 }
 
@@ -502,26 +504,58 @@ static Value native_tonumber(VM *vm, int arg_count, Value *args) {
     return NULL_VAL;
 }
 
+/* How many arguments a function takes, as an error says it: "1 argument",
+   "no arguments", "at least 2 arguments", "1 or 2 arguments". A negative
+   max means no limit. */
+static void arity_text(int min, int max, char *out, size_t size) {
+    if (min == max) {
+        if (min == 0) snprintf(out, size, "no arguments");
+        else snprintf(out, size, "%d argument%s", min, min == 1 ? "" : "s");
+    } else if (max < 0) {
+        snprintf(out, size, "at least %d argument%s", min, min == 1 ? "" : "s");
+    } else if (max == min + 1) {
+        snprintf(out, size, "%d or %d arguments", min, max);
+    } else {
+        snprintf(out, size, "%d to %d arguments", min, max);
+    }
+}
+
 static bool require_args(VM *vm, const char *name, int got, int min, int max) {
     if (got < min || (max >= 0 && got > max)) {
-        if (min == max) {
-            vm_runtime_error(vm, "%s expected %d argument%s but got %d.",
-                             name, min, min == 1 ? "" : "s", got);
-        } else if (max < 0) {
-            vm_runtime_error(vm, "%s expected at least %d argument%s but got %d.",
-                             name, min, min == 1 ? "" : "s", got);
-        } else {
-            vm_runtime_error(vm, "%s expected %d to %d argument%s but got %d.",
-                             name, min, max, max == 1 ? "" : "s", got);
-        }
+        char takes[48];
+        arity_text(min, max, takes, sizeof(takes));
+        vm_runtime_error(vm, "%s() takes %s, but this call passes %d.", name, takes, got);
         return false;
     }
     return true;
 }
 
+/* The error for an argument of the wrong type: "string.sub() needs a
+   string, but got a number (5)." */
+static MG_NOINLINE void argument_type_error(VM *vm, const char *name, const char *wanted,
+                                            Value value) {
+    char what[128];
+    describe_value(vm, value, what, sizeof(what));
+    vm_runtime_error(vm, "%s() needs %s, but got %s.", name, wanted, what);
+}
+
+/* An index or count argument as an int; `role` names it in the error
+   ("start", "index", "count"). */
+static bool require_index(VM *vm, const char *name, const char *role, Value value, int *out) {
+    if (numeric_to_int(value, out)) return true;
+    char what[128];
+    describe_value(vm, value, what, sizeof(what));
+    if (!IS_NUMERIC(value)) {
+        vm_runtime_error(vm, "%s() needs a number for the %s, but got %s.", name, role, what);
+    } else {
+        vm_runtime_error(vm, "%s() got %s for the %s, which is out of range.", name, what, role);
+    }
+    return false;
+}
+
 static bool require_number(VM *vm, const char *name, Value value, double *out) {
     if (!IS_NUMERIC(value)) {
-        vm_runtime_error(vm, "%s expected a number.", name);
+        argument_type_error(vm, name, "a number", value);
         return false;
     }
     *out = AS_NUMBER(value);
@@ -530,7 +564,7 @@ static bool require_number(VM *vm, const char *name, Value value, double *out) {
 
 static bool require_string(VM *vm, const char *name, Value value, ObjString **out) {
     if (!IS_STRING(value)) {
-        vm_runtime_error(vm, "%s expected a string.", name);
+        argument_type_error(vm, name, "a string", value);
         return false;
     }
     *out = AS_STRING(value);
@@ -539,7 +573,7 @@ static bool require_string(VM *vm, const char *name, Value value, ObjString **ou
 
 static bool require_array(VM *vm, const char *name, Value value, ObjArray **out) {
     if (!IS_ARRAY(value)) {
-        vm_runtime_error(vm, "%s expected an array.", name);
+        argument_type_error(vm, name, "an array", value);
         return false;
     }
     *out = AS_ARRAY(value);
@@ -548,7 +582,7 @@ static bool require_array(VM *vm, const char *name, Value value, ObjArray **out)
 
 static bool require_dict(VM *vm, const char *name, Value value, ObjDict **out) {
     if (!IS_DICT(value)) {
-        vm_runtime_error(vm, "%s expected a dict.", name);
+        argument_type_error(vm, name, "a dict", value);
         return false;
     }
     *out = AS_DICT(value);
@@ -559,50 +593,416 @@ static bool require_dict(VM *vm, const char *name, Value value, ObjDict **out) {
    number, so the dict must keep agreeing with it. */
 static bool require_writable_dict(VM *vm, const char *name, ObjDict *dict) {
     if (!dict->read_only) return true;
-    vm_runtime_error(vm, "%s cannot change an enum: enums are read-only.", name);
+    vm_runtime_error(vm, "%s() cannot change an enum.", name);
     return false;
 }
 
-static MG_NOINLINE void enum_write_error(VM *vm, ObjString *key) {
-    vm_runtime_error(vm, "Cannot set '%.*s': enums are read-only.",
-                     key->length, string_chars(vm, key));
+static MG_NOINLINE void enum_write_error(VM *vm, Value key) {
+    if (IS_STRING(key)) {
+        ObjString *name = AS_STRING(key);
+        vm_runtime_error_hint(vm, "Enums never change. Use a dict for values that do.",
+                              "Cannot set '%.*s' on an enum.", name->length,
+                              string_chars(vm, name));
+        return;
+    }
+    vm_runtime_error_hint(vm, "Enums never change. Use a dict for values that do.",
+                          "Cannot set a key on an enum.");
 }
 
-/* Operator type errors name the kind of operation and the types that were
+/* Reports a key a dict cannot store: null or NaN. `name` is the native
+   that was called, or NULL for d[key] = value. */
+static MG_NOINLINE void dict_key_error(VM *vm, const char *name, Value key) {
+    const char *which = IS_NULL(key) ? "null" : "NaN";
+    const char *hint = IS_NULL(key)
+        ? "null stands for a missing key."
+        : "NaN never equals itself, so the key could never be found.";
+    if (name) {
+        vm_runtime_error_hint(vm, hint, "%s() cannot use %s as a dict key.", name, which);
+    } else {
+        vm_runtime_error_hint(vm, hint, "A dict key cannot be %s.", which);
+    }
+}
+
+/* How an error names a value: its type, and the value itself when it is
+   short, as in a number (1.5), a string ("id"), null or a Point. It never
+   allocates, so it is safe while reporting any error. */
+static void describe_value(VM *vm, Value value, char *out, size_t size) {
+    if (IS_NULL(value)) {
+        snprintf(out, size, "null");
+    } else if (IS_BOOL(value)) {
+        snprintf(out, size, "a bool (%s)", AS_BOOL(value) ? "true" : "false");
+    } else if (IS_NUMERIC(value)) {
+        char number[48];
+        format_number(number, sizeof(number), AS_NUMBER(value));
+        snprintf(out, size, "a number (%s)", number);
+    } else if (IS_STRING(value)) {
+        ObjString *string = AS_STRING(value);
+        if (string->is_rope || !string->chars) {
+            snprintf(out, size, "a string");
+            return;
+        }
+        char preview[40];
+        int used = 0;
+        for (int i = 0; i < string->length && used < 24; i++) {
+            unsigned char c = (unsigned char)string->chars[i];
+            preview[used++] = (c >= 0x20 && c < 0x7f && c != '"') ? (char)c : '?';
+        }
+        preview[used] = '\0';
+        snprintf(out, size, "a string (\"%s%s\")", preview, string->length > 24 ? "..." : "");
+    } else if (IS_INSTANCE(value)) {
+        snprintf(out, size, "a %s", AS_INSTANCE(value)->klass->name->chars);
+    } else if (IS_STRUCT(value)) {
+        snprintf(out, size, "the struct %s", AS_STRUCT_OBJ(value)->name->chars);
+    } else if (IS_ARRAY(value)) {
+        int count = AS_ARRAY(value)->count;
+        snprintf(out, size, "an array (%d item%s)", count, count == 1 ? "" : "s");
+    } else if (IS_DICT(value)) {
+        int count = AS_DICT(value)->count;
+        snprintf(out, size, "a dict (%d key%s)", count, count == 1 ? "" : "s");
+    } else if (IS_CLOSURE(value)) {
+        ObjFunction *fn = AS_CLOSURE(value)->function;
+        if (fn->name) snprintf(out, size, "the function %s", string_chars(vm, fn->name));
+        else snprintf(out, size, "a function");
+    } else if (IS_NATIVE(value)) {
+        snprintf(out, size, "the function %s", AS_NATIVE(value)->name->chars);
+    } else if (IS_ERROR_OBJ(value)) {
+        ObjError *err = AS_ERROR(value);
+        snprintf(out, size, "an error (%s)", err->kind ? err->kind->chars : "Error");
+    } else {
+        const char *name = value_type_name(value);
+        bool vowel = strchr("aeiou", name[0]) != NULL;
+        snprintf(out, size, "%s %s", vowel ? "an" : "a", name);
+    }
+}
+
+/* Operator type errors name the kind of operation and the values that were
    wrong, never the operator or the operand order: the compiler rewrites
    some operations (x / 2 runs as a multiply, a > b as b < a, 1 + x as
    x + 1), so the failing instruction does not know what the source said.
-   Numbers among the operands are fine and are not named; the other types
-   are named once each, in alphabetical order. */
+   The error marks the operator in the source instead. Numbers among the
+   operands are fine and are not named. */
 static MG_NOINLINE void operand_type_error(VM *vm, bool comparison,
                                            Value left, Value right) {
+    char first[96], second[96], both[200];
     const Value operands[2] = {left, right};
-    const char *names[2];
     int count = 0;
     bool text = false;
+    bool null = false;
     for (int i = 0; i < 2; i++) {
         if (IS_NUMERIC(operands[i])) continue;
         if (IS_STRING(operands[i])) text = true;
-        const char *name = value_type_name(operands[i]);
-        if (count == 1 && strcmp(name, names[0]) == 0) continue;
-        if (count == 1 && strcmp(name, names[0]) < 0) {
-            names[1] = names[0];
-            names[0] = name;
-        } else {
-            names[count] = name;
-        }
+        if (IS_NULL(operands[i])) null = true;
+        describe_value(vm, operands[i], count == 0 ? first : second, sizeof(first));
         count++;
     }
-    const char *family = comparison ? "Comparison" : "Arithmetic";
-    const char *hint = (!comparison && text) ? " To join text, use + with two strings." : "";
-    if (count == 2) {
-        vm_runtime_error(vm, "%s expected numbers, got %s and %s.%s",
-                         family, names[0], names[1], hint);
-    } else if (count == 1) {
-        vm_runtime_error(vm, "%s expected numbers, got %s.%s", family, names[0], hint);
-    } else {
-        vm_runtime_error(vm, "%s expected numbers.", family);
+    if (count == 2 && strcmp(first, second) == 0) count = 1;
+    /* The same order whichever side each was on. */
+    if (count == 2 && strcmp(first, second) > 0) {
+        char swap[96];
+        memcpy(swap, first, sizeof(swap));
+        memcpy(first, second, sizeof(first));
+        memcpy(second, swap, sizeof(second));
     }
+    if (count == 2) snprintf(both, sizeof(both), "%s and %s", first, second);
+    else if (count == 1) snprintf(both, sizeof(both), "%s", first);
+    else snprintf(both, sizeof(both), "something else");
+    const char *hint = NULL;
+    if (null) {
+        hint = "null comes from a missing dict key, a variable never given a value, or a "
+               "function that returns nothing.";
+    } else if (text) {
+        hint = comparison ? "Strings can be compared with == and !=."
+                          : "To join text, turn the other value into a string with "
+                            "tostring(x).";
+    }
+    if (comparison) {
+        vm_runtime_error_hint(vm, hint, "This comparison needs numbers, but got %s.", both);
+    } else {
+        vm_runtime_error_hint(vm, hint, "Arithmetic needs numbers, but got %s.", both);
+    }
+}
+
+/* --- Errors raised by the dispatch loop, kept out of it so the loop stays
+   small. --- */
+
+/* The name a call error uses for a function: "greet()" or "this function". */
+static void function_label(VM *vm, ObjFunction *fn, char *out, size_t size) {
+    if (fn && fn->name && fn->name != fn->source_name) {
+        snprintf(out, size, "%s()", string_chars(vm, fn->name));
+    } else {
+        snprintf(out, size, "This function");
+    }
+}
+
+static MG_NOINLINE void call_arity_error(VM *vm, ObjFunction *fn, int arg_count) {
+    char name[96];
+    function_label(vm, fn, name, sizeof(name));
+    vm_runtime_error_hint(vm,
+                          arg_count < fn->arity ? "Pass one value for each parameter." : NULL,
+                          "%s takes %d argument%s, but this call passes %d.", name, fn->arity,
+                          fn->arity == 1 ? "" : "s", arg_count);
+}
+
+static MG_NOINLINE void native_arity_error(VM *vm, ObjNative *native, int arg_count) {
+    vm_runtime_error(vm, "%s() takes %d argument%s, but this call passes %d.",
+                     native->name->chars, native->arity, native->arity == 1 ? "" : "s",
+                     arg_count);
+}
+
+static MG_NOINLINE void ffi_arity_error(VM *vm, ObjFFI *ffi, int arg_count) {
+    vm_runtime_error(vm, "The C function %s takes %d argument%s, but this call passes %d.",
+                     ffi->name->chars, ffi->arity, ffi->arity == 1 ? "" : "s", arg_count);
+}
+
+static MG_NOINLINE void stack_overflow_error(VM *vm) {
+    vm_runtime_error_hint(vm, "A function that calls itself needs a case that stops calling.",
+                          "Stack overflow: more than %d calls are running at once.",
+                          MAX_CALL_FRAMES);
+}
+
+static MG_NOINLINE void call_type_error(VM *vm, Value callee) {
+    char what[128];
+    describe_value(vm, callee, what, sizeof(what));
+    vm_runtime_error_hint(vm, IS_NULL(callee) ? "Check that it was given a function."
+                                              : "Only functions and structs can be called.",
+                          "Cannot call %s.", what);
+}
+
+static MG_NOINLINE void global_call_type_error(VM *vm, ObjString *name, Value callee) {
+    char what[128];
+    describe_value(vm, callee, what, sizeof(what));
+    vm_runtime_error_hint(vm, "Only functions and structs can be called.",
+                          "Cannot call '%s': it is %s.", name->chars, what);
+}
+
+/* The closest key of `table` to `name`, as a hint, or NULL. */
+static const char *closest_table_key(Table *table, ObjString *name, char *out, size_t size) {
+    MgSuggestion suggestion;
+    mg_suggest_begin(&suggestion, name->chars, name->length);
+    for (int i = 0; i < table->capacity; i++) {
+        ObjString *key = table->entries[i].key;
+        if (key && key != TOMBSTONE_KEY) mg_suggest_offer(&suggestion, key->chars, key->length);
+    }
+    if (!suggestion.best) return NULL;
+    snprintf(out, size, "The closest name is '%.*s'.", suggestion.best_length, suggestion.best);
+    return out;
+}
+
+static MG_NOINLINE void undefined_global_error(VM *vm, ObjString *name) {
+    char hint[160];
+    vm_runtime_error_hint(vm, closest_table_key(&vm->globals, name, hint, sizeof(hint)),
+                          "Undefined variable '%s'.", name->chars);
+}
+
+/* The closest string key of `dict` to `name`, as a hint, or NULL. */
+static const char *closest_dict_key(ObjDict *dict, ObjString *name, char *out, size_t size) {
+    MgSuggestion suggestion;
+    mg_suggest_begin(&suggestion, name->chars, name->length);
+    for (int i = 0; i < dict->entry_count; i++) {
+        Value key = dict->entries[i].key;
+        if (IS_STRING(key) && !AS_STRING(key)->is_rope) {
+            mg_suggest_offer(&suggestion, AS_STRING(key)->chars, AS_STRING(key)->length);
+        }
+    }
+    if (!suggestion.best) return NULL;
+    snprintf(out, size, "The closest name is '%.*s'.", suggestion.best_length, suggestion.best);
+    return out;
+}
+
+static MG_NOINLINE void method_missing_error(VM *vm, Value self, ObjString *name) {
+    char hint[160];
+    const char *suggestion = NULL;
+    if (IS_INSTANCE(self)) {
+        ObjStruct *klass = AS_INSTANCE(self)->klass;
+        suggestion = closest_dict_key(klass->methods, name, hint, sizeof(hint));
+        vm_runtime_error_hint(vm, suggestion, "%s has no method '%s'.", klass->name->chars,
+                              name->chars);
+        return;
+    }
+    char what[128];
+    describe_value(vm, self, what, sizeof(what));
+    if (IS_DICT(self)) suggestion = closest_dict_key(AS_DICT(self), name, hint, sizeof(hint));
+    vm_runtime_error_hint(vm, suggestion, "There is no function '%s' on %s.", name->chars,
+                          what);
+}
+
+static MG_NOINLINE void len_type_error(VM *vm, Value value) {
+    char what[128];
+    describe_value(vm, value, what, sizeof(what));
+    vm_runtime_error(vm, "len() needs a string, array or dict, but got %s.", what);
+}
+
+static MG_NOINLINE void negate_type_error(VM *vm, Value value) {
+    char what[128];
+    describe_value(vm, value, what, sizeof(what));
+    vm_runtime_error(vm, "'-' needs a number, but got %s.", what);
+}
+
+static MG_NOINLINE void index_type_error(VM *vm, Value index) {
+    char what[128];
+    describe_value(vm, index, what, sizeof(what));
+    vm_runtime_error(vm, "An array index must be a number, but got %s.", what);
+}
+
+static MG_NOINLINE void index_range_error(VM *vm, Value index) {
+    char what[128];
+    describe_value(vm, index, what, sizeof(what));
+    vm_runtime_error_hint(vm, "Indexes start at 0; setting an index past the end grows the "
+                              "array.",
+                          "An array index must be a whole number of 0 or more, but got %s.",
+                          what);
+}
+
+static MG_NOINLINE void index_set_type_error(VM *vm, Value object) {
+    char what[128];
+    describe_value(vm, object, what, sizeof(what));
+    vm_runtime_error_hint(vm, "Only arrays and dicts can be changed by index.",
+                          "Cannot set an index on %s.", what);
+}
+
+/* The hint for a field `klass` lacks: the closest field name, or the list
+   of its fields. NULL when it has none. */
+static const char *struct_field_hint(ObjStruct *klass, ObjString *name, char *hint,
+                                     size_t size) {
+    MgSuggestion suggestion;
+    mg_suggest_begin(&suggestion, name->chars, name->length);
+    for (int i = 0; i < klass->field_count; i++) {
+        ObjString *field = klass->field_names[i];
+        if (field) mg_suggest_offer(&suggestion, field->chars, field->length);
+    }
+    if (suggestion.best) {
+        snprintf(hint, size, "The closest field is '%.*s'.", suggestion.best_length, suggestion.best);
+        return hint;
+    }
+    MgNameList names;
+    mg_names_begin(&names);
+    for (int i = 0; i < klass->field_count; i++) {
+        ObjString *field = klass->field_names[i];
+        if (field) mg_names_add(&names, field->chars, field->length);
+    }
+    return mg_names_hint(&names, "field", "fields", hint, size);
+}
+
+static MG_NOINLINE void struct_field_error(VM *vm, ObjStruct *klass, ObjString *name) {
+    char hint[160];
+    vm_runtime_error_hint(vm, struct_field_hint(klass, name, hint, sizeof(hint)),
+                          "%s has no field '%s'.", klass->name->chars, name->chars);
+}
+
+static MG_NOINLINE void field_set_type_error(VM *vm, Value object, ObjString *name) {
+    char what[128];
+    describe_value(vm, object, what, sizeof(what));
+    vm_runtime_error_hint(vm, "Only structs and dicts have fields.",
+                          "Cannot set the field '%s' on %s.", name->chars, what);
+}
+
+/* --- Error values: what a lookup with '?' and the std functions that
+   return errors give back instead of stopping. --- */
+
+static Value arity_error_value(VM *vm, const char *name, int min, int max, int got,
+                               const char *usage) {
+    char takes[48];
+    arity_text(min, max, takes, sizeof(takes));
+    char hint[160];
+    snprintf(hint, sizeof(hint), "Call it as %s.", usage);
+    return make_errorf_value(vm, "ArgumentError", hint,
+                             "%s() takes %s, but this call passes %d.", name, takes, got);
+}
+
+static Value argument_type_value(VM *vm, const char *name, const char *wanted, Value value) {
+    char what[128];
+    describe_value(vm, value, what, sizeof(what));
+    return make_errorf_value(vm, "TypeError", NULL, "%s() needs %s, but got %s.", name, wanted,
+                             what);
+}
+
+/* An index past either end of a string or array `count` long. */
+static MG_NOINLINE Value index_range_value(VM *vm, Value index, int count, bool string) {
+    char number[48];
+    format_number(number, sizeof(number), AS_NUMBER(index));
+    char hint[64];
+    if (count == 0) snprintf(hint, sizeof(hint), "The %s is empty.", string ? "string" : "array");
+    else if (count == 1) snprintf(hint, sizeof(hint), "The only index is 0.");
+    else snprintf(hint, sizeof(hint), "Indexes go from 0 to %d.", count - 1);
+    return make_errorf_value(vm, "IndexError", hint, "Index %s is out of range for %s of %d %s%s.",
+                             number, string ? "a string" : "an array", count,
+                             string ? "character" : "item", count == 1 ? "" : "s");
+}
+
+static MG_NOINLINE Value missing_key_value(VM *vm, Value key) {
+    const char *hint = "Check with dict.has() first, or use dict.get() with a default.";
+    if (IS_STRING(key)) {
+        ObjString *text = AS_STRING(key);
+        /* string_chars flattens a key built by concatenation, so it is named too. */
+        return make_errorf_value(vm, "KeyError", hint, "The dict has no key '%.*s'.",
+                                 text->length, string_chars(vm, text));
+    }
+    size_t length;
+    char *text = format_value(key, &length);
+    Value error = make_errorf_value(vm, "KeyError", hint, "The dict has no key %s.",
+                                    text ? text : "of this kind");
+    free(text);
+    return error;
+}
+
+static MG_NOINLINE Value missing_field_value(VM *vm, ObjStruct *klass, ObjString *name) {
+    char hint[160];
+    return make_errorf_value(vm, "FieldError", struct_field_hint(klass, name, hint, sizeof(hint)),
+                             "%s has no field '%.*s'.", klass->name->chars, name->length,
+                             name->chars);
+}
+
+static MG_NOINLINE Value no_fields_value(VM *vm, Value object, ObjString *name) {
+    char what[128];
+    describe_value(vm, object, what, sizeof(what));
+    return make_errorf_value(vm, "TypeError", "Fields belong to structs, dicts and errors.",
+                             "Cannot read the field '%.*s' of %s.", name->length, name->chars,
+                             what);
+}
+
+/* The error a failed obj[idx]? gives. */
+static MG_NOINLINE Value lookup_error_value(VM *vm, Value obj, Value idx) {
+    if (IS_DICT(obj)) return missing_key_value(vm, idx);
+    char what[128];
+    if (IS_ARRAY(obj) || IS_STRING(obj)) {
+        bool string = IS_STRING(obj);
+        if (!IS_NUMERIC(idx)) {
+            describe_value(vm, idx, what, sizeof(what));
+            return make_errorf_value(vm, "TypeError", NULL, "%s index must be a number, but got %s.",
+                                     string ? "A string" : "An array", what);
+        }
+        return index_range_value(vm, idx, string ? AS_STRING(obj)->length : AS_ARRAY(obj)->count,
+                                 string);
+    }
+    describe_value(vm, obj, what, sizeof(what));
+    return make_errorf_value(vm, "TypeError", "Only arrays, strings and dicts can be indexed.",
+                             "Cannot index %s.", what);
+}
+
+/* The error a failed obj.name? gives. */
+static MG_NOINLINE Value field_lookup_error_value(VM *vm, Value obj, ObjString *name) {
+    if (IS_DICT(obj)) return missing_key_value(vm, OBJ_VAL(name));
+    if (IS_INSTANCE(obj)) return missing_field_value(vm, AS_INSTANCE(obj)->klass, name);
+    if (IS_NATIVE_HANDLE(obj)) {
+        return make_errorf_value(vm, "FieldError", NULL, "%s has no method '%.*s'.",
+                                 AS_NATIVE_HANDLE(obj)->type_name->chars, name->length,
+                                 name->chars);
+    }
+    return no_fields_value(vm, obj, name);
+}
+
+static MG_NOINLINE void range_bounds_error(VM *vm, Value start, Value end) {
+    char what[128];
+    describe_value(vm, IS_NUMERIC(start) ? end : start, what, sizeof(what));
+    vm_runtime_error(vm, "A range needs a number at each end, but got %s.", what);
+}
+
+static MG_NOINLINE void iterate_type_error(VM *vm, Value value) {
+    char what[128];
+    describe_value(vm, value, what, sizeof(what));
+    vm_runtime_error_hint(vm, IS_NUMERIC(value) ? "To count, loop over a range: 'for i in 0..n'."
+                                                : NULL,
+                          "A for loop needs an array or a dict, but got %s.", what);
 }
 
 /* A fused instruction runs two steps, a op b and then that result op c.
@@ -638,7 +1038,7 @@ static const char *find_bytes(const char *haystack, int haystack_len,
 static Value native_assert(VM *vm, int arg_count, Value *args) {
     if (!require_args(vm, "assert", arg_count, 1, -1)) return NULL_VAL;
     if (IS_FALSEY(args[0])) {
-        const char *message = "assertion failed";
+        const char *message = "Assertion failed.";
         if (arg_count > 1 && IS_STRING(args[1])) {
             message = string_chars(vm, AS_STRING(args[1]));
         }
@@ -649,6 +1049,20 @@ static Value native_assert(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_error(VM *vm, int arg_count, Value *args) {
+    if (arg_count > 0 && IS_ERROR_OBJ(args[0])) {
+        /* An error value, as a failing `?` in top-level code passes on:
+           stop with its kind, message and hint. */
+        ObjError *err = AS_ERROR(args[0]);
+        const char *kind = err->kind ? string_chars(vm, err->kind) : "Error";
+        const char *hint = err->hint ? string_chars(vm, err->hint) : NULL;
+        char *message = mg_format("%s", err->message ? string_chars(vm, err->message) : "");
+        char *kind_copy = mg_format("%s", kind);
+        char *hint_copy = hint ? mg_format("%s", hint) : NULL;
+        report_runtime_error(vm, kind_copy ? kind_copy : "Error", hint_copy, message);
+        free(kind_copy);
+        free(hint_copy);
+        return NULL_VAL;
+    }
     const char *message = "error";
     if (arg_count > 0) {
         Value text = value_to_string(vm, args[0]);
@@ -824,16 +1238,65 @@ static Value native_math_max(VM *vm, int arg_count, Value *args) {
     return NUMBER_AUTO_VAL(best);
 }
 
+/* math.random is xoshiro256** 1.0 (Blackman and Vigna), seeded through
+   SplitMix64. Each VM has its own state, so a seed gives the same sequence on
+   every platform and VMs never share or disturb each other's sequence. A VM
+   starts as if seeded with MG_DEFAULT_RANDOM_SEED. */
+#define MG_DEFAULT_RANDOM_SEED 0
+
+static uint64_t splitmix64_next(uint64_t *x) {
+    uint64_t z = (*x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void random_seed_state(VM *vm, uint64_t seed) {
+    for (int i = 0; i < 4; i++) vm->random_state[i] = splitmix64_next(&seed);
+}
+
+static inline uint64_t rotl64(uint64_t x, int k) {
+    return (x << k) | (x >> (64 - k));
+}
+
+static uint64_t random_next(VM *vm) {
+    uint64_t *s = vm->random_state;
+    uint64_t result = rotl64(s[1] * 5, 7) * 9;
+    uint64_t t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rotl64(s[3], 45);
+    return result;
+}
+
+/* A seed number as 64 bits: a whole number in the int64 range by its value,
+   anything else (fractions, infinities, NaN) by its bit pattern. */
+static uint64_t random_seed_bits(double seed) {
+    if (seed == 0.0) return 0;  /* 0 and -0 */
+    if (isnan(seed)) return 0x7FF8000000000000ULL;
+    if (seed == floor(seed) && fabs(seed) < 9223372036854775808.0) {
+        return (uint64_t)(int64_t)seed;
+    }
+    uint64_t bits;
+    memcpy(&bits, &seed, sizeof(bits));
+    return bits;
+}
+
 static Value native_math_random(VM *vm, int arg_count, Value *args) {
     if (!require_args(vm, "math.random", arg_count, 0, 2)) return NULL_VAL;
-    double r = (double)rand() / ((double)RAND_MAX + 1.0);
+    /* The top 53 bits give a fraction in [0, 1) with every double step. */
+    double r = (double)(random_next(vm) >> 11) * (1.0 / 9007199254740992.0);
     if (arg_count == 0) return NUMBER_VAL(r);
     double hi;
     if (!require_number(vm, "math.random", args[arg_count - 1], &hi)) return NULL_VAL;
     double lo = 1.0;
     if (arg_count == 2 && !require_number(vm, "math.random", args[0], &lo)) return NULL_VAL;
     if (hi < lo) {
-        vm_runtime_error(vm, "math.random expected upper bound >= lower bound.");
+        vm_runtime_error(vm, "math.random() needs the upper bound to be at least the lower "
+                             "bound.");
         return NULL_VAL;
     }
     return NUMBER_AUTO_VAL(floor(r * (hi - lo + 1.0)) + lo);
@@ -843,7 +1306,7 @@ static Value native_math_randomseed(VM *vm, int arg_count, Value *args) {
     double seed;
     if (!require_args(vm, "math.randomseed", arg_count, 1, 1) ||
         !require_number(vm, "math.randomseed", args[0], &seed)) return NULL_VAL;
-    srand((unsigned int)seed);
+    random_seed_state(vm, random_seed_bits(seed));
     return NULL_VAL;
 }
 
@@ -861,12 +1324,120 @@ static Value native_math_clamp(VM *vm, int arg_count, Value *args) {
         !require_number(vm, "math.clamp", args[1], &lo) ||
         !require_number(vm, "math.clamp", args[2], &hi)) return NULL_VAL;
     if (hi < lo) {
-        vm_runtime_error(vm, "math.clamp expected max >= min.");
+        vm_runtime_error(vm, "math.clamp() needs max to be at least min.");
         return NULL_VAL;
     }
     if (x < lo) x = lo;
     if (x > hi) x = hi;
     return NUMBER_AUTO_VAL(x);
+}
+
+/* bit: operations on the unsigned 32-bit pattern of whole numbers. */
+
+/* The 32-bit pattern of a whole number, taken modulo 2^32, so -1 is
+   0xFFFFFFFF. Anything else is an error that names the function. */
+static bool require_bits(VM *vm, const char *name, Value value, uint32_t *out) {
+    if (!IS_NUMERIC(value) || !isfinite(AS_NUMBER(value)) ||
+        trunc(AS_NUMBER(value)) != AS_NUMBER(value)) {
+        argument_type_error(vm, name, "whole numbers", value);
+        return false;
+    }
+    double x = AS_NUMBER(value);
+    double wrapped = fmod(x, 4294967296.0);
+    if (wrapped < 0) wrapped += 4294967296.0;
+    *out = (uint32_t)wrapped;
+    return true;
+}
+
+/* A shift count: a whole number, where a negative one shifts the other way
+   and one of 32 or more shifts every bit out. */
+static bool require_shift(VM *vm, const char *name, Value value, int *out) {
+    if (!IS_NUMERIC(value) || !isfinite(AS_NUMBER(value)) ||
+        trunc(AS_NUMBER(value)) != AS_NUMBER(value)) {
+        argument_type_error(vm, name, "a whole number of bits to shift", value);
+        return false;
+    }
+    double n = AS_NUMBER(value);
+    *out = n > 32 ? 32 : n < -32 ? -32 : (int)n;
+    return true;
+}
+
+static Value bit_result(uint32_t bits) {
+    return NUMBER_AUTO_VAL((double)bits);
+}
+
+static uint32_t bit_shift_left(uint32_t x, int n) {
+    return n >= 32 ? 0 : x << n;
+}
+
+static uint32_t bit_shift_right(uint32_t x, int n) {
+    return n >= 32 ? 0 : x >> n;
+}
+
+/* Shifts right, copying the top bit (the sign of x as a signed 32-bit
+   number) into the bits that come in. */
+static uint32_t bit_shift_right_signed(uint32_t x, int n) {
+    if (n >= 32) n = 31;
+    return (x & 0x80000000u) ? ~((~x) >> n) : x >> n;
+}
+
+static Value bit_fold(VM *vm, const char *name, int arg_count, Value *args, int op) {
+    if (!require_args(vm, name, arg_count, 1, -1)) return NULL_VAL;
+    uint32_t result = op == 0 ? 0xFFFFFFFFu : 0u;
+    for (int i = 0; i < arg_count; i++) {
+        uint32_t bits;
+        if (!require_bits(vm, name, args[i], &bits)) return NULL_VAL;
+        if (op == 0) result &= bits;
+        else if (op == 1) result |= bits;
+        else result ^= bits;
+    }
+    return bit_result(result);
+}
+
+static Value native_bit_band(VM *vm, int arg_count, Value *args) {
+    return bit_fold(vm, "bit.band", arg_count, args, 0);
+}
+
+static Value native_bit_bor(VM *vm, int arg_count, Value *args) {
+    return bit_fold(vm, "bit.bor", arg_count, args, 1);
+}
+
+static Value native_bit_bxor(VM *vm, int arg_count, Value *args) {
+    return bit_fold(vm, "bit.bxor", arg_count, args, 2);
+}
+
+static Value native_bit_bnot(VM *vm, int arg_count, Value *args) {
+    uint32_t bits;
+    if (!require_args(vm, "bit.bnot", arg_count, 1, 1) ||
+        !require_bits(vm, "bit.bnot", args[0], &bits)) return NULL_VAL;
+    return bit_result(~bits);
+}
+
+static Value native_bit_lshift(VM *vm, int arg_count, Value *args) {
+    uint32_t bits;
+    int n;
+    if (!require_args(vm, "bit.lshift", arg_count, 2, 2) ||
+        !require_bits(vm, "bit.lshift", args[0], &bits) ||
+        !require_shift(vm, "bit.lshift", args[1], &n)) return NULL_VAL;
+    return bit_result(n >= 0 ? bit_shift_left(bits, n) : bit_shift_right(bits, -n));
+}
+
+static Value native_bit_rshift(VM *vm, int arg_count, Value *args) {
+    uint32_t bits;
+    int n;
+    if (!require_args(vm, "bit.rshift", arg_count, 2, 2) ||
+        !require_bits(vm, "bit.rshift", args[0], &bits) ||
+        !require_shift(vm, "bit.rshift", args[1], &n)) return NULL_VAL;
+    return bit_result(n >= 0 ? bit_shift_right(bits, n) : bit_shift_left(bits, -n));
+}
+
+static Value native_bit_arshift(VM *vm, int arg_count, Value *args) {
+    uint32_t bits;
+    int n;
+    if (!require_args(vm, "bit.arshift", arg_count, 2, 2) ||
+        !require_bits(vm, "bit.arshift", args[0], &bits) ||
+        !require_shift(vm, "bit.arshift", args[1], &n)) return NULL_VAL;
+    return bit_result(n >= 0 ? bit_shift_right_signed(bits, n) : bit_shift_left(bits, -n));
 }
 
 static Value native_string_len(VM *vm, int arg_count, Value *args) {
@@ -883,7 +1454,7 @@ static Value native_string_lower(VM *vm, int arg_count, Value *args) {
     const char *chars = string_chars(vm, s);
     char *out = (char *)malloc((size_t)s->length + 1);
     if (!out) {
-        vm_runtime_error(vm, "Out of memory in string.lower.");
+        vm_runtime_error(vm, "string.lower() ran out of memory.");
         return NULL_VAL;
     }
     for (int i = 0; i < s->length; i++) out[i] = (char)tolower((unsigned char)chars[i]);
@@ -898,7 +1469,7 @@ static Value native_string_upper(VM *vm, int arg_count, Value *args) {
     const char *chars = string_chars(vm, s);
     char *out = (char *)malloc((size_t)s->length + 1);
     if (!out) {
-        vm_runtime_error(vm, "Out of memory in string.upper.");
+        vm_runtime_error(vm, "string.upper() ran out of memory.");
         return NULL_VAL;
     }
     for (int i = 0; i < s->length; i++) out[i] = (char)toupper((unsigned char)chars[i]);
@@ -912,9 +1483,8 @@ static Value native_string_sub(VM *vm, int arg_count, Value *args) {
         !require_string(vm, "string.sub", args[0], &s)) return NULL_VAL;
     int start;
     int end = s->length;
-    if (!numeric_to_int(args[1], &start) ||
-        (arg_count == 3 && !numeric_to_int(args[2], &end))) {
-        vm_runtime_error(vm, "string.sub indexes must be finite numbers in range.");
+    if (!require_index(vm, "string.sub", "start", args[1], &start) ||
+        (arg_count == 3 && !require_index(vm, "string.sub", "end", args[2], &end))) {
         return NULL_VAL;
     }
     if (start < 0) start = s->length + start + 1;
@@ -934,10 +1504,7 @@ static Value native_string_find(VM *vm, int arg_count, Value *args) {
         !require_string(vm, "string.find", args[1], &needle)) return NULL_VAL;
     int start = 1;
     if (arg_count == 3) {
-        if (!numeric_to_int(args[2], &start)) {
-            vm_runtime_error(vm, "string.find start index must be a finite number in range.");
-            return NULL_VAL;
-        }
+        if (!require_index(vm, "string.find", "start", args[2], &start)) return NULL_VAL;
         if (start < 0) start = s->length + start + 1;
     }
     if (start < 1) start = 1;
@@ -968,10 +1535,7 @@ static Value native_string_byte(VM *vm, int arg_count, Value *args) {
         !require_string(vm, "string.byte", args[0], &s)) return NULL_VAL;
     int index = 1;
     if (arg_count == 2) {
-        if (!numeric_to_int(args[1], &index)) {
-            vm_runtime_error(vm, "string.byte index must be a finite number in range.");
-            return NULL_VAL;
-        }
+        if (!require_index(vm, "string.byte", "index", args[1], &index)) return NULL_VAL;
         if (index < 0) index = s->length + index + 1;
     }
     if (index < 1 || index > s->length) return NULL_VAL;
@@ -982,19 +1546,14 @@ static Value native_string_char(VM *vm, int arg_count, Value *args) {
     if (!require_args(vm, "string.char", arg_count, 1, -1)) return NULL_VAL;
     char *out = (char *)malloc((size_t)arg_count + 1);
     if (!out) {
-        vm_runtime_error(vm, "Out of memory in string.char.");
+        vm_runtime_error(vm, "string.char() ran out of memory.");
         return NULL_VAL;
     }
     for (int i = 0; i < arg_count; i++) {
         int byte;
-        if (!numeric_to_int(args[i], &byte)) {
+        if (!numeric_to_int(args[i], &byte) || byte < 0 || byte > 255) {
             free(out);
-            vm_runtime_error(vm, "string.char expected finite byte values.");
-            return NULL_VAL;
-        }
-        if (byte < 0 || byte > 255) {
-            free(out);
-            vm_runtime_error(vm, "string.char expected byte values from 0 to 255.");
+            argument_type_error(vm, "string.char", "byte values from 0 to 255", args[i]);
             return NULL_VAL;
         }
         out[i] = (char)byte;
@@ -1072,20 +1631,17 @@ static Value native_string_repeat(VM *vm, int arg_count, Value *args) {
     if (!require_args(vm, "string.repeat", arg_count, 2, 2) ||
         !require_string(vm, "string.repeat", args[0], &s)) return NULL_VAL;
     int count;
-    if (!numeric_to_int(args[1], &count)) {
-        vm_runtime_error(vm, "string.repeat count must be a finite number in range.");
-        return NULL_VAL;
-    }
+    if (!require_index(vm, "string.repeat", "count", args[1], &count)) return NULL_VAL;
     if (count <= 0 || s->length == 0) return OBJ_VAL(copy_string(vm, "", 0));
     if (s->length > INT32_MAX / count) {
-        vm_runtime_error(vm, "string.repeat result is too large.");
+        vm_runtime_error(vm, "string.repeat() would make a string over 2 GB.");
         return NULL_VAL;
     }
     int len = s->length * count;
     if (memory_limit_refuses(vm, (size_t)len + 1)) return NULL_VAL;
     char *out = (char *)malloc((size_t)len + 1);
     if (!out) {
-        vm_runtime_error(vm, "Out of memory in string.repeat.");
+        vm_runtime_error(vm, "string.repeat() ran out of memory.");
         return NULL_VAL;
     }
     const char *chars = string_chars(vm, s);
@@ -1102,7 +1658,7 @@ static Value native_string_reverse(VM *vm, int arg_count, Value *args) {
         !require_string(vm, "string.reverse", args[0], &s)) return NULL_VAL;
     char *out = (char *)malloc((size_t)s->length + 1);
     if (!out) {
-        vm_runtime_error(vm, "Out of memory in string.reverse.");
+        vm_runtime_error(vm, "string.reverse() ran out of memory.");
         return NULL_VAL;
     }
     for (int i = 0; i < s->length; i++) {
@@ -1140,14 +1696,14 @@ static Value native_string_replace(VM *vm, int arg_count, Value *args) {
     int64_t result_length = (int64_t)s->length +
         (int64_t)count * (replacement->length - needle->length);
     if (result_length < 0 || result_length > INT32_MAX) {
-        vm_runtime_error(vm, "string.replace result is too large.");
+        vm_runtime_error(vm, "string.replace() would make a string over 2 GB.");
         return NULL_VAL;
     }
     int len = (int)result_length;
     if (memory_limit_refuses(vm, (size_t)len + 1)) return NULL_VAL;
     char *out = (char *)malloc((size_t)len + 1);
     if (!out) {
-        vm_runtime_error(vm, "Out of memory in string.replace.");
+        vm_runtime_error(vm, "string.replace() ran out of memory.");
         return NULL_VAL;
     }
 
@@ -1172,28 +1728,17 @@ static Value native_string_replace(VM *vm, int arg_count, Value *args) {
 
 static Value native_string_at(VM *vm, int arg_count, Value *args) {
     if (arg_count != 2) {
-        return make_error_value(vm, "ArgumentError", "string.at expected 2 arguments",
-                                "Call string.at(text, zero_based_index).");
+        return arity_error_value(vm, "string.at", 2, 2, arg_count, "string.at(text, index)");
     }
-    if (!IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "string.at expected a string",
-                                "Pass the string as the first argument.");
-    }
+    if (!IS_STRING(args[0])) return argument_type_value(vm, "string.at", "a string", args[0]);
     if (!IS_NUMERIC(args[1])) {
-        return make_error_value(vm, "TypeError", "string.at expected a numeric index",
-                                "String indexes are zero-based.");
+        return argument_type_value(vm, "string.at", "a number for the index", args[1]);
     }
     ObjString *s = AS_STRING(args[0]);
     int index;
-    if (!numeric_to_int(args[1], &index)) {
-        return make_error_value(vm, "IndexError", "String index is outside the supported range",
-                                "Use a finite index within the string length.");
-    }
+    if (!numeric_to_int(args[1], &index)) return index_range_value(vm, args[1], s->length, true);
     if (index < 0) index = s->length + index;
-    if (index < 0 || index >= s->length) {
-        return make_error_value(vm, "IndexError", "String index out of range",
-                                "Check string.len(text) before reading this index.");
-    }
+    if (index < 0 || index >= s->length) return index_range_value(vm, args[1], s->length, true);
     char ch = string_char_at(s, index);
     return OBJ_VAL(copy_string(vm, &ch, 1));
 }
@@ -1227,17 +1772,14 @@ static Value native_array_insert(VM *vm, int arg_count, Value *args) {
         !require_array(vm, "array.insert", args[0], &array)) return NULL_VAL;
 
     if (array->count == INT_MAX) {
-        vm_runtime_error(vm, "array.insert cannot grow an array beyond INT_MAX elements.");
+        vm_runtime_error(vm, "array.insert() cannot grow an array past 2147483647 items.");
         return NULL_VAL;
     }
     int append_index = array->count + 1;
     int index = append_index;
     Value value = args[1];
     if (arg_count == 3) {
-        if (!numeric_to_int(args[1], &index)) {
-            vm_runtime_error(vm, "array.insert index must be a finite number in range.");
-            return NULL_VAL;
-        }
+        if (!require_index(vm, "array.insert", "index", args[1], &index)) return NULL_VAL;
         value = args[2];
     }
     if (index < 1) index = 1;
@@ -1258,10 +1800,7 @@ static Value native_array_remove(VM *vm, int arg_count, Value *args) {
     if (array->count == 0) return NULL_VAL;
     int index = array->count;
     if (arg_count == 2) {
-        if (!numeric_to_int(args[1], &index)) {
-            vm_runtime_error(vm, "array.remove index must be a finite number in range.");
-            return NULL_VAL;
-        }
+        if (!require_index(vm, "array.remove", "index", args[1], &index)) return NULL_VAL;
     }
     if (index < 1 || index > array->count) return NULL_VAL;
     Value value = array->items[index - 1];
@@ -1274,27 +1813,20 @@ static Value native_array_remove(VM *vm, int arg_count, Value *args) {
 
 static Value native_array_get(VM *vm, int arg_count, Value *args) {
     if (arg_count != 2) {
-        return make_error_value(vm, "ArgumentError", "array.get expected 2 arguments",
-                                "Call array.get(items, zero_based_index).");
+        return arity_error_value(vm, "array.get", 2, 2, arg_count, "array.get(items, index)");
     }
-    if (!IS_ARRAY(args[0])) {
-        return make_error_value(vm, "TypeError", "array.get expected an array",
-                                "Pass the array as the first argument.");
-    }
+    if (!IS_ARRAY(args[0])) return argument_type_value(vm, "array.get", "an array", args[0]);
     if (!IS_NUMERIC(args[1])) {
-        return make_error_value(vm, "TypeError", "array.get expected a numeric index",
-                                "Array indexes are zero-based.");
+        return argument_type_value(vm, "array.get", "a number for the index", args[1]);
     }
     ObjArray *array = AS_ARRAY(args[0]);
     int index;
     if (!numeric_to_int(args[1], &index)) {
-        return make_error_value(vm, "IndexError", "Array index is outside the supported range",
-                                "Use a finite index within the array length.");
+        return index_range_value(vm, args[1], array->count, false);
     }
     if (index < 0) index = array->count + index;
     if (index < 0 || index >= array->count) {
-        return make_error_value(vm, "IndexError", "Array index out of range",
-                                "Check array.len(items) before reading this index.");
+        return index_range_value(vm, args[1], array->count, false);
     }
     return array->items[index];
 }
@@ -1366,9 +1898,8 @@ static Value native_array_slice(VM *vm, int arg_count, Value *args) {
         !require_array(vm, "array.slice", args[0], &array)) return NULL_VAL;
     int start;
     int end = array->count;
-    if (!numeric_to_int(args[1], &start) ||
-        (arg_count == 3 && !numeric_to_int(args[2], &end))) {
-        vm_runtime_error(vm, "array.slice indexes must be finite numbers in range.");
+    if (!require_index(vm, "array.slice", "start", args[1], &start) ||
+        (arg_count == 3 && !require_index(vm, "array.slice", "end", args[2], &end))) {
         return NULL_VAL;
     }
     if (start < 0) start = array->count + start;
@@ -1393,44 +1924,40 @@ static Value native_dict_new(VM *vm, int arg_count, Value *args) {
 
 static Value native_dict_has(VM *vm, int arg_count, Value *args) {
     ObjDict *dict;
-    ObjString *key;
     if (!require_args(vm, "dict.has", arg_count, 2, 2) ||
-        !require_dict(vm, "dict.has", args[0], &dict) ||
-        !require_string(vm, "dict.has", args[1], &key)) return NULL_VAL;
+        !require_dict(vm, "dict.has", args[0], &dict)) return NULL_VAL;
     Value unused;
-    return BOOL_VAL(dict_get(dict, key, &unused));
+    return BOOL_VAL(dict_get_value(dict, args[1], &unused));
 }
 
 static Value native_dict_get(VM *vm, int arg_count, Value *args) {
     ObjDict *dict;
-    ObjString *key;
     if (!require_args(vm, "dict.get", arg_count, 2, 3) ||
-        !require_dict(vm, "dict.get", args[0], &dict) ||
-        !require_string(vm, "dict.get", args[1], &key)) return NULL_VAL;
+        !require_dict(vm, "dict.get", args[0], &dict)) return NULL_VAL;
     Value value;
-    if (dict_get(dict, key, &value)) return value;
+    if (dict_get_value(dict, args[1], &value)) return value;
     return arg_count == 3 ? args[2] : NULL_VAL;
 }
 
 static Value native_dict_set(VM *vm, int arg_count, Value *args) {
     ObjDict *dict;
-    ObjString *key;
     if (!require_args(vm, "dict.set", arg_count, 3, 3) ||
         !require_dict(vm, "dict.set", args[0], &dict) ||
-        !require_string(vm, "dict.set", args[1], &key) ||
         !require_writable_dict(vm, "dict.set", dict)) return NULL_VAL;
-    dict_set(vm, dict, key, args[2]);
+    if (!dict_key_is_valid(args[1])) {
+        dict_key_error(vm, "dict.set", args[1]);
+        return NULL_VAL;
+    }
+    dict_set_value(vm, dict, args[1], args[2]);
     return args[2];
 }
 
 static Value native_dict_delete(VM *vm, int arg_count, Value *args) {
     ObjDict *dict;
-    ObjString *key;
     if (!require_args(vm, "dict.delete", arg_count, 2, 2) ||
         !require_dict(vm, "dict.delete", args[0], &dict) ||
-        !require_string(vm, "dict.delete", args[1], &key) ||
         !require_writable_dict(vm, "dict.delete", dict)) return NULL_VAL;
-    return BOOL_VAL(dict_delete(dict, key));
+    return BOOL_VAL(dict_delete_value(dict, args[1]));
 }
 
 static Value native_dict_keys(VM *vm, int arg_count, Value *args) {
@@ -1441,8 +1968,8 @@ static Value native_dict_keys(VM *vm, int arg_count, Value *args) {
     vm_push(vm, OBJ_VAL(array));
     for (int i = 0; i < dict->entry_count; i++) {
         DictEntry *entry = &dict->entries[i];
-        if (entry->key != NULL && entry->key != TOMBSTONE_KEY) {
-            array_push(vm, array, OBJ_VAL(entry->key));
+        if (entry->key != DICT_DELETED_KEY) {
+            array_push(vm, array, entry->key);
         }
     }
     return vm_pop(vm);
@@ -1456,7 +1983,7 @@ static Value native_dict_values(VM *vm, int arg_count, Value *args) {
     vm_push(vm, OBJ_VAL(array));
     for (int i = 0; i < dict->entry_count; i++) {
         DictEntry *entry = &dict->entries[i];
-        if (entry->key != NULL && entry->key != TOMBSTONE_KEY) {
+        if (entry->key != DICT_DELETED_KEY) {
             array_push(vm, array, entry->value);
         }
     }
@@ -1465,24 +1992,16 @@ static Value native_dict_values(VM *vm, int arg_count, Value *args) {
 
 static Value native_dict_require(VM *vm, int arg_count, Value *args) {
     if (arg_count != 2) {
-        return make_error_value(vm, "ArgumentError", "dict.require expected 2 arguments",
-                                "Call dict.require(dict, key).");
+        return arity_error_value(vm, "dict.require", 2, 2, arg_count, "dict.require(d, key)");
     }
-    if (!IS_DICT(args[0])) {
-        return make_error_value(vm, "TypeError", "dict.require expected a dict",
-                                "Pass the dictionary as the first argument.");
-    }
-    if (!IS_STRING(args[1])) {
-        return make_error_value(vm, "TypeError", "dict.require expected a string key",
-                                "Dictionary keys are strings.");
-    }
+    if (!IS_DICT(args[0])) return argument_type_value(vm, "dict.require", "a dict", args[0]);
     Value value;
-    ObjString *key = AS_STRING(args[1]);
-    if (dict_get_cached(vm, AS_DICT(args[0]), key, &value)) return value;
-    /* string_chars flattens a key built by concatenation, so it is named too. */
-    return make_errorf_value(vm, "KeyError",
-                             "Check dict.has(dict, key) or provide a default value.",
-                             "Key not found: %.*s", key->length, string_chars(vm, key));
+    if (!IS_STRING(args[1])) {
+        if (dict_get_value(AS_DICT(args[0]), args[1], &value)) return value;
+        return missing_key_value(vm, args[1]);
+    }
+    if (dict_get_cached(vm, AS_DICT(args[0]), AS_STRING(args[1]), &value)) return value;
+    return missing_key_value(vm, args[1]);
 }
 
 static Value native_dict_len(VM *vm, int arg_count, Value *args) {
@@ -1501,7 +2020,7 @@ static Value native_dict_clear(VM *vm, int arg_count, Value *args) {
         memset(dict->indices, 0, sizeof(int32_t) * dict->capacity);
     }
     for (int i = 0; i < dict->entry_count; i++) {
-        dict->entries[i].key = NULL;
+        dict->entries[i].key = DICT_DELETED_KEY;
         dict->entries[i].hash = 0;
         dict->entries[i].value = NULL_VAL;
     }
@@ -1522,8 +2041,8 @@ static Value native_dict_clone(VM *vm, int arg_count, Value *args) {
     vm_push(vm, OBJ_VAL(out));
     for (int i = 0; i < dict->entry_count; i++) {
         DictEntry *entry = &dict->entries[i];
-        if (entry->key != NULL && entry->key != TOMBSTONE_KEY) {
-            dict_set(vm, out, entry->key, entry->value);
+        if (entry->key != DICT_DELETED_KEY) {
+            dict_set_value(vm, out, entry->key, entry->value);
         }
     }
     return vm_pop(vm);
@@ -1538,8 +2057,8 @@ static Value native_dict_merge(VM *vm, int arg_count, Value *args) {
         !require_writable_dict(vm, "dict.merge", target)) return NULL_VAL;
     for (int i = 0; i < source->entry_count; i++) {
         DictEntry *entry = &source->entries[i];
-        if (entry->key != NULL && entry->key != TOMBSTONE_KEY) {
-            dict_set(vm, target, entry->key, entry->value);
+        if (entry->key != DICT_DELETED_KEY) {
+            dict_set_value(vm, target, entry->key, entry->value);
         }
     }
     return args[0];
@@ -1571,8 +2090,7 @@ static Value native_os_getenv(VM *vm, int arg_count, Value *args) {
 static Value native_process_platform(VM *vm, int arg_count, Value *args) {
     (void)args;
     if (arg_count != 0) {
-        return make_error_value(vm, "ArgumentError", "process.platform expected no arguments",
-                                "Call process.platform().");
+        return arity_error_value(vm, "process.platform", 0, 0, arg_count, "process.platform()");
     }
 #ifdef _WIN32
     return OBJ_VAL(copy_string(vm, "windows", 7));
@@ -1598,22 +2116,22 @@ static bool read_file_buffer(const char *path, char **out, size_t *out_len,
                              char **error) {
     FILE *file = fopen(path, "rb");
     if (!file) {
-        *error = mg_format("Could not open file: %s", path);
+        *error = mg_format("Cannot open '%s'.", path);
         return false;
     }
     if (fseek(file, 0L, SEEK_END) != 0) {
-        *error = mg_format("Could not seek file: %s", path);
+        *error = mg_format("Cannot read '%s'.", path);
         fclose(file);
         return false;
     }
     long size = ftell(file);
     if (size < 0) {
-        *error = mg_format("Could not read file size: %s", path);
+        *error = mg_format("Cannot read the size of '%s'.", path);
         fclose(file);
         return false;
     }
     if ((unsigned long)size > (unsigned long)INT32_MAX) {
-        *error = mg_format("File is too large to load: %s", path);
+        *error = mg_format("'%s' is too large to load.", path);
         fclose(file);
         return false;
     }
@@ -1621,13 +2139,13 @@ static bool read_file_buffer(const char *path, char **out, size_t *out_len,
 
     char *buffer = (char *)malloc((size_t)size + 1);
     if (!buffer) {
-        *error = mg_format("Out of memory reading file: %s", path);
+        *error = mg_format("Out of memory reading '%s'.", path);
         fclose(file);
         return false;
     }
     size_t read = fread(buffer, 1, (size_t)size, file);
     if (read != (size_t)size) {
-        *error = mg_format("Could not read file: %s", path);
+        *error = mg_format("Cannot read '%s'.", path);
         free(buffer);
         fclose(file);
         return false;
@@ -1644,16 +2162,16 @@ static bool write_file_buffer(const char *path, const char *data, size_t len,
                               bool append, char **error) {
     FILE *file = fopen(path, append ? "ab" : "wb");
     if (!file) {
-        *error = mg_format("Could not open file for writing: %s", path);
+        *error = mg_format("Cannot open '%s' for writing.", path);
         return false;
     }
     if (len > 0 && fwrite(data, 1, len, file) != len) {
-        *error = mg_format("Could not write file: %s", path);
+        *error = mg_format("Cannot write '%s'.", path);
         fclose(file);
         return false;
     }
     if (fclose(file) != 0) {
-        *error = mg_format("Could not close file after writing: %s", path);
+        *error = mg_format("Cannot finish writing '%s'.", path);
         return false;
     }
     return true;
@@ -1662,17 +2180,15 @@ static bool write_file_buffer(const char *path, const char *data, size_t len,
 static Value native_fs_read(VM *vm, int arg_count, Value *args) {
     Value denied;
     if (sandbox_denies(vm, "File access", &denied)) return denied;
-    if (arg_count != 1 || !IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "fs.read expected a string path",
-                                "Call fs.read(path).");
-    }
+    if (arg_count != 1) return arity_error_value(vm, "fs.read", 1, 1, arg_count, "fs.read(path)");
+    if (!IS_STRING(args[0])) return argument_type_value(vm, "fs.read", "a path string", args[0]);
     ObjString *path = AS_STRING(args[0]);
     char *error = NULL;
     char *buffer = NULL;
     size_t buffer_len = 0;
     if (!read_file_buffer(string_chars(vm, path), &buffer, &buffer_len, &error)) {
-        Value failure = make_error_value(vm, "IOError", error ? error : "Could not read file",
-                                         "Pass a readable file path.");
+        Value failure = make_error_value(vm, "IOError", error ? error : "Cannot read the file.",
+                                         "Check that the file exists and can be read.");
         free(error);
         return failure;
     }
@@ -1683,18 +2199,19 @@ static Value native_fs_write_common(VM *vm, int arg_count, Value *args, bool app
                                     const char *name) {
     Value denied;
     if (sandbox_denies(vm, "File access", &denied)) return denied;
-    if (arg_count != 2 || !IS_STRING(args[0]) || !IS_STRING(args[1])) {
-        return make_errorf_value(vm, "TypeError",
-                                 append ? "Call fs.append(path, text)." : "Call fs.write(path, text).",
-                                 "%s expected a string path and string contents", name);
+    if (arg_count != 2) {
+        return arity_error_value(vm, name, 2, 2, arg_count,
+                                 append ? "fs.append(path, text)" : "fs.write(path, text)");
     }
+    if (!IS_STRING(args[0])) return argument_type_value(vm, name, "a path string", args[0]);
+    if (!IS_STRING(args[1])) return argument_type_value(vm, name, "a string to write", args[1]);
     ObjString *path = AS_STRING(args[0]);
     ObjString *text = AS_STRING(args[1]);
     char *error = NULL;
     if (!write_file_buffer(string_chars(vm, path), string_chars(vm, text),
                            (size_t)text->length, append, &error)) {
-        Value failure = make_error_value(vm, "IOError", error ? error : "Could not write file",
-                                         "Check path permissions and parent directories.");
+        Value failure = make_error_value(vm, "IOError", error ? error : "Cannot write the file.",
+                                         "Check that its folder exists and can be written to.");
         free(error);
         return failure;
     }
@@ -1712,10 +2229,10 @@ static Value native_fs_append(VM *vm, int arg_count, Value *args) {
 static Value native_fs_exists(VM *vm, int arg_count, Value *args) {
     Value denied;
     if (sandbox_denies(vm, "File access", &denied)) return denied;
-    if (arg_count != 1 || !IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "fs.exists expected a string path",
-                                "Call fs.exists(path).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "fs.exists", 1, 1, arg_count, "fs.exists(path)");
     }
+    if (!IS_STRING(args[0])) return argument_type_value(vm, "fs.exists", "a path string", args[0]);
     struct stat info;
     return BOOL_VAL(stat(string_chars(vm, AS_STRING(args[0])), &info) == 0);
 }
@@ -1723,14 +2240,14 @@ static Value native_fs_exists(VM *vm, int arg_count, Value *args) {
 static Value native_fs_remove(VM *vm, int arg_count, Value *args) {
     Value denied;
     if (sandbox_denies(vm, "File access", &denied)) return denied;
-    if (arg_count != 1 || !IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "fs.remove expected a string path",
-                                "Call fs.remove(path).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "fs.remove", 1, 1, arg_count, "fs.remove(path)");
     }
+    if (!IS_STRING(args[0])) return argument_type_value(vm, "fs.remove", "a path string", args[0]);
     const char *path = string_chars(vm, AS_STRING(args[0]));
     if (remove(path) != 0) {
-        return make_errorf_value(vm, "IOError", "Only remove files the process can write.",
-                                 "Could not remove file: %s", path);
+        return make_errorf_value(vm, "IOError", "Check that the file exists and is not read-only.",
+                                 "Cannot remove '%s'.", path);
     }
     return TRUE_VAL;
 }
@@ -1738,15 +2255,17 @@ static Value native_fs_remove(VM *vm, int arg_count, Value *args) {
 static Value native_fs_rename(VM *vm, int arg_count, Value *args) {
     Value denied;
     if (sandbox_denies(vm, "File access", &denied)) return denied;
-    if (arg_count != 2 || !IS_STRING(args[0]) || !IS_STRING(args[1])) {
-        return make_error_value(vm, "TypeError", "fs.rename expected two string paths",
-                                "Call fs.rename(from, to).");
+    if (arg_count != 2) {
+        return arity_error_value(vm, "fs.rename", 2, 2, arg_count, "fs.rename(from, to)");
     }
+    if (!IS_STRING(args[0])) return argument_type_value(vm, "fs.rename", "a path string", args[0]);
+    if (!IS_STRING(args[1])) return argument_type_value(vm, "fs.rename", "a path string", args[1]);
     const char *from = string_chars(vm, AS_STRING(args[0]));
     const char *to = string_chars(vm, AS_STRING(args[1]));
     if (rename(from, to) != 0) {
-        return make_errorf_value(vm, "IOError", "Check that the source exists and the destination is writable.",
-                                 "Could not rename file: %s", from);
+        return make_errorf_value(vm, "IOError",
+                                 "Check that it exists and that the new path can be written.",
+                                 "Cannot rename '%s'.", from);
     }
     return TRUE_VAL;
 }
@@ -1755,14 +2274,10 @@ static Value native_fs_cwd(VM *vm, int arg_count, Value *args) {
     Value denied;
     if (sandbox_denies(vm, "The working directory", &denied)) return denied;
     (void)args;
-    if (arg_count != 0) {
-        return make_error_value(vm, "ArgumentError", "fs.cwd expected no arguments",
-                                "Call fs.cwd().");
-    }
+    if (arg_count != 0) return arity_error_value(vm, "fs.cwd", 0, 0, arg_count, "fs.cwd()");
     char buffer[4096];
     if (!mg_getcwd(buffer, sizeof(buffer))) {
-        return make_error_value(vm, "IOError", "Could not read current working directory",
-                                "Check host process state.");
+        return make_error_value(vm, "IOError", "Cannot read the working directory.", NULL);
     }
     return OBJ_VAL(copy_string(vm, buffer, (int)strlen(buffer)));
 }
@@ -1794,19 +2309,18 @@ static void sleep_ms(unsigned int ms) {
 
 static Value native_path_join(VM *vm, int arg_count, Value *args) {
     if (arg_count < 1) {
-        return make_error_value(vm, "ArgumentError", "path.join expected at least one argument",
-                                "Call path.join(base, child, ...).");
+        return arity_error_value(vm, "path.join", 1, -1, arg_count,
+                                 "path.join(base, child, ...)");
     }
     size_t total = 0;
     for (int i = 0; i < arg_count; i++) {
         if (!IS_STRING(args[i])) {
-            return make_error_value(vm, "TypeError", "path.join expected only string parts",
-                                    "Pass path fragments as strings.");
+            return argument_type_value(vm, "path.join", "strings", args[i]);
         }
         size_t part_size = (size_t)AS_STRING(args[i])->length + 1;
         if (part_size > (size_t)INT_MAX - total) {
-            return make_error_value(vm, "RangeError", "path.join result is too large",
-                                    "Join fewer or shorter path fragments.");
+            return make_error_value(vm, "RangeError", "path.join() would make a path over 2 GB.",
+                                    NULL);
         }
         total += part_size;
     }
@@ -1833,9 +2347,11 @@ static Value native_path_join(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_path_basename(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "path.basename expected a string path",
-                                "Call path.basename(path).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "path.basename", 1, 1, arg_count, "path.basename(path)");
+    }
+    if (!IS_STRING(args[0])) {
+        return argument_type_value(vm, "path.basename", "a path string", args[0]);
     }
     ObjString *path = AS_STRING(args[0]);
     const char *chars = string_chars(vm, path);
@@ -1845,9 +2361,11 @@ static Value native_path_basename(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_path_dirname(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "path.dirname expected a string path",
-                                "Call path.dirname(path).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "path.dirname", 1, 1, arg_count, "path.dirname(path)");
+    }
+    if (!IS_STRING(args[0])) {
+        return argument_type_value(vm, "path.dirname", "a path string", args[0]);
     }
     ObjString *path = AS_STRING(args[0]);
     const char *chars = string_chars(vm, path);
@@ -1859,10 +2377,8 @@ static Value native_path_dirname(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_path_ext(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "path.ext expected a string path",
-                                "Call path.ext(path).");
-    }
+    if (arg_count != 1) return arity_error_value(vm, "path.ext", 1, 1, arg_count, "path.ext(path)");
+    if (!IS_STRING(args[0])) return argument_type_value(vm, "path.ext", "a path string", args[0]);
     ObjString *path = AS_STRING(args[0]);
     const char *chars = string_chars(vm, path);
     int base = path->length;
@@ -1899,7 +2415,7 @@ static bool vm_task_detach_child(ObjVMTask *task, VM *child) {
 static void describe_child_memory_error(ObjVMTask *task, char **kind,
                                         char **message, char **hint) {
     *kind = mg_format("MemoryError");
-    *message = mg_format("Isolated VM script passed its memory limit of %llu bytes: %s",
+    *message = mg_format("The VM task's script went over its memory limit of %llu bytes: %s",
                          (unsigned long long)task->memory_limit, task->path);
     *hint = mg_format("Make the script use less memory, or ask the host for a larger limit.");
 }
@@ -1922,8 +2438,7 @@ static void run_isolated_path(ObjVMTask *task, int *result,
             vm_free(&child);
             *result = INTERPRET_RUNTIME_ERROR;
             *kind = mg_format("MemoryError");
-            *message = mg_format("Could not copy module paths for: %s", path);
-            *hint = mg_format("The host process ran out of memory while starting the task.");
+            *message = mg_format("Out of memory starting the VM task for %s.", path);
             return;
         }
     }
@@ -1951,11 +2466,11 @@ static void run_isolated_path(ObjVMTask *task, int *result,
     if (path_ends_with(path, ".mgc")) {
         ObjFunction *function = vm_load_bytecode(&child, path);
         if (!function) {
+            *message = mg_format("Cannot load the bytecode %s: %s", path, vm_last_error(&child));
             vm_task_detach_child(task, &child);
             vm_free(&child);
             *result = INTERPRET_RUNTIME_ERROR;
             *kind = mg_format("BytecodeError");
-            *message = mg_format("Could not load bytecode: %s", path);
             *hint = mg_format("Check that the .mgc file exists and matches this Magnesium version.");
             return;
         }
@@ -1970,7 +2485,7 @@ static void run_isolated_path(ObjVMTask *task, int *result,
             *result = INTERPRET_RUNTIME_ERROR;
             *kind = mg_format("IOError");
             *message = read_error;
-            *hint = mg_format("Pass a readable Magnesium script path.");
+            *hint = mg_format("Check that the script exists and can be read.");
             return;
         }
         if (memchr(source, '\0', source_len) != NULL) {
@@ -1979,8 +2494,8 @@ static void run_isolated_path(ObjVMTask *task, int *result,
             vm_free(&child);
             *result = INTERPRET_RUNTIME_ERROR;
             *kind = mg_format("CompileError");
-            *message = mg_format("Source file contains an embedded NUL byte: %s", path);
-            *hint = mg_format("Remove the NUL byte before running the child script.");
+            *message = mg_format("%s contains a NUL byte.", path);
+            *hint = mg_format("Remove it. A script cannot contain NUL bytes.");
             return;
         }
         ObjFunction *function = vm_compile_named(&child, source, path);
@@ -1998,8 +2513,8 @@ static void run_isolated_path(ObjVMTask *task, int *result,
             vm_free(&child);
             *result = INTERPRET_COMPILE_ERROR;
             *kind = mg_format("CompileError");
-            *message = mg_format("Isolated VM script failed to compile: %s", path);
-            *hint = mg_format("Run the child script directly for the compiler diagnostic.");
+            *message = mg_format("The VM task's script does not compile: %s", path);
+            *hint = mg_format("Run the script on its own to see its errors.");
             return;
         }
         run_result = vm_run_function(&child, function);
@@ -2018,28 +2533,27 @@ static void run_isolated_path(ObjVMTask *task, int *result,
     if (cancelled) {
         *result = INTERPRET_RUNTIME_ERROR;
         *kind = mg_format("CancelledError");
-        *message = mg_format("Isolated VM script was cancelled: %s", path);
-        *hint = mg_format("Use vm.cancel(handle) for cooperative cancellation.");
+        *message = mg_format("The VM task was cancelled: %s", path);
     } else if (deadline_expired) {
         *kind = mg_format("DeadlineError");
-        *message = mg_format("Isolated VM script ran past its %d ms deadline: %s",
+        *message = mg_format("The VM task ran past its %d ms deadline: %s",
                              task->timeout_ms, path);
-        *hint = mg_format("Pass a larger timeout_ms to vm.spawn, or make the script finish sooner.");
+        *hint = mg_format("Give vm.spawn() a larger timeout, or make the script finish sooner.");
     } else if (memory_exceeded) {
         describe_child_memory_error(task, kind, message, hint);
     } else if (run_result == INTERPRET_COMPILE_ERROR) {
         *kind = mg_format("CompileError");
-        *message = mg_format("Isolated VM script failed to compile: %s", path);
-        *hint = mg_format("Run the child script directly for the compiler diagnostic.");
+        *message = mg_format("The VM task's script does not compile: %s", path);
+        *hint = mg_format("Run the script on its own to see its errors.");
     } else if (run_result == INTERPRET_RUNTIME_ERROR) {
         *kind = mg_format("RuntimeError");
         if (child_error && child_error[0] != '\0') {
             *message = child_error;
             child_error = NULL;
         } else {
-            *message = mg_format("Isolated VM script failed at runtime: %s", path);
+            *message = mg_format("The VM task's script failed: %s", path);
         }
-        *hint = mg_format("Run the child script directly for the runtime diagnostic.");
+        *hint = mg_format("Run the script on its own to see where it fails.");
     }
     free(child_error);
 }
@@ -2274,18 +2788,20 @@ static Value native_vm_spawn(VM *vm, int arg_count, Value *args) {
     Value denied;
     if (sandbox_denies(vm, "Starting an isolated VM", &denied)) return denied;
     if (arg_count != 1 && arg_count != 2) {
-        return make_error_value(vm, "ArgumentError", "vm.spawn expected 1 or 2 arguments",
-                                "Call vm.spawn(path) or vm.spawn(path, timeout_ms).");
+        return arity_error_value(vm, "vm.spawn", 1, 2, arg_count,
+                                 "vm.spawn(path) or vm.spawn(path, timeout_ms)");
     }
     if (!IS_STRING(args[0])) {
-        return make_error_value(vm, "TypeError", "vm.spawn expected a string path",
-                                "Pass a .mg or .mgc path.");
+        return argument_type_value(vm, "vm.spawn", "the path of a .mg or .mgc file", args[0]);
     }
     int timeout_ms = -1;
     if (arg_count == 2 && !IS_NULL(args[1]) &&
         (!numeric_to_int(args[1], &timeout_ms) || timeout_ms < 0)) {
-        return make_error_value(vm, "RangeError", "vm.spawn timeout is outside the supported range",
-                                "Pass a non-negative timeout in milliseconds, or null for none.");
+        char what[128];
+        describe_value(vm, args[1], what, sizeof(what));
+        return make_errorf_value(vm, "RangeError", "Pass null for no timeout.",
+                                 "vm.spawn() needs a timeout of 0 or more milliseconds, but got "
+                                 "%s.", what);
     }
 
     ObjString *path_string = AS_STRING(args[0]);
@@ -2306,16 +2822,15 @@ static Value native_vm_spawn(VM *vm, int arg_count, Value *args) {
 
     if (!vm_task_copy_module_paths(task, vm) || !vm_task_track(vm, task)) {
         vm_pop(vm);
-        return make_error_value(vm, "MemoryError", "Could not track isolated VM task",
-                                "The host process ran out of memory while starting the task.");
+        return make_error_value(vm, "MemoryError", "Out of memory starting the VM task.", NULL);
     }
 #ifdef _WIN32
     HANDLE thread = CreateThread(NULL, 0, isolated_vm_task_main, task, 0, NULL);
     if (!thread) {
         vm_task_untrack(vm, task);
         vm_pop(vm);
-        return make_error_value(vm, "ThreadError", "Could not start isolated VM thread",
-                                "Check process thread limits and host sandbox policy.");
+        return make_error_value(vm, "ThreadError", "Cannot start a thread for the VM task.",
+                                "The system may be at its thread limit.");
     }
     EnterCriticalSection((CRITICAL_SECTION *)task->lock);
     task->thread = thread;
@@ -2327,8 +2842,8 @@ static Value native_vm_spawn(VM *vm, int arg_count, Value *args) {
     if (pthread_create(&task->thread, NULL, isolated_vm_task_main, task) != 0) {
         vm_task_untrack(vm, task);
         vm_pop(vm);
-        return make_error_value(vm, "ThreadError", "Could not start isolated VM thread",
-                                "Check process thread limits and host sandbox policy.");
+        return make_error_value(vm, "ThreadError", "Cannot start a thread for the VM task.",
+                                "The system may be at its thread limit.");
     }
     pthread_mutex_lock(&task->lock);
     task->started = true;
@@ -2339,9 +2854,11 @@ static Value native_vm_spawn(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_vm_status(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_VM_TASK(args[0])) {
-        return make_error_value(vm, "TypeError", "vm.status expected a VM task handle",
-                                "Pass the value returned by vm.spawn(path).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "vm.status", 1, 1, arg_count, "vm.status(task)");
+    }
+    if (!IS_VM_TASK(args[0])) {
+        return argument_type_value(vm, "vm.status", "a task from vm.spawn()", args[0]);
     }
     ObjVMTask *task = AS_VM_TASK(args[0]);
 #ifdef _WIN32
@@ -2364,15 +2881,21 @@ static Value native_vm_status(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_vm_join(VM *vm, int arg_count, Value *args) {
-    if ((arg_count != 1 && arg_count != 2) || !IS_VM_TASK(args[0])) {
-        return make_error_value(vm, "TypeError", "vm.join expected a VM task handle",
-                                "Call vm.join(handle) or vm.join(handle, timeout_ms).");
+    if (arg_count != 1 && arg_count != 2) {
+        return arity_error_value(vm, "vm.join", 1, 2, arg_count,
+                                 "vm.join(task) or vm.join(task, timeout_ms)");
+    }
+    if (!IS_VM_TASK(args[0])) {
+        return argument_type_value(vm, "vm.join", "a task from vm.spawn()", args[0]);
     }
     int timeout_ms = -1;
     if (arg_count == 2) {
         if (!numeric_to_int(args[1], &timeout_ms) || timeout_ms < 0) {
-            return make_error_value(vm, "RangeError", "vm.join timeout is outside the supported range",
-                                    "Pass a non-negative timeout in milliseconds.");
+            char what[128];
+            describe_value(vm, args[1], what, sizeof(what));
+            return make_errorf_value(vm, "RangeError", NULL,
+                                     "vm.join() needs a timeout of 0 or more milliseconds, but "
+                                     "got %s.", what);
         }
         if (timeout_ms < 0) timeout_ms = 0;
     }
@@ -2382,8 +2905,10 @@ static Value native_vm_join(VM *vm, int arg_count, Value *args) {
     if (!vm_task_join_with_timeout(vm, task, timeout_ms, &interrupted)) {
         /* This VM's deadline or cancellation, already reported. */
         if (interrupted) return NULL_VAL;
-        return make_error_value(vm, "TimeoutError", "Timed out waiting for isolated VM",
-                                "Use vm.try_join(handle), vm.cancel(handle), or a larger timeout.");
+        return make_errorf_value(vm, "TimeoutError",
+                                 "vm.try_join(task) checks without waiting, and vm.cancel(task) "
+                                 "stops it.",
+                                 "The VM task did not finish within %d ms.", timeout_ms);
     }
     vm_task_untrack(vm, task);
 
@@ -2408,8 +2933,8 @@ static Value native_vm_join(VM *vm, int arg_count, Value *args) {
     if (result != INTERPRET_OK) {
         outcome = make_error_value(vm,
                                    kind && kind[0] ? kind : "RuntimeError",
-                                   message && message[0] ? message : "Isolated VM script failed",
-                                   hint && hint[0] ? hint : "Run the child script directly for details.");
+                                   message && message[0] ? message : "The VM task's script failed.",
+                                   hint && hint[0] ? hint : "Run the script on its own to see its error.");
     }
     free(kind);
     free(message);
@@ -2418,18 +2943,22 @@ static Value native_vm_join(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_vm_cancel(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_VM_TASK(args[0])) {
-        return make_error_value(vm, "TypeError", "vm.cancel expected a VM task handle",
-                                "Pass the value returned by vm.spawn(path).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "vm.cancel", 1, 1, arg_count, "vm.cancel(task)");
+    }
+    if (!IS_VM_TASK(args[0])) {
+        return argument_type_value(vm, "vm.cancel", "a task from vm.spawn()", args[0]);
     }
     vm_task_request_cancel(AS_VM_TASK(args[0]));
     return TRUE_VAL;
 }
 
 static Value native_vm_try_join(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_VM_TASK(args[0])) {
-        return make_error_value(vm, "TypeError", "vm.try_join expected a VM task handle",
-                                "Pass the value returned by vm.spawn(path).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "vm.try_join", 1, 1, arg_count, "vm.try_join(task)");
+    }
+    if (!IS_VM_TASK(args[0])) {
+        return argument_type_value(vm, "vm.try_join", "a task from vm.spawn()", args[0]);
     }
 
     ObjVMTask *task = AS_VM_TASK(args[0]);
@@ -2456,8 +2985,8 @@ static Value native_vm_try_join(VM *vm, int arg_count, Value *args) {
     if (result != INTERPRET_OK) {
         outcome = make_error_value(vm,
                                    kind && kind[0] ? kind : "RuntimeError",
-                                   message && message[0] ? message : "Isolated VM script failed",
-                                   hint && hint[0] ? hint : "Run the child script directly for details.");
+                                   message && message[0] ? message : "The VM task's script failed.",
+                                   hint && hint[0] ? hint : "Run the script on its own to see its error.");
     }
     free(kind);
     free(message);
@@ -2491,14 +3020,28 @@ static void define_global_value(VM *vm, const char *name, Value value) {
     vm_pop(vm);
 }
 
+/* The standard module being defined, whose name prefixes its functions'
+   names, so errors and printed values say math.sqrt rather than sqrt. */
+static MG_THREAD_LOCAL const char *std_table_name = NULL;
+
 static void define_native_field(VM *vm, ObjDict *dict, const char *name,
                                 NativeFn function, int arity) {
     ObjString *key = copy_string(vm, name, (int)strlen(name));
     vm_push(vm, OBJ_VAL(key));
-    ObjNative *native = new_native(vm, function, key, arity);
+    ObjString *full_name = key;
+    if (std_table_name) {
+        char *text = mg_format("%s.%s", std_table_name, name);
+        if (text) {
+            full_name = copy_string(vm, text, (int)strlen(text));
+            free(text);
+        }
+    }
+    vm_push(vm, OBJ_VAL(full_name));
+    ObjNative *native = new_native(vm, function, full_name, arity);
     native->copy_args = false;
     vm_push(vm, OBJ_VAL(native));
     dict_set(vm, dict, key, OBJ_VAL(native));
+    vm_pop(vm);
     vm_pop(vm);
     vm_pop(vm);
 }
@@ -2506,6 +3049,7 @@ static void define_native_field(VM *vm, ObjDict *dict, const char *name,
 static ObjDict *define_std_table(VM *vm, const char *name) {
     ObjDict *dict = new_dict(vm);
     define_global_value(vm, name, OBJ_VAL(dict));
+    std_table_name = name;
     return dict;
 }
 
@@ -2538,6 +3082,15 @@ static void install_stdlib(VM *vm) {
     define_native_field(vm, math_table, "clamp", native_math_clamp, 3);
     dict_set(vm, math_table, copy_string(vm, "pi", 2), NUMBER_VAL(3.14159265358979323846));
     dict_set(vm, math_table, copy_string(vm, "huge", 4), NUMBER_VAL(INFINITY));
+
+    ObjDict *bit_table = define_std_table(vm, "bit");
+    define_native_field(vm, bit_table, "band", native_bit_band, -1);
+    define_native_field(vm, bit_table, "bor", native_bit_bor, -1);
+    define_native_field(vm, bit_table, "bxor", native_bit_bxor, -1);
+    define_native_field(vm, bit_table, "bnot", native_bit_bnot, 1);
+    define_native_field(vm, bit_table, "lshift", native_bit_lshift, 2);
+    define_native_field(vm, bit_table, "rshift", native_bit_rshift, 2);
+    define_native_field(vm, bit_table, "arshift", native_bit_arshift, 2);
 
     ObjDict *string_table = define_std_table(vm, "string");
     define_native_field(vm, string_table, "len", native_string_len, 1);
@@ -2637,6 +3190,7 @@ static void install_stdlib(VM *vm) {
     define_native_field(vm, vm_table, "join", native_vm_join, -1);
     define_native_field(vm, vm_table, "cancel", native_vm_cancel, 1);
     define_native_field(vm, vm_table, "try_join", native_vm_try_join, 1);
+    std_table_name = NULL;
 }
 
 static Value native___ffi_bind(VM *vm, int arg_count, Value *args) {
@@ -2647,7 +3201,7 @@ static Value native___ffi_bind(VM *vm, int arg_count, Value *args) {
     const char *name = string_chars(vm, name_string);
     int arity;
     if (!numeric_to_int(args[1], &arity) || (arity != 1 && arity != 2)) {
-        vm_runtime_error(vm, "FFI arity must be 1 or 2.");
+        vm_runtime_error(vm, "An extern function must take 1 or 2 parameters.");
         return NULL_VAL;
     }
     
@@ -2667,13 +3221,13 @@ static Value native___ffi_bind(VM *vm, int arg_count, Value *args) {
         }
     }
     if (!ptr) {
-        vm_runtime_error(vm, "FFI bind failed for '%s': symbol not found", name);
+        vm_runtime_error(vm, "Cannot find the C function '%s'.", name);
         return NULL_VAL;
     }
 #else
     void *ptr = dlsym(RTLD_DEFAULT, name);
     if (!ptr) {
-        vm_runtime_error(vm, "FFI bind failed for '%s': %s", name, dlerror());
+        vm_runtime_error(vm, "Cannot find the C function '%s': %s.", name, dlerror());
         return NULL_VAL;
     }
 #endif
@@ -2693,7 +3247,7 @@ static Value native_task_run(VM *vm, int arg_count, Value *args) {
         ObjClosure **items = realloc(vm->task_queue.items,
             sizeof(ObjClosure *) * (size_t)new_capacity);
         if (!items) {
-            vm_runtime_error(vm, "Out of memory scheduling task.");
+            vm_runtime_error(vm, "Out of memory scheduling the task.");
             return NULL_VAL;
         }
         vm->task_queue.items = items;
@@ -2744,7 +3298,9 @@ void vm_init(VM *vm) {
     atomic_init(&vm->cancel_requested, false);
     vm->deadline_ms = 0;
     vm->interrupt_counter = INTERRUPT_CHECK_INTERVAL;
+    vm->interrupt_period = INTERRUPT_CHECK_INTERVAL;
     vm->strings_interned_since_minor = 0;
+    random_seed_state(vm, MG_DEFAULT_RANDOM_SEED);
     vm->upvalue_cache = NULL;
     vm->upvalue_cache_capacity = 0;
     vm->task_queue.items = NULL;
@@ -2824,6 +3380,8 @@ void vm_free(VM *vm) {
     free(vm->vm_tasks.items);
     vm_clear_module_paths(vm);
     free(vm->module_paths);
+    free(vm->provided_module_name);
+    free(vm->provided_module_source);
     free(vm->gray_stack);
     free(vm->int_str_cache);
     free(vm->int_str_cache_used);
@@ -2888,66 +3446,183 @@ void vm_unroot_value(VM *vm, VMRoot *root) {
     }
 }
 
-void vm_runtime_error(VM *vm, const char *format, ...) {
+const char *mg_version(void) {
+    return MG_VERSION_STRING;
+}
+
+int mg_version_number(void) {
+    return MG_VERSION_NUMBER;
+}
+
+/* Forgets where the last error happened. */
+static void clear_error_place(VM *vm) {
+    set_error_text(&vm->last_error_trace, NULL, no_error_text);
+    set_error_text(&vm->last_error_file, NULL, no_error_text);
+    set_error_text(&vm->last_error_function, NULL, no_error_text);
+    set_error_text(&vm->last_error_hint, NULL, no_error_text);
+    vm->last_error_line = 0;
+    vm->last_error_column = 0;
+    vm->last_error_length = 0;
+}
+
+void vm_record_error(VM *vm, const char *kind, const char *format, ...) {
     if (!vm || !format) return;
     va_list args;
     va_start(args, format);
     set_error_text(&vm->last_error_message, mg_vformat(format, args),
                    error_text_out_of_memory);
     va_end(args);
-    snprintf(vm->last_error_kind, sizeof(vm->last_error_kind), "RuntimeError");
+    snprintf(vm->last_error_kind, sizeof(vm->last_error_kind), "%s",
+             kind ? kind : "RuntimeError");
+    clear_error_place(vm);
+}
 
-    if (!vm->suppress_error_output) {
-        /* Piped stdout is buffered: flush it so the script's earlier output
-           comes before the error. */
-        fflush(stdout);
-        fprintf(stderr, "%s", vm->last_error_message);
-        fputs("\n", stderr);
+/* Where the instruction at `offset` of `fn` came from. */
+static void instruction_place(ObjFunction *fn, int offset, int *line, int *column,
+                              int *length) {
+    *line = 0;
+    *column = 0;
+    *length = 0;
+    if (fn->chunk.count <= 0 || !fn->chunk.lines) return;
+    if (offset < 0) offset = 0;
+    if (offset >= fn->chunk.count) offset = fn->chunk.count - 1;
+    *line = fn->chunk.lines[offset];
+    if (fn->chunk.columns) {
+        int place = fn->chunk.columns[offset];
+        *column = place & 0xFFFF;
+        *length = (place >> 16) & 0x7FFF;
+    }
+}
+
+/* How a function is named in a stack trace. */
+static const char *trace_function_name(VM *vm, ObjFunction *fn) {
+    if (!fn->name) return "<fn>";
+    /* The top-level code of a file is named after the file. */
+    if (fn->name == fn->source_name) return "<script>";
+    return string_chars(vm, fn->name);
+}
+
+/* The text of line `line` of the file at `path`, or NULL. Only for printing
+   an error, so a file that is gone or changed only loses the snippet. */
+static char *read_source_line(const char *path, int line) {
+    if (!path || !path[0] || line <= 0) return NULL;
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    int current = 1;
+    int c;
+    while (current < line && (c = fgetc(file)) != EOF) {
+        if (c == '\n') current++;
+    }
+    if (current != line) {
+        fclose(file);
+        return NULL;
+    }
+    char buffer[401];
+    int used = 0;
+    while ((c = fgetc(file)) != EOF && c != '\n') {
+        if (used < (int)sizeof(buffer) - 1) buffer[used++] = (char)c;
+    }
+    fclose(file);
+    if (used > 0 && buffer[used - 1] == '\r') used--;
+    buffer[used] = '\0';
+    return mg_format("%s", buffer);
+}
+
+/* Prints the last runtime error: the kind and message, the line of code
+   with the failing operation marked, the hint, and the calls that led
+   there. */
+static MG_NOINLINE void print_runtime_error(VM *vm) {
+    /* Piped stdout is buffered: flush it so the script's earlier output
+       comes before the error. */
+    fflush(stdout);
+    MgDiagnostic report;
+    memset(&report, 0, sizeof(report));
+    report.file = vm->last_error_file[0] ? vm->last_error_file : NULL;
+    report.line = vm->last_error_line;
+    report.column = vm->last_error_column;
+    report.length = vm->last_error_length;
+    report.message = vm->last_error_message;
+    report.hint = vm->last_error_hint[0] ? vm->last_error_hint : NULL;
+    char *source_line = NULL;
+    if (report.file && !vm->sandboxed) {
+        source_line = read_source_line(report.file, report.line);
+    }
+    report.source_line = source_line;
+    if (!report.file) report.line = 0;
+    char heading[64];
+    snprintf(heading, sizeof(heading), "error[%s]", vm->last_error_kind);
+    if (report.file || report.line > 0) {
+        mg_diag_print(stderr, &report, heading, vm->color_errors);
+    } else {
+        fprintf(stderr, "%s: %s\n", heading, vm->last_error_message);
+        if (report.hint) fprintf(stderr, "  = hint: %s\n", report.hint);
+    }
+    if (vm->frame_count > 1) fputs(vm->last_error_trace, stderr);
+    free(source_line);
+}
+
+/* Records a runtime error of `kind` at the instruction running now, with
+   its trace, and prints it unless the VM keeps errors quiet. Takes over
+   `message`. */
+static MG_NOINLINE void report_runtime_error(VM *vm, const char *kind, const char *hint,
+                                             char *message) {
+    set_error_text(&vm->last_error_message, message, error_text_out_of_memory);
+    snprintf(vm->last_error_kind, sizeof(vm->last_error_kind), "%s",
+             kind && kind[0] ? kind : "RuntimeError");
+    clear_error_place(vm);
+    if (hint && hint[0]) {
+        set_error_text(&vm->last_error_hint, mg_format("%s", hint), no_error_text);
     }
 
-    set_error_text(&vm->last_error_trace, NULL, no_error_text);
-    set_error_text(&vm->last_error_file, NULL, no_error_text);
-    set_error_text(&vm->last_error_function, NULL, no_error_text);
-    vm->last_error_line = 0;
-
-    /* Print stack trace */
     char *trace = NULL;
     for (int i = vm->frame_count - 1; i >= 0; i--) {
         CallFrame *frame = &vm->frames[i];
         ObjFunction *fn = frame->closure->function;
-        int offset = (int)(frame->ip - fn->chunk.code - 1);
-        int line = 0;
-        if (fn->chunk.count > 0 && fn->chunk.lines) {
-            if (offset < 0) offset = 0;
-            if (offset >= fn->chunk.count) offset = fn->chunk.count - 1;
-            line = fn->chunk.lines[offset];
-        }
-        /* Anonymous functions show as <fn>, like their values. */
-        const char *fn_name = fn->name ? string_chars(vm, fn->name) : "<fn>";
+        int line, column, length;
+        instruction_place(fn, (int)(frame->ip - fn->chunk.code - 1), &line, &column, &length);
+        char *file = fn->source_name ? normalized_path_dup(string_chars(vm, fn->source_name))
+                                     : NULL;
         if (i == vm->frame_count - 1) {
             vm->last_error_line = line;
-            set_error_text(&vm->last_error_function, mg_format("%s", fn_name),
+            vm->last_error_column = column;
+            vm->last_error_length = length;
+            set_error_text(&vm->last_error_function,
+                           mg_format("%s", fn->name ? string_chars(vm, fn->name) : "<fn>"),
                            no_error_text);
-            if (fn->source_name) {
-                set_error_text(&vm->last_error_file,
-                               normalized_path_dup(string_chars(vm, fn->source_name)),
-                               no_error_text);
-            }
+            if (file) set_error_text(&vm->last_error_file, mg_format("%s", file), no_error_text);
         }
-        /* The script function is named after its path, so normalize it too. */
-        char *display_fn = normalized_path_dup(fn_name);
-        const char *shown = display_fn ? display_fn : fn_name;
-        char *longer = mg_format("%s[line %d] in %s()\n", trace ? trace : "", line, shown);
+        char place[32];
+        if (column > 0) snprintf(place, sizeof(place), "%d:%d", line, column);
+        else snprintf(place, sizeof(place), "%d", line);
+        char *longer = mg_format("%s  at %s (%s:%s)\n", trace ? trace : "",
+                                 trace_function_name(vm, fn), mg_display_path(file), place);
         if (longer) {
             free(trace);
             trace = longer;
         }
-        if (!vm->suppress_error_output) {
-            fprintf(stderr, "[line %d] in %s()\n", line, shown);
-        }
-        free(display_fn);
+        free(file);
     }
     set_error_text(&vm->last_error_trace, trace, no_error_text);
+
+    if (!vm->suppress_error_output) print_runtime_error(vm);
+}
+
+void vm_runtime_error(VM *vm, const char *format, ...) {
+    if (!vm || !format) return;
+    va_list args;
+    va_start(args, format);
+    char *message = mg_vformat(format, args);
+    va_end(args);
+    report_runtime_error(vm, "RuntimeError", NULL, message);
+}
+
+void vm_runtime_error_hint(VM *vm, const char *hint, const char *format, ...) {
+    if (!vm || !format) return;
+    va_list args;
+    va_start(args, format);
+    char *message = mg_vformat(format, args);
+    va_end(args);
+    report_runtime_error(vm, "RuntimeError", hint, message);
 }
 
 const char *vm_last_error(VM *vm) {
@@ -3012,6 +3687,40 @@ int vm_last_error_line(VM *vm) {
     return vm ? vm->last_error_line : 0;
 }
 
+int vm_last_error_column(VM *vm) {
+    return vm ? vm->last_error_column : 0;
+}
+
+const char *vm_last_error_hint(VM *vm) {
+    return vm ? vm->last_error_hint : "";
+}
+
+int vm_compile_error_count(VM *vm) {
+    return vm ? vm->compile_error_count : 0;
+}
+
+static const char *text_or_empty(const char *text) {
+    return text ? text : "";
+}
+
+bool vm_compile_error(VM *vm, int index, MgCompileError *out) {
+    if (!vm || !out || index < 0 || index >= vm->compile_error_count) return false;
+    const MgDiagnostic *d = &vm->compile_errors[index];
+    out->file = text_or_empty(d->file);
+    out->line = d->line;
+    out->column = d->column;
+    out->length = d->length;
+    out->message = text_or_empty(d->message);
+    out->label = text_or_empty(d->label);
+    out->hint = text_or_empty(d->hint);
+    out->related_file = text_or_empty(d->related_file);
+    out->related_line = d->related_file ? d->related_line : 0;
+    out->related_column = d->related_file ? d->related_column : 0;
+    out->related_length = d->related_file ? d->related_length : 0;
+    out->related_label = text_or_empty(d->related_label);
+    return true;
+}
+
 const char *vm_last_error_file(VM *vm) {
     return vm ? vm->last_error_file : "";
 }
@@ -3024,10 +3733,10 @@ void vm_clear_error(VM *vm) {
     if (!vm) return;
     set_error_text(&vm->last_error_message, NULL, no_error_text);
     vm->last_error_kind[0] = '\0';
-    set_error_text(&vm->last_error_trace, NULL, no_error_text);
-    set_error_text(&vm->last_error_file, NULL, no_error_text);
-    set_error_text(&vm->last_error_function, NULL, no_error_text);
-    vm->last_error_line = 0;
+    clear_error_place(vm);
+    mg_diag_free(vm->compile_errors, vm->compile_error_count);
+    vm->compile_errors = NULL;
+    vm->compile_error_count = 0;
     vm->memory_limit_reported = false;
 }
 
@@ -3123,8 +3832,9 @@ static MG_NOINLINE bool dict_get_mono_cached_slow(ObjDict *dict,
         if (slot == 0) return false;
         if (slot > 0) {
             DictEntry *entry = &dict->entries[slot - 1];
-            if (entry->hash == key_hash && entry->key != TOMBSTONE_KEY && dict_key_equal_fast(entry->key, key)) {
-                dict->mono_cache_key = entry->key;
+            if (entry->hash == key_hash && IS_STRING(entry->key) &&
+                dict_key_equal_fast(AS_STRING(entry->key), key)) {
+                dict->mono_cache_key = AS_STRING(entry->key);
                 dict->mono_cache_entry = entry;
                 dict->mono_cache_value = entry->value;
                 *out = entry->value;
@@ -3158,8 +3868,8 @@ static MG_NOINLINE bool dict_get_cached_at_slow(VM *vm, ObjDict *dict,
         if (entry_slot == 0) return false;
         if (entry_slot > 0) {
             DictEntry *entry = &dict->entries[entry_slot - 1];
-            if (entry->hash == key_hash && entry->key != TOMBSTONE_KEY &&
-                dict_key_equal_fast(entry->key, key)) {
+            if (entry->hash == key_hash && IS_STRING(entry->key) &&
+                dict_key_equal_fast(AS_STRING(entry->key), key)) {
                 ic->dict = dict;
                 ic->key = key;
                 ic->version = dict->version;
@@ -3181,7 +3891,7 @@ static MG_ALWAYS_INLINE bool dict_get_cached_at(VM *vm, ObjDict *dict,
                          ic->version == dict->version &&
                          ic->entry != NULL, 1)) {
         DictEntry *entry = ic->entry;
-        if (__builtin_expect(entry->key == key, 1)) {
+        if (__builtin_expect(entry->key == OBJ_VAL(key), 1)) {
             *out = entry->value;
             return true;
         }
@@ -3204,17 +3914,9 @@ static MG_NOINLINE LocalFieldUpdateResult local_field_prop_update_slow(
     VM *vm, Value obj, ObjString *name, Value lhs,
     bool subtract, bool allow_concat, Value *result, Value *error) {
     Value rhs = NULL_VAL;
-    const char *kind = "LookupError";
-    const char *message = "Field not found";
-    const char *hint = NULL;
-    char *message_owned = NULL;
-
     if (IS_DICT(obj)) {
         if (!dict_get_mono_cached(AS_DICT(obj), name, &rhs)) {
-            kind = "KeyError";
-            message_owned = mg_format("Key not found: %.*s", name->length, name->chars);
-            message = message_owned ? message_owned : "Key not found";
-            hint = "Check dict.has(dict, key) or provide a default value.";
+            *error = missing_key_value(vm, OBJ_VAL(name));
             goto propagate;
         }
     } else if (IS_INSTANCE(obj)) {
@@ -3230,10 +3932,7 @@ static MG_NOINLINE LocalFieldUpdateResult local_field_prop_update_slow(
         } else {
             Value index_value;
             if (!table_get(&klass->field_index, name, &index_value)) {
-                kind = "FieldError";
-                message_owned = mg_format("Field not found: %.*s", name->length, name->chars);
-                if (message_owned) message = message_owned;
-                hint = "Check the struct field name.";
+                *error = missing_field_value(vm, klass, name);
                 goto propagate;
             }
             int index = (int)AS_NUMBER(index_value);
@@ -3243,9 +3942,7 @@ static MG_NOINLINE LocalFieldUpdateResult local_field_prop_update_slow(
             rhs = instance->fields[index];
         }
     } else {
-        kind = "TypeError";
-        message = "Value has no fields";
-        hint = "Use field access on structs, dicts, or error values.";
+        *error = no_fields_value(vm, obj, name);
         goto propagate;
     }
 
@@ -3270,8 +3967,6 @@ static MG_NOINLINE LocalFieldUpdateResult local_field_prop_update_slow(
 
 propagate:
     *result = NULL_VAL;
-    *error = make_error_value(vm, kind, message, hint);
-    free(message_owned);
     return LOCAL_FIELD_UPDATE_PROPAGATE;
 }
 
@@ -3408,9 +4103,12 @@ static const char *coroutine_state_name(CoroutineState state) {
 }
 
 static Value native_coroutine_create(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_CLOSURE(args[0])) {
-        return make_error_value(vm, "TypeError", "coroutine.create expected a function",
-                                "Call coroutine.create(fn() ... end).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "coroutine.create", 1, 1, arg_count,
+                                 "coroutine.create(fn() ... end)");
+    }
+    if (!IS_CLOSURE(args[0])) {
+        return argument_type_value(vm, "coroutine.create", "a function", args[0]);
     }
     ObjCoroutine *co = new_coroutine(vm, AS_CLOSURE(args[0]));
     return OBJ_VAL(co);
@@ -3418,8 +4116,9 @@ static Value native_coroutine_create(VM *vm, int arg_count, Value *args) {
 
 static Value native_coroutine_yield(VM *vm, int arg_count, Value *args) {
     if (!vm->current_coroutine || vm->current_coroutine->state != COROUTINE_RUNNING) {
-        return make_error_value(vm, "StateError", "coroutine.yield called outside a running coroutine",
-                                "Only call coroutine.yield from inside a coroutine function.");
+        return make_error_value(vm, "StateError", "coroutine.yield() was called outside a "
+                                "coroutine.", "Call it inside the function given to "
+                                "coroutine.create().");
     }
     int count = arg_count > 256 ? 256 : arg_count;
     vm->yield_count = count;
@@ -3431,29 +4130,23 @@ static Value native_coroutine_yield(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_coroutine_status(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_COROUTINE(args[0])) {
-        return make_error_value(vm, "TypeError", "coroutine.status expected a coroutine",
-                                "Pass a value returned by coroutine.create(fn).");
+    if (arg_count != 1) {
+        return arity_error_value(vm, "coroutine.status", 1, 1, arg_count, "coroutine.status(co)");
+    }
+    if (!IS_COROUTINE(args[0])) {
+        return argument_type_value(vm, "coroutine.status", "a coroutine", args[0]);
     }
     const char *status = coroutine_state_name(AS_COROUTINE(args[0])->state);
     return OBJ_VAL(copy_string(vm, status, (int)strlen(status)));
 }
 
-static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_COROUTINE(args[0])) {
-        return make_error_value(vm, "TypeError", "coroutine.resume expected a coroutine",
-                                "Pass a value returned by coroutine.create(fn).");
-    }
-    ObjCoroutine *co = AS_COROUTINE(args[0]);
-    if (co->state == COROUTINE_DEAD) {
-        return make_error_value(vm, "StateError", "Cannot resume a dead coroutine",
-                                "Create a new coroutine after one has finished.");
-    }
-    if (co->state == COROUTINE_RUNNING) {
-        return make_error_value(vm, "StateError", "Cannot resume a running coroutine",
-                                "A coroutine cannot recursively resume itself.");
-    }
-
+/* Runs a new or suspended coroutine until it yields, returns or fails, in its
+   own context, then restores the caller's. Its yielded or returned values go
+   to `produced`. With `suppress_errors`, a runtime error is not printed; its
+   message is copied to *error (heap) either way. */
+static InterpretResult run_coroutine(VM *vm, ObjCoroutine *co, bool suppress_errors,
+                                     Value produced[256], int *produced_count,
+                                     char **error) {
     if (co->state == COROUTINE_NEW) {
         start_coroutine_context(vm, co);
     }
@@ -3465,17 +4158,19 @@ static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
     co->state = COROUTINE_RUNNING;
     load_coroutine_context(vm, co);
     bool previous_suppress_error_output = vm->suppress_error_output;
-    vm->suppress_error_output = true;
+    if (suppress_errors) vm->suppress_error_output = true;
+    bool previous_collect = vm->collect_returns;
+    vm->collect_returns = false;
     InterpretResult result = vm_execute(vm);
+    vm->collect_returns = previous_collect;
     vm->suppress_error_output = previous_suppress_error_output;
-    char *coroutine_error = NULL;
+    *error = NULL;
     if (result == INTERPRET_RUNTIME_ERROR) {
-        coroutine_error = mg_format("%s", vm->last_error_message);
+        *error = mg_format("%s", vm->last_error_message);
     }
-    int produced_count = vm->yield_count;
-    Value produced[256];
-    if (produced_count > 0) {
-        memcpy(produced, vm->yield_values, sizeof(Value) * (size_t)produced_count);
+    *produced_count = vm->yield_count;
+    if (*produced_count > 0) {
+        memcpy(produced, vm->yield_values, sizeof(Value) * (size_t)*produced_count);
     }
     if (result != INTERPRET_YIELD) {
         close_upvalues(vm, vm->stack);
@@ -3495,6 +4190,31 @@ static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
 
     vm->saved_contexts = caller.next;
     restore_vm_context(vm, &caller);
+    return result;
+}
+
+static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
+    if (arg_count != 1) {
+        return arity_error_value(vm, "coroutine.resume", 1, 1, arg_count, "coroutine.resume(co)");
+    }
+    if (!IS_COROUTINE(args[0])) {
+        return argument_type_value(vm, "coroutine.resume", "a coroutine", args[0]);
+    }
+    ObjCoroutine *co = AS_COROUTINE(args[0]);
+    if (co->state == COROUTINE_DEAD) {
+        return make_error_value(vm, "StateError", "This coroutine has finished.",
+                                "Start a new one with coroutine.create().");
+    }
+    if (co->state == COROUTINE_RUNNING) {
+        return make_error_value(vm, "StateError", "This coroutine is already running.",
+                                "A coroutine cannot resume itself.");
+    }
+
+    Value produced[256];
+    int produced_count = 0;
+    char *coroutine_error = NULL;
+    InterpretResult result = run_coroutine(vm, co, true, produced, &produced_count,
+                                           &coroutine_error);
 
     if (result == INTERPRET_YIELD || result == INTERPRET_OK) {
         free(coroutine_error);
@@ -3509,8 +4229,8 @@ static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
     vm_clear_error(vm);
     Value failure = make_error_value(vm, failure_kind,
                                      coroutine_error && coroutine_error[0] ? coroutine_error :
-                                     "Coroutine failed while running",
-                                     "Run the coroutine body directly for the runtime diagnostic.");
+                                     "The coroutine failed.",
+                                     "Call its function directly to see where it fails.");
     free(coroutine_error);
     return failure;
 }
@@ -3528,6 +4248,138 @@ static inline Value int_or_number(long long value) {
         return INT_VAL((int32_t)value);
     }
     return NUMBER_VAL((double)value);
+}
+
+/* ========================================================================
+ * Range loops
+ *
+ * A range loop's FORLOOP is at the bottom of the loop: it counts, and jumps
+ * back to the body while the range lasts. The loop variable is R[A], so the
+ * body can set it; the loop then counts on from the value it was given.
+ * ======================================================================== */
+static MG_NOINLINE void range_variable_error(VM *vm, Value value) {
+    char what[128];
+    describe_value(vm, value, what, sizeof(what));
+    vm_runtime_error(vm, "A range loop's variable must stay a number, but got %s.", what);
+}
+
+/* A plain range loop's test once the body has set the loop variable to a
+   number of another kind than the loop counts with. Returns 1 to run the
+   body again, 0 to leave the loop, -1 after an error. */
+static MG_NOINLINE int range_loop_advance(VM *vm, Value *regs, bool inclusive) {
+    if (!IS_NUMERIC(regs[0])) {
+        range_variable_error(vm, regs[0]);
+        return -1;
+    }
+    double next = AS_NUMBER(regs[0]) + 1.0;
+    double end = AS_NUMBER(regs[1]);
+    if (!(next < end || (inclusive && next == end))) return 0;
+    regs[0] = NUMBER_VAL(next);
+    return 1;
+}
+
+static bool whole_int32(double value) {
+    return value >= (double)INT32_MIN && value <= (double)INT32_MAX &&
+           value == (double)(int32_t)value;
+}
+
+/* How many values start + k * step a range with a fractional step covers.
+   Rounding in the division is allowed for, so 0..1 step 0.1 has 10 values
+   and 0..=1 step 0.1 has 11, the last of them 1, as written. */
+static double range_step_count(double start, double end, double step, bool inclusive) {
+    if (isinf(step)) {
+        bool first = step > 0 ? start < end : start > end;
+        return (first || (inclusive && start == end)) ? 1.0 : 0.0;
+    }
+    double n = (end - start) / step;
+    double err = (fabs(start) + fabs(end) + fabs(end - start)) / fabs(step) * DBL_EPSILON;
+    if (err > 0.5) err = 0.5;
+    if (inclusive) {
+        if (!(n >= 0)) return 0.0;
+        return floor(n + err) + 1.0;
+    }
+    if (!(n > 0)) return 0.0;
+    n = n < 1.0 ? 0.0 : floor(n - err);
+    double next = (n + 1.0) * step + start;
+    if (step > 0 ? next < end : next > end) n += 1.0;
+    return n + 1.0;
+}
+
+/* FORPREP_STEP: checks a range's bounds and step and sets the loop up. A
+   whole-number range counts in R[A] by the int step in R[A+2], and keeps
+   the inclusive flag in R[A+3]. A fractional one keeps its start in R[A+3]
+   and its number of values in R[A+4], and works each value out from its
+   position, so the steps do not add up rounding. Returns 1 to run the
+   body, 0 to skip the loop, -1 after an error. */
+static MG_NOINLINE int range_step_prepare(VM *vm, Value *regs) {
+    Value start = regs[0];
+    Value end = regs[1];
+    Value step = regs[2];
+    bool inclusive = AS_BOOL(regs[3]);
+    if (!IS_NUMERIC(start) || !IS_NUMERIC(end)) {
+        range_bounds_error(vm, start, end);
+        return -1;
+    }
+    if (!IS_NUMERIC(step)) {
+        char what[128];
+        describe_value(vm, step, what, sizeof(what));
+        vm_runtime_error(vm, "A range step must be a number, but got %s.", what);
+        return -1;
+    }
+    double first = AS_NUMBER(start);
+    double last = AS_NUMBER(end);
+    double by = AS_NUMBER(step);
+    if (by != by) {
+        vm_runtime_error(vm, "A range step cannot be NaN.");
+        return -1;
+    }
+    if (by == 0) {
+        vm_runtime_error_hint(vm, "The loop would never end.", "A range step cannot be 0.");
+        return -1;
+    }
+    if (whole_int32(first) && whole_int32(last) && whole_int32(by)) {
+        regs[0] = INT_VAL((int32_t)first);
+        regs[1] = INT_VAL((int32_t)last);
+        regs[2] = INT_VAL((int32_t)by);
+        regs[4] = NULL_VAL;
+        return (by > 0 ? first < last : first > last) || (inclusive && first == last);
+    }
+    double count = range_step_count(first, last, by, inclusive);
+    if (!(count >= 1.0)) return 0;
+    regs[0] = NUMBER_VAL(first);
+    regs[1] = NUMBER_VAL(last);
+    regs[2] = NUMBER_VAL(by);
+    regs[3] = NUMBER_VAL(first);
+    regs[4] = NUMBER_VAL(count);
+    return 1;
+}
+
+/* FORLOOP_STEP outside whole numbers: a fractional range, or a whole one
+   whose variable the body set to a fraction. Returns 1 to run the body
+   again, 0 to leave the loop, -1 after an error. */
+static MG_NOINLINE int range_step_advance(VM *vm, Value *regs) {
+    if (!IS_NUMERIC(regs[0])) {
+        range_variable_error(vm, regs[0]);
+        return -1;
+    }
+    double value = AS_NUMBER(regs[0]);
+    double step = AS_NUMBER(regs[2]);
+    double end = AS_NUMBER(regs[1]);
+    double next;
+    if (IS_BOOL(regs[3])) {
+        next = value + step;
+        if (!((step > 0 ? next < end : next > end) || (AS_BOOL(regs[3]) && next == end))) {
+            return 0;
+        }
+    } else {
+        double start = AS_DOUBLE(regs[3]);
+        double position = round((value - start) / step) + 1.0;
+        if (!(position < AS_DOUBLE(regs[4]))) return 0;
+        next = start + position * step;
+        if (step > 0 ? next > end : next < end) next = end;
+    }
+    regs[0] = NUMBER_VAL(next);
+    return 1;
 }
 
 static MG_ALWAYS_INLINE bool numeric_multiply_values(Value left, Value right,
@@ -3668,13 +4520,11 @@ static MG_NOINLINE bool vm_interrupted(VM *vm) {
         for (int i = 0; i < vm->vm_tasks.count; i++) {
             vm_task_request_cancel(vm->vm_tasks.items[i]);
         }
-        vm_runtime_error(vm, "Execution cancelled.");
-        snprintf(vm->last_error_kind, sizeof(vm->last_error_kind), "CancelledError");
+        vm_raise_error(vm, "CancelledError", "Execution cancelled.");
         return true;
     }
     if (vm->deadline_ms != 0 && monotonic_ms() >= vm->deadline_ms) {
-        vm_runtime_error(vm, "Execution deadline exceeded.");
-        snprintf(vm->last_error_kind, sizeof(vm->last_error_kind), "DeadlineError");
+        vm_raise_error(vm, "DeadlineError", "Execution deadline exceeded.");
         return true;
     }
     if (vm->memory_limit_reported) return true;
@@ -3683,6 +4533,87 @@ static MG_NOINLINE bool vm_interrupted(VM *vm) {
         return gc_memory_limit_reached(vm, 0);
     }
     return false;
+}
+
+/* Calls the host's hook with where the script is. The hook is not called
+   again while it runs, so its own vm_call work does not reach it. */
+static bool run_hook(VM *vm) {
+    CallFrame *frame = &vm->frames[vm->frame_count - 1];
+    ObjFunction *fn = frame->closure->function;
+    int line = 0;
+    if (fn->chunk.count > 0 && fn->chunk.lines) {
+        int offset = (int)(frame->ip - fn->chunk.code - 1);
+        if (offset < 0) offset = 0;
+        if (offset >= fn->chunk.count) offset = fn->chunk.count - 1;
+        line = fn->chunk.lines[offset];
+    }
+    MgHookInfo info = {
+        vm->ticks,
+        fn->name ? string_chars(vm, fn->name) : "<fn>",
+        fn->source_name ? string_chars(vm, fn->source_name) : "",
+        line,
+        vm->frame_count
+    };
+    vm->hook_running = true;
+    bool keep_going = vm->hook(vm, &info, vm->hook_userdata);
+    vm->hook_running = false;
+    if (!keep_going && vm->last_error_message[0] == '\0') {
+        vm_raise_error(vm, "HookError", "Stopped by the host's hook.");
+    }
+    return !keep_going || vm->last_error_message[0] != '\0';
+}
+
+/* The dispatch loop calls this when its countdown of calls and back edges
+   runs out. It counts the ticks of the countdown that ended, runs the host's
+   hook when its interval is up, checks for interrupts, and starts the next
+   countdown: INTERRUPT_CHECK_INTERVAL ticks, or fewer to reach the hook on
+   time. It may collect. */
+static MG_NOINLINE bool vm_tick(VM *vm) {
+    uint32_t period = vm->interrupt_period > 0 ? (uint32_t)vm->interrupt_period : 1;
+    vm->ticks += period;
+    if (vm->hook && !vm->hook_running) {
+        if (vm->hook_remaining <= period) {
+            vm->hook_remaining = vm->hook_interval;
+            if (run_hook(vm)) return true;
+        } else {
+            vm->hook_remaining -= period;
+        }
+    }
+    if (vm_interrupted(vm)) return true;
+    uint32_t next = INTERRUPT_CHECK_INTERVAL;
+    if (vm->hook && vm->hook_remaining < next) next = vm->hook_remaining;
+    vm->interrupt_period = (int32_t)next;
+    vm->interrupt_counter = (int32_t)next;
+    return false;
+}
+
+void vm_set_hook(VM *vm, MgHook hook, uint32_t interval, void *userdata) {
+    if (!vm) return;
+    if (interval == 0) interval = 1;
+    vm->hook = hook;
+    vm->hook_userdata = hook ? userdata : NULL;
+    vm->hook_interval = hook ? interval : 0;
+    vm->hook_remaining = vm->hook_interval;
+    /* Between runs the next countdown can start right away; a running
+       script picks the new length up at its next check. */
+    if (vm->frame_count == 0) {
+        uint32_t next = INTERRUPT_CHECK_INTERVAL;
+        if (hook && interval < next) next = interval;
+        vm->ticks += (uint64_t)(vm->interrupt_period - vm->interrupt_counter);
+        vm->interrupt_period = (int32_t)next;
+        vm->interrupt_counter = (int32_t)next;
+    }
+}
+
+uint64_t vm_ticks(VM *vm) {
+    if (!vm) return 0;
+    int32_t counted_in_period = vm->interrupt_period - vm->interrupt_counter;
+    return vm->ticks + (counted_in_period > 0 ? (uint64_t)counted_in_period : 0);
+}
+
+void vm_raise_error(VM *vm, const char *kind, const char *message) {
+    if (!vm) return;
+    report_runtime_error(vm, kind, NULL, mg_format("%s", message ? message : "Runtime error."));
 }
 
 /* ========================================================================
@@ -3754,10 +4685,9 @@ static InterpretResult vm_execute(VM *vm) {
 
     #define CHECK_INTERRUPT() do { \
         if (__builtin_expect(--interrupt_counter <= 0, 0)) { \
-            interrupt_counter = INTERRUPT_CHECK_INTERVAL; \
-            vm->interrupt_counter = INTERRUPT_CHECK_INTERVAL; \
             SAVE_FRAME(); \
-            if (vm_interrupted(vm)) return INTERPRET_RUNTIME_ERROR; \
+            if (vm_tick(vm)) return INTERPRET_RUNTIME_ERROR; \
+            interrupt_counter = vm->interrupt_counter; \
         } \
     } while(0)
 
@@ -3823,40 +4753,29 @@ static InterpretResult vm_execute(VM *vm) {
         }                                                                \
     } while (0)
 
+    /* An update that ends the body of a numeric range loop runs the loop's
+       FORLOOP_NUM or FORLOOP_INC_NUM itself, and goes straight to the next
+       update when that is the whole body. Anything unusual is left to the
+       FORLOOP's own handler. */
     #define DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP(expected_opcode, repeat_label) do { \
-        Instruction _next_inst = *ip;                                    \
-        if (GET_OPCODE(_next_inst) == OP_LOOP) {                          \
-            CHECK_INTERRUPT();                                            \
-            ip++;                                                        \
-            ip -= GET_sBx(_next_inst);                                   \
-            OpCode _target_opcode = (OpCode)GET_OPCODE(*ip);             \
-            if (_target_opcode == OP_FORLOOP_NUM) {                      \
-                Instruction _for_inst = READ_INST();                     \
-                int _a = GET_AsBx_A(_for_inst);                          \
-                double _value = AS_DOUBLE(R(_a)) + 1.0;                  \
-                R(_a) = NUMBER_VAL(_value);                              \
-                if (_value >= AS_DOUBLE(R(_a + 1))) {                    \
+        Instruction _for_inst = *ip;                                     \
+        OpCode _for_op = (OpCode)GET_OPCODE(_for_inst);                  \
+        if (_for_op == OP_FORLOOP_NUM || _for_op == OP_FORLOOP_INC_NUM) { \
+            int _a = GET_AsBx_A(_for_inst);                              \
+            Value _counter = R(_a);                                      \
+            if (__builtin_expect(IS_NUMBER(_counter), 1)) {              \
+                double _value = AS_DOUBLE(_counter) + 1.0;               \
+                double _limit = AS_DOUBLE(R(_a + 1));                    \
+                ip++;                                                    \
+                if (_value < _limit ||                                   \
+                    (_for_op == OP_FORLOOP_INC_NUM && _value == _limit)) { \
+                    R(_a) = NUMBER_VAL(_value);                          \
+                    CHECK_INTERRUPT();                                   \
                     ip += GET_AsBx_sBx(_for_inst);                       \
-                    DISPATCH();                                          \
+                    if (GET_OPCODE(*ip) == (expected_opcode)) {          \
+                        goto repeat_label;                               \
+                    }                                                    \
                 }                                                        \
-                if (GET_OPCODE(*ip) == (expected_opcode)) {              \
-                    goto repeat_label;                                   \
-                }                                                        \
-                DISPATCH();                                              \
-            }                                                            \
-            if (_target_opcode == OP_FORLOOP_INC_NUM) {                  \
-                Instruction _for_inst = READ_INST();                     \
-                int _a = GET_AsBx_A(_for_inst);                          \
-                double _value = AS_DOUBLE(R(_a)) + 1.0;                  \
-                R(_a) = NUMBER_VAL(_value);                              \
-                if (_value > AS_DOUBLE(R(_a + 1))) {                     \
-                    ip += GET_AsBx_sBx(_for_inst);                       \
-                    DISPATCH();                                          \
-                }                                                        \
-                if (GET_OPCODE(*ip) == (expected_opcode)) {              \
-                    goto repeat_label;                                   \
-                }                                                        \
-                DISPATCH();                                              \
             }                                                            \
         }                                                                \
         DISPATCH();                                                      \
@@ -3976,6 +4895,10 @@ static InterpretResult vm_execute(VM *vm) {
         }                                                                          \
     } while (0)
 
+/* A return leaves the callee's registers above the new stack top instead of
+   clearing them: the next collection clears every slot above the top (see
+   gc.c), so no slot that comes back into use can hold a freed object. The
+   return from the bottom frame, which runs once, still clears its stack. */
 #define RETURN_VALUES(first_reg, return_count) do {                                      \
     int _first = (first_reg);                                                            \
     int _ret_count = (return_count);                                                     \
@@ -3986,7 +4909,7 @@ static InterpretResult vm_execute(VM *vm) {
     }                                                                                    \
     vm->frame_count--;                                                                   \
     if (vm->frame_count == 0) {                                                          \
-        if (vm->current_coroutine) {                                                     \
+        if (vm->current_coroutine || vm->collect_returns) {                              \
             vm->yield_count = _ret_count > 256 ? 256 : _ret_count;                       \
             for (int _i = 0; _i < vm->yield_count; _i++) {                               \
                 vm->yield_values[_i] = R(_first + _i);                                   \
@@ -4006,9 +4929,7 @@ static InterpretResult vm_execute(VM *vm) {
         slots = frame->slots;                                                            \
         ip = frame->ip;                                                                  \
         k = frame->closure->function->chunk.constants;                                   \
-        clear_stack_range(vm, _return_caller_top, _return_old_top);                      \
         vm->stack_top = _return_caller_top;                                              \
-        vm->stack_size = _return_caller_top;                                             \
         if (_expected > 0) {                                                             \
             slots[_call_dest] = _result;                                                 \
             for (int _i = 1; _i < _expected; _i++) {                                     \
@@ -4025,9 +4946,7 @@ static InterpretResult vm_execute(VM *vm) {
         int _call_dest = frame->call_dest;                                               \
         int _expected = frame->expected_returns;                                         \
         LOAD_FRAME();                                                                    \
-        clear_stack_range(vm, _return_caller_top, _return_old_top);                      \
         vm->stack_top = _return_caller_top;                                              \
-        vm->stack_size = _return_caller_top;                                             \
         int _write_count = (_ret_count < _expected) ? _ret_count : _expected;            \
         for (int _i = 0; _i < _write_count; _i++) {                                      \
             R(_call_dest + _i) = _ret_vals[_i];                                          \
@@ -4046,7 +4965,7 @@ static InterpretResult vm_execute(VM *vm) {
         break;                                                                           \
     }                                                                                    \
     R(_base) = (result_value);                                                           \
-    if (_expected > 1 && IS_ERROR(R(_base))) {                                           \
+    if (_expected > 1 && IS_ERROR_OBJ(R(_base))) {                                           \
         R(_base + 1) = R(_base);                                                         \
         R(_base) = NULL_VAL;                                                             \
         for (int _i = 2; _i < _expected; _i++) {                                         \
@@ -4082,7 +5001,7 @@ static InterpretResult vm_execute(VM *vm) {
         break;                                                                           \
     }                                                                                    \
     Value _native_result = (result_value);                                               \
-    if (_native_expected == 1 && IS_ERROR(_native_result) &&                             \
+    if (_native_expected == 1 && IS_ERROR_OBJ(_native_result) &&                             \
         (native_obj)->function != native_Err) {                                          \
         _native_result = NULL_VAL;                                                       \
     }                                                                                    \
@@ -4144,7 +5063,7 @@ LBL_GETGLOBAL: {
     Value value;
     if (!table_get(&vm->globals, name, &value)) {
         SAVE_FRAME();
-        vm_runtime_error(vm, "Undefined variable '%s'.", name->chars);
+        undefined_global_error(vm, name);
         return INTERPRET_RUNTIME_ERROR;
     }
     /* Populate IC */
@@ -4349,8 +5268,7 @@ LBL_NEG: {
         R(GET_A(inst)) = NUMBER_VAL(-AS_NUMBER(vb));
     } else {
         SAVE_FRAME();
-        vm_runtime_error(vm, "Unary '-' expected a number, got %s.",
-                         value_type_name(vb));
+        negate_type_error(vm, vb);
         return INTERPRET_RUNTIME_ERROR;
     }
     DISPATCH();
@@ -4584,7 +5502,7 @@ LBL_EQ: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
-    bool equal = vb == vc ||
+    bool equal = vb == vc ? !IS_NAN_NUMBER(vb) :
         (((IS_NUMERIC(vb) && IS_NUMERIC(vc)) || (IS_STRING(vb) && IS_STRING(vc))) &&
          values_equal(vb, vc));
     STORE_COMPARISON_RESULT(inst, equal);
@@ -4597,7 +5515,7 @@ LBL_NEQ: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
-    bool equal = vb == vc ||
+    bool equal = vb == vc ? !IS_NAN_NUMBER(vb) :
         (((IS_NUMERIC(vb) && IS_NUMERIC(vc)) || (IS_STRING(vb) && IS_STRING(vc))) &&
          values_equal(vb, vc));
     STORE_COMPARISON_RESULT(inst, !equal);
@@ -4927,7 +5845,7 @@ LBL_TESTJMP: {
 #endif
 LBL_TESTERRJMP: {
     Instruction inst = READ_INST();
-    if (!IS_ERROR(R(GET_AsBx_A(inst)))) {
+    if (!IS_ERROR_OBJ(R(GET_AsBx_A(inst)))) {
         ip += GET_AsBx_sBx(inst);
     }
     DISPATCH();
@@ -5037,12 +5955,14 @@ LBL_FORPREP: {
     Value iter = R(a);
     Value limit = R(a + 1);
     if (__builtin_expect(IS_INT(iter) && IS_INT(limit), 1)) {
-        if (__builtin_expect(AS_INT(limit) == INT32_MAX, 0)) {
-            R(a) = NUMBER_VAL((double)AS_INT(iter) - 1.0);
+        /* The counter starts one below the start, which needs a double
+           below the lowest int. */
+        if (__builtin_expect(AS_INT(iter) == INT32_MIN, 0)) {
+            R(a) = NUMBER_VAL((double)INT32_MIN - 1.0);
             R(a + 1) = NUMBER_VAL((double)AS_INT(limit));
             DISPATCH();
         }
-        R(a) = int_or_number((long long)AS_INT(iter) - 1);
+        R(a) = INT_VAL(AS_INT(iter) - 1);
     } else if (__builtin_expect(IS_NUMBER(iter) && IS_NUMBER(limit), 1) ||
                (IS_NUMERIC(iter) && IS_NUMERIC(limit))) {
         double iter_num = AS_NUMBER(iter);
@@ -5051,17 +5971,17 @@ LBL_FORPREP: {
             limit_num >= (double)INT32_MIN && limit_num <= (double)INT32_MAX) {
             int32_t iter_int = (int32_t)iter_num;
             int32_t limit_int = (int32_t)limit_num;
-            if (limit_int != INT32_MAX &&
-                (double)iter_int == iter_num && (double)limit_int == limit_num) {
+            if ((double)iter_int == iter_num && (double)limit_int == limit_num) {
                 R(a) = INT_VAL(iter_int - 1);
                 R(a + 1) = INT_VAL(limit_int);
                 DISPATCH();
             }
         }
         R(a) = NUMBER_VAL(iter_num - 1.0);
+        R(a + 1) = NUMBER_VAL(limit_num);
     } else {
         SAVE_FRAME();
-        vm_runtime_error(vm, "Range bounds must be numbers.");
+        range_bounds_error(vm, R(a), R(a + 1));
         return INTERPRET_RUNTIME_ERROR;
     }
     DISPATCH();
@@ -5081,7 +6001,7 @@ LBL_FORPREP_NUM: {
         R(a + 1) = NUMBER_VAL(AS_NUMBER(limit));
     } else {
         SAVE_FRAME();
-        vm_runtime_error(vm, "Range bounds must be numbers.");
+        range_bounds_error(vm, iter, limit);
         return INTERPRET_RUNTIME_ERROR;
     }
     DISPATCH();
@@ -5093,25 +6013,31 @@ LBL_FORPREP_NUM: {
 LBL_FORLOOP: {
     Instruction inst = READ_INST();
     int a = GET_AsBx_A(inst);
-    int offset = GET_AsBx_sBx(inst);
     Value iter_val = R(a);
     Value limit_val = R(a + 1);
     if (__builtin_expect(IS_INT(iter_val) && IS_INT(limit_val), 1)) {
-        int32_t next = AS_INT(iter_val) + 1;
-        R(a) = INT_VAL(next);
-        if (next >= AS_INT(limit_val)) {
-            ip += offset;
-            DISPATCH();
+        int64_t next = (int64_t)AS_INT(iter_val) + 1;
+        if (next < AS_INT(limit_val)) {
+            R(a) = INT_VAL((int32_t)next);
+            CHECK_INTERRUPT();
+            ip += GET_AsBx_sBx(inst);
+            DISPATCH_RANGE_BODY_OR_NORMAL();
         }
-        DISPATCH_RANGE_BODY_OR_NORMAL();
-    }
-    double val = AS_DOUBLE(iter_val) + 1.0;
-    R(a) = NUMBER_VAL(val);
-    if (val >= AS_DOUBLE(limit_val)) {
-        ip += offset;
         DISPATCH();
     }
-    DISPATCH_RANGE_BODY_OR_NORMAL();
+    if (__builtin_expect(IS_NUMBER(iter_val) && IS_NUMBER(limit_val), 1)) {
+        double next = AS_DOUBLE(iter_val) + 1.0;
+        if (next < AS_DOUBLE(limit_val)) {
+            R(a) = NUMBER_VAL(next);
+            goto range_loop_back;
+        }
+        DISPATCH();
+    }
+    SAVE_FRAME();
+    int go = range_loop_advance(vm, &R(a), false);
+    if (go < 0) return INTERPRET_RUNTIME_ERROR;
+    if (go) goto range_loop_back;
+    DISPATCH();
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5120,25 +6046,31 @@ LBL_FORLOOP: {
 LBL_FORLOOP_INC: {
     Instruction inst = READ_INST();
     int a = GET_AsBx_A(inst);
-    int offset = GET_AsBx_sBx(inst);
     Value iter_val = R(a);
     Value limit_val = R(a + 1);
     if (__builtin_expect(IS_INT(iter_val) && IS_INT(limit_val), 1)) {
-        int32_t next = AS_INT(iter_val) + 1;
-        R(a) = INT_VAL(next);
-        if (next > AS_INT(limit_val)) {
-            ip += offset;
-            DISPATCH();
+        int64_t next = (int64_t)AS_INT(iter_val) + 1;
+        if (next <= AS_INT(limit_val)) {
+            R(a) = INT_VAL((int32_t)next);
+            CHECK_INTERRUPT();
+            ip += GET_AsBx_sBx(inst);
+            DISPATCH_RANGE_BODY_OR_NORMAL();
         }
-        DISPATCH_RANGE_BODY_OR_NORMAL();
-    }
-    double val = AS_DOUBLE(iter_val) + 1.0;
-    R(a) = NUMBER_VAL(val);
-    if (val > AS_DOUBLE(limit_val)) {
-        ip += offset;
         DISPATCH();
     }
-    DISPATCH_RANGE_BODY_OR_NORMAL();
+    if (__builtin_expect(IS_NUMBER(iter_val) && IS_NUMBER(limit_val), 1)) {
+        double next = AS_DOUBLE(iter_val) + 1.0;
+        if (next <= AS_DOUBLE(limit_val)) {
+            R(a) = NUMBER_VAL(next);
+            goto range_loop_back;
+        }
+        DISPATCH();
+    }
+    SAVE_FRAME();
+    int go = range_loop_advance(vm, &R(a), true);
+    if (go < 0) return INTERPRET_RUNTIME_ERROR;
+    if (go) goto range_loop_back;
+    DISPATCH();
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5147,16 +6079,22 @@ LBL_FORLOOP_INC: {
 LBL_FORLOOP_NUM: {
     Instruction inst = READ_INST();
     int a = GET_AsBx_A(inst);
-    int offset = GET_AsBx_sBx(inst);
     Value iter_val = R(a);
-    Value limit_val = R(a + 1);
-    double val = AS_DOUBLE(iter_val) + 1.0;
-    R(a) = NUMBER_VAL(val);
-    if (val >= AS_DOUBLE(limit_val)) {
-        ip += offset;
+    if (__builtin_expect(IS_NUMBER(iter_val), 1)) {
+        double next = AS_DOUBLE(iter_val) + 1.0;
+        if (next < AS_DOUBLE(R(a + 1))) {
+            R(a) = NUMBER_VAL(next);
+            CHECK_INTERRUPT();
+            ip += GET_AsBx_sBx(inst);
+            DISPATCH_RANGE_BODY_OR_NORMAL();
+        }
         DISPATCH();
     }
-    DISPATCH_RANGE_BODY_OR_NORMAL();
+    SAVE_FRAME();
+    int go = range_loop_advance(vm, &R(a), false);
+    if (go < 0) return INTERPRET_RUNTIME_ERROR;
+    if (go) goto range_loop_back;
+    DISPATCH();
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5165,18 +6103,69 @@ LBL_FORLOOP_NUM: {
 LBL_FORLOOP_INC_NUM: {
     Instruction inst = READ_INST();
     int a = GET_AsBx_A(inst);
-    int offset = GET_AsBx_sBx(inst);
     Value iter_val = R(a);
-    Value limit_val = R(a + 1);
-    double val = AS_DOUBLE(iter_val) + 1.0;
-    R(a) = NUMBER_VAL(val);
-    if (val > AS_DOUBLE(limit_val)) {
-        ip += offset;
+    if (__builtin_expect(IS_NUMBER(iter_val), 1)) {
+        double next = AS_DOUBLE(iter_val) + 1.0;
+        if (next <= AS_DOUBLE(R(a + 1))) {
+            R(a) = NUMBER_VAL(next);
+            CHECK_INTERRUPT();
+            ip += GET_AsBx_sBx(inst);
+            DISPATCH_RANGE_BODY_OR_NORMAL();
+        }
         DISPATCH();
     }
-    DISPATCH_RANGE_BODY_OR_NORMAL();
+    SAVE_FRAME();
+    int go = range_loop_advance(vm, &R(a), true);
+    if (go < 0) return INTERPRET_RUNTIME_ERROR;
+    if (go) goto range_loop_back;
+    DISPATCH();
 }
 
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_FORPREP_STEP:
+#endif
+LBL_FORPREP_STEP: {
+    CHECK_INTERRUPT();
+    Instruction inst = READ_INST();
+    SAVE_FRAME();
+    int go = range_step_prepare(vm, &R(GET_AsBx_A(inst)));
+    if (go < 0) return INTERPRET_RUNTIME_ERROR;
+    if (!go) ip += GET_AsBx_sBx(inst);
+    DISPATCH();
+}
+
+#if !defined(__GNUC__) && !defined(__clang__)
+    case OP_FORLOOP_STEP:
+#endif
+LBL_FORLOOP_STEP: {
+    Instruction inst = READ_INST();
+    int a = GET_AsBx_A(inst);
+    Value iter_val = R(a);
+    Value flag = R(a + 3);
+    /* A whole-number range: the limit and step are ints. */
+    if (__builtin_expect(IS_INT(iter_val) && IS_BOOL(flag), 1)) {
+        int32_t step = AS_INT(R(a + 2));
+        int32_t end = AS_INT(R(a + 1));
+        int64_t next = (int64_t)AS_INT(iter_val) + step;
+        if ((step > 0 ? next < end : next > end) || (next == end && AS_BOOL(flag))) {
+            R(a) = INT_VAL((int32_t)next);
+            goto range_loop_back;
+        }
+        DISPATCH();
+    }
+    SAVE_FRAME();
+    int go = range_step_advance(vm, &R(a));
+    if (go < 0) return INTERPRET_RUNTIME_ERROR;
+    if (go) goto range_loop_back;
+    DISPATCH();
+}
+
+/* A FORLOOP that keeps going: back to the start of the loop's body. */
+range_loop_back: {
+    CHECK_INTERRUPT();
+    ip += GET_AsBx_sBx(ip[-1]);
+    DISPATCH_RANGE_BODY_OR_NORMAL();
+}
 /* Closures */
 #if !defined(__GNUC__) && !defined(__clang__)
     case OP_CLOSURE:
@@ -5210,14 +6199,12 @@ LBL_CLOSURE: {
     CHECK_INTERRUPT();                                                          \
     if (__builtin_expect(call_fn__->arity != call_arg_count__, 0)) {            \
         SAVE_FRAME();                                                           \
-        vm_runtime_error(vm, "Expected %d argument%s but got %d.",              \
-                         call_fn__->arity, call_fn__->arity == 1 ? "" : "s",    \
-                         call_arg_count__);                                     \
+        call_arity_error(vm, call_fn__, call_arg_count__);                      \
         return INTERPRET_RUNTIME_ERROR;                                         \
     }                                                                           \
     if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {              \
         SAVE_FRAME();                                                           \
-        vm_runtime_error(vm, "Stack overflow.");                                \
+        stack_overflow_error(vm);                                               \
         return INTERPRET_RUNTIME_ERROR;                                         \
     }                                                                           \
     int call_reg_need__ = call_fn__->reg_count > 0 ? call_fn__->reg_count : MAX_REGISTERS; \
@@ -5253,9 +6240,7 @@ LBL_CLOSURE: {
     if (IS_NATIVE(slow_callee__)) {                                             \
         ObjNative *native__ = AS_NATIVE(slow_callee__);                         \
         if (native__->arity >= 0 && native__->arity != slow_arg_count__) {       \
-            vm_runtime_error(vm, "Native %s expected %d argument%s but got %d.",\
-                             native__->name->chars, native__->arity,            \
-                             native__->arity == 1 ? "" : "s", slow_arg_count__);\
+            native_arity_error(vm, native__, slow_arg_count__);                  \
             return INTERPRET_RUNTIME_ERROR;                                     \
         }                                                                       \
         vm->native_return_count = 0;                                             \
@@ -5275,9 +6260,7 @@ LBL_CLOSURE: {
     if (IS_FFI(slow_callee__)) {                                                \
         ObjFFI *ffi__ = AS_FFI(slow_callee__);                                  \
         if (ffi__->arity != slow_arg_count__) {                                 \
-            vm_runtime_error(vm, "FFI %s expected %d argument%s but got %d.",   \
-                             ffi__->name->chars, ffi__->arity,                  \
-                             ffi__->arity == 1 ? "" : "s", slow_arg_count__);   \
+            ffi_arity_error(vm, ffi__, slow_arg_count__);                       \
             return INTERPRET_RUNTIME_ERROR;                                     \
         }                                                                       \
         double (*fn1__)(double) = (double (*)(double))ffi__->c_function;         \
@@ -5294,7 +6277,7 @@ LBL_CLOSURE: {
             if (!ffi_read_number_arg(vm, ffi__, 1, slots[slow_base__ + 2], &v2__)) return INTERPRET_RUNTIME_ERROR; \
             result__ = NUMBER_VAL(fn2__(v1__, v2__));                           \
         } else {                                                                \
-            vm_runtime_error(vm, "FFI %s: Unsupported arity %d", ffi__->name->chars, ffi__->arity); \
+            vm_runtime_error(vm, "The C function %s takes %d parameters, but 1 or 2 are supported.", ffi__->name->chars, ffi__->arity); \
             return INTERPRET_RUNTIME_ERROR;                                     \
         }                                                                       \
         frame = &vm->frames[vm->frame_count - 1];                               \
@@ -5314,8 +6297,7 @@ LBL_CLOSURE: {
         LOAD_FRAME();                                                           \
         DISPATCH();                                                             \
     }                                                                           \
-    vm_runtime_error(vm, "Cannot call value of type %s. Only functions and structs are callable.", \
-                     value_type_name(slow_callee__));                           \
+    call_type_error(vm, slow_callee__);                                         \
     return INTERPRET_RUNTIME_ERROR;                                             \
 } while (0)
 
@@ -5338,7 +6320,7 @@ LBL_CALLG: {
     } else {
         if (!table_get(&vm->globals, name, &callee)) {
             SAVE_FRAME();
-            vm_runtime_error(vm, "Undefined variable '%s'.", name->chars);
+            undefined_global_error(vm, name);
             return INTERPRET_RUNTIME_ERROR;
         }
         ic->name = name;
@@ -5353,13 +6335,12 @@ LBL_CALLG: {
 
         if (__builtin_expect(fn->arity != arg_count, 0)) {
             SAVE_FRAME();
-            vm_runtime_error(vm, "Expected %d argument%s but got %d.",
-                             fn->arity, fn->arity == 1 ? "" : "s", arg_count);
+            call_arity_error(vm, fn, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
         if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {
             SAVE_FRAME();
-            vm_runtime_error(vm, "Stack overflow.");
+            stack_overflow_error(vm);
             return INTERPRET_RUNTIME_ERROR;
         }
 
@@ -5398,9 +6379,7 @@ LBL_CALLG: {
     if (IS_NATIVE(callee)) {
         ObjNative *native = AS_NATIVE(callee);
         if (native->arity >= 0 && native->arity != arg_count) {
-            vm_runtime_error(vm, "Native %s expected %d argument%s but got %d.",
-                             native->name->chars, native->arity,
-                             native->arity == 1 ? "" : "s", arg_count);
+            native_arity_error(vm, native, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
         vm->native_return_count = 0;
@@ -5421,8 +6400,7 @@ LBL_CALLG: {
     if (IS_FFI(callee)) {
         ObjFFI *ffi = AS_FFI(callee);
         if (ffi->arity != arg_count) {
-            vm_runtime_error(vm, "FFI %s expected %d argument%s but got %d.",
-                             ffi->name->chars, ffi->arity, ffi->arity == 1 ? "" : "s", arg_count);
+            ffi_arity_error(vm, ffi, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
         double (*fn1)(double) = (double (*)(double))ffi->c_function;
@@ -5439,7 +6417,7 @@ LBL_CALLG: {
             if (!ffi_read_number_arg(vm, ffi, 1, slots[base + 2], &v2)) return INTERPRET_RUNTIME_ERROR;
             result = NUMBER_VAL(fn2(v1, v2));
         } else {
-            vm_runtime_error(vm, "FFI %s: Unsupported arity %d", ffi->name->chars, ffi->arity);
+            vm_runtime_error(vm, "The C function %s takes %d parameters, but 1 or 2 are supported.", ffi->name->chars, ffi->arity);
             return INTERPRET_RUNTIME_ERROR;
         }
         frame = &vm->frames[vm->frame_count - 1];
@@ -5462,8 +6440,7 @@ LBL_CALLG: {
         DISPATCH();
     }
 
-    vm_runtime_error(vm, "Cannot call global '%s' because it is a %s. Only functions and structs are callable.",
-                     name->chars, value_type_name(callee));
+    global_call_type_error(vm, name, callee);
     return INTERPRET_RUNTIME_ERROR;
 }
 
@@ -5475,13 +6452,12 @@ LBL_CALLG: {
         CHECK_INTERRUPT();                                                         \
         if (__builtin_expect(fn->arity != arg_count, 0)) {                         \
             SAVE_FRAME();                                                          \
-            vm_runtime_error(vm, "Expected %d argument%s but got %d.",             \
-                             fn->arity, fn->arity == 1 ? "" : "s", arg_count);     \
+            call_arity_error(vm, fn, arg_count);                                   \
             return INTERPRET_RUNTIME_ERROR;                                        \
         }                                                                          \
         if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {             \
             SAVE_FRAME();                                                          \
-            vm_runtime_error(vm, "Stack overflow.");                               \
+            stack_overflow_error(vm);                                              \
             return INTERPRET_RUNTIME_ERROR;                                        \
         }                                                                          \
         int reg_need = fn->reg_count > 0 ? fn->reg_count : MAX_REGISTERS;          \
@@ -5512,9 +6488,7 @@ LBL_CALLG: {
     if (IS_NATIVE(callee)) {                                                       \
         ObjNative *native = AS_NATIVE(callee);                                     \
         if (native->arity >= 0 && native->arity != arg_count) {                    \
-            vm_runtime_error(vm, "Native %s expected %d argument%s but got %d.",   \
-                             native->name->chars, native->arity,                   \
-                             native->arity == 1 ? "" : "s", arg_count);            \
+            native_arity_error(vm, native, arg_count);                             \
             return INTERPRET_RUNTIME_ERROR;                                        \
         }                                                                          \
         vm->native_return_count = 0;                                               \
@@ -5534,9 +6508,7 @@ LBL_CALLG: {
     if (IS_FFI(callee)) {                                                          \
         ObjFFI *ffi = AS_FFI(callee);                                              \
         if (ffi->arity != arg_count) {                                             \
-            vm_runtime_error(vm, "FFI %s expected %d argument%s but got %d.",      \
-                             ffi->name->chars, ffi->arity,                         \
-                             ffi->arity == 1 ? "" : "s", arg_count);               \
+            ffi_arity_error(vm, ffi, arg_count);                                   \
             return INTERPRET_RUNTIME_ERROR;                                        \
         }                                                                          \
         double (*fn1)(double) = (double (*)(double))ffi->c_function;               \
@@ -5554,7 +6526,7 @@ LBL_CALLG: {
                 return INTERPRET_RUNTIME_ERROR;                                    \
             result = NUMBER_VAL(fn2(v1, v2));                                      \
         } else {                                                                   \
-            vm_runtime_error(vm, "FFI %s: Unsupported arity %d", ffi->name->chars, ffi->arity); \
+            vm_runtime_error(vm, "The C function %s takes %d parameters, but 1 or 2 are supported.", ffi->name->chars, ffi->arity); \
             return INTERPRET_RUNTIME_ERROR;                                        \
         }                                                                          \
         frame = &vm->frames[vm->frame_count - 1];                                  \
@@ -5574,8 +6546,7 @@ LBL_CALLG: {
         LOAD_FRAME();                                                              \
         DISPATCH();                                                                \
     }                                                                              \
-    vm_runtime_error(vm, "Cannot call value of type %s. Only functions and structs are callable.", \
-                     value_type_name(callee));                                     \
+    call_type_error(vm, callee);                                                   \
     return INTERPRET_RUNTIME_ERROR;                                                \
 } while(0)
 
@@ -5628,7 +6599,7 @@ LBL_MCALL: {
     }                                                                                  \
     if (IS_NULL(callee)) {                                                             \
         SAVE_FRAME();                                                                  \
-        vm_runtime_error(vm, "Method '%s' not found.", name->chars);                   \
+        method_missing_error(vm, self, name);                                          \
         return INTERPRET_RUNTIME_ERROR;                                                \
     }                                                                                  \
     if (!IS_INSTANCE(self) && !IS_NATIVE_HANDLE(self)) {                               \
@@ -5851,7 +6822,7 @@ label: {                                                                       \
         length = AS_DICT(value)->count;                                        \
     } else {                                                                   \
         SAVE_FRAME();                                                          \
-        vm_runtime_error(vm, "len expected a string, array, or dict.");        \
+        len_type_error(vm, value);                                             \
         return INTERPRET_RUNTIME_ERROR;                                        \
     }                                                                          \
     Value lhs = R(target);                                                     \
@@ -6079,13 +7050,12 @@ LBL_CALL: {
 
         if (__builtin_expect(fn->arity != arg_count, 0)) {
             SAVE_FRAME();
-            vm_runtime_error(vm, "Expected %d argument%s but got %d.",
-                             fn->arity, fn->arity == 1 ? "" : "s", arg_count);
+            call_arity_error(vm, fn, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
         if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {
             SAVE_FRAME();
-            vm_runtime_error(vm, "Stack overflow.");
+            stack_overflow_error(vm);
             return INTERPRET_RUNTIME_ERROR;
         }
 
@@ -6125,9 +7095,7 @@ LBL_CALL: {
     if (IS_NATIVE(callee)) {
         ObjNative *native = AS_NATIVE(callee);
         if (native->arity >= 0 && native->arity != arg_count) {
-            vm_runtime_error(vm, "Native %s expected %d argument%s but got %d.",
-                             native->name->chars, native->arity,
-                             native->arity == 1 ? "" : "s", arg_count);
+            native_arity_error(vm, native, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
         vm->native_return_count = 0;
@@ -6148,8 +7116,7 @@ LBL_CALL: {
     if (IS_FFI(callee)) {
         ObjFFI *ffi = AS_FFI(callee);
         if (ffi->arity != arg_count) {
-            vm_runtime_error(vm, "FFI %s expected %d argument%s but got %d.",
-                             ffi->name->chars, ffi->arity, ffi->arity == 1 ? "" : "s", arg_count);
+            ffi_arity_error(vm, ffi, arg_count);
             return INTERPRET_RUNTIME_ERROR;
         }
         double (*fn1)(double) = (double (*)(double))ffi->c_function;
@@ -6166,7 +7133,7 @@ LBL_CALL: {
             if (!ffi_read_number_arg(vm, ffi, 1, slots[base + 2], &v2)) return INTERPRET_RUNTIME_ERROR;
             result = NUMBER_VAL(fn2(v1, v2));
         } else {
-            vm_runtime_error(vm, "FFI %s: Unsupported arity %d", ffi->name->chars, ffi->arity);
+            vm_runtime_error(vm, "The C function %s takes %d parameters, but 1 or 2 are supported.", ffi->name->chars, ffi->arity);
             return INTERPRET_RUNTIME_ERROR;
         }
         frame = &vm->frames[vm->frame_count - 1];
@@ -6188,8 +7155,7 @@ LBL_CALL: {
         DISPATCH();
     }
 
-    vm_runtime_error(vm, "Cannot call value of type %s. Only functions and structs are callable.",
-                     value_type_name(callee));
+    call_type_error(vm, callee);
     return INTERPRET_RUNTIME_ERROR;
 }
 
@@ -6201,6 +7167,12 @@ LBL_RETURN: {
     Instruction inst = READ_INST();
     int first = GET_A(inst);
     int ret_count = GET_B(inst);
+    if (ret_count == 0) {
+        /* An implicit return: null in R[A], a register the compiler keeps
+           for it, so nothing else (no captured variable) lives there. */
+        R(first) = NULL_VAL;
+        ret_count = 1;
+    }
     RETURN_VALUES(first, ret_count);
 }
 
@@ -6285,6 +7257,9 @@ LBL_GETINDEX: {
         } else {
             R(GET_A(inst)) = NULL_VAL;
         }
+    } else if (IS_DICT(obj)) {
+        Value val;
+        R(GET_A(inst)) = dict_get_value(AS_DICT(obj), idx, &val) ? val : NULL_VAL;
     } else if (IS_STRING(obj) && IS_NUMERIC(idx)) {
         ObjString *str = AS_STRING(obj);
         int i;
@@ -6311,75 +7286,30 @@ LBL_GETINDEX_TRY: {
     Value obj = R(GET_B(inst));
     Value idx = R(GET_C(inst));
     Value result = NULL_VAL;
-    char message[256];
-    char *message_owned = NULL;
-    const char *kind = "LookupError";
-    const char *hint = NULL;
     bool ok = false;
 
     if (IS_ARRAY(obj)) {
-        if (IS_NUMERIC(idx)) {
-            int i;
-            ObjArray *arr = AS_ARRAY(obj);
-            if (!numeric_to_int(idx, &i)) {
-                kind = "IndexError";
-                snprintf(message, sizeof(message), "Array index is outside the supported range");
-                hint = "Use a finite index within the array length.";
-            } else if (i >= 0 && i < arr->count) {
-                result = arr->items[i];
-                ok = true;
-            } else {
-                kind = "IndexError";
-                snprintf(message, sizeof(message), "Index out of range: %d", i);
-                hint = "Check the array length before reading this index.";
-            }
-        } else {
-            kind = "TypeError";
-            snprintf(message, sizeof(message), "Array index must be a number");
+        int i;
+        if (IS_NUMERIC(idx) && numeric_to_int(idx, &i) && i >= 0 && i < AS_ARRAY(obj)->count) {
+            result = AS_ARRAY(obj)->items[i];
+            ok = true;
         }
     } else if (IS_DICT(obj)) {
         if (IS_STRING(idx)) {
-            ObjString *key = AS_STRING(idx);
-            if (dict_get_cached(vm, AS_DICT(obj), key, &result)) {
-                ok = true;
-            } else {
-                /* string_chars flattens a key built by concatenation. */
-                kind = "KeyError";
-                message_owned = mg_format("Key not found: %.*s", key->length,
-                                          string_chars(vm, key));
-                snprintf(message, sizeof(message), "Key not found");
-                hint = "Check dict.has(dict, key) or provide a default value.";
-            }
+            ok = dict_get_cached(vm, AS_DICT(obj), AS_STRING(idx), &result);
         } else {
-            kind = "TypeError";
-            snprintf(message, sizeof(message), "Dictionary key must be a string");
+            ok = dict_get_value(AS_DICT(obj), idx, &result);
         }
     } else if (IS_STRING(obj)) {
-        if (IS_NUMERIC(idx)) {
-            ObjString *str = AS_STRING(obj);
-            int i;
-            if (!numeric_to_int(idx, &i)) {
-                kind = "IndexError";
-                snprintf(message, sizeof(message), "String index is outside the supported range");
-                hint = "Use a finite index within the string length.";
-            } else if (i >= 0 && i < str->length) {
-                SAVE_FRAME();
-                char ch = string_char_at(str, i);
-                result = OBJ_VAL(copy_string(vm, &ch, 1));
-                LOAD_FRAME();
-                ok = true;
-            } else {
-                kind = "IndexError";
-                snprintf(message, sizeof(message), "Index out of range: %d", i);
-                hint = "Check the string length before reading this index.";
-            }
-        } else {
-            kind = "TypeError";
-            snprintf(message, sizeof(message), "String index must be a number");
+        ObjString *str = AS_STRING(obj);
+        int i;
+        if (IS_NUMERIC(idx) && numeric_to_int(idx, &i) && i >= 0 && i < str->length) {
+            SAVE_FRAME();
+            char ch = string_char_at(str, i);
+            result = OBJ_VAL(copy_string(vm, &ch, 1));
+            LOAD_FRAME();
+            ok = true;
         }
-    } else {
-        kind = "TypeError";
-        snprintf(message, sizeof(message), "Value is not indexable");
     }
 
     if (ok) {
@@ -6389,8 +7319,7 @@ LBL_GETINDEX_TRY: {
     }
 
     SAVE_FRAME();
-    Value err = make_error_value(vm, kind, message_owned ? message_owned : message, hint);
-    free(message_owned);
+    Value err = lookup_error_value(vm, obj, idx);
     LOAD_FRAME();
     R(dest) = NULL_VAL;
     R(dest + 1) = err;
@@ -6427,12 +7356,12 @@ LBL_SETINDEX: {
             }
         } else {
             SAVE_FRAME();
-            vm_runtime_error(vm, "Array index must be a number, got %s.", value_type_name(idx));
+            index_type_error(vm, idx);
             return INTERPRET_RUNTIME_ERROR;
         }
         if (!numeric_to_int(idx, &i) || i < 0) {
             SAVE_FRAME();
-            vm_runtime_error(vm, "Array index must be a non-negative integer in range.");
+            index_range_error(vm, idx);
             return INTERPRET_RUNTIME_ERROR;
         }
         if (vm->memory_limit != 0) {
@@ -6447,22 +7376,23 @@ LBL_SETINDEX: {
         arr->items[i] = val;
         gc_write_barrier(vm, (Obj *)arr, val);
     } else if (IS_DICT(obj)) {
-        if (__builtin_expect(!IS_STRING(idx), 0)) {
-            SAVE_FRAME();
-            vm_runtime_error(vm, "Dictionary key must be a string, got %s.",
-                             value_type_name(idx));
-            return INTERPRET_RUNTIME_ERROR;
-        }
         if (__builtin_expect(AS_DICT(obj)->read_only, 0)) {
             SAVE_FRAME();
-            enum_write_error(vm, AS_STRING(idx));
+            enum_write_error(vm, idx);
             return INTERPRET_RUNTIME_ERROR;
         }
-        dict_set(vm, AS_DICT(obj), AS_STRING(idx), val);
+        if (__builtin_expect(IS_STRING(idx), 1)) {
+            dict_set(vm, AS_DICT(obj), AS_STRING(idx), val);
+        } else if (dict_key_is_valid(idx)) {
+            dict_set_value(vm, AS_DICT(obj), idx, val);
+        } else {
+            SAVE_FRAME();
+            dict_key_error(vm, NULL, idx);
+            return INTERPRET_RUNTIME_ERROR;
+        }
     } else {
         SAVE_FRAME();
-        vm_runtime_error(vm, "Only arrays and dicts can be assigned by index, got %s.",
-                         value_type_name(obj));
+        index_set_type_error(vm, obj);
         return INTERPRET_RUNTIME_ERROR;
     }
     DISPATCH();
@@ -6598,7 +7528,7 @@ field_get_generic: {
         } else {
             R(dest) = NULL_VAL;
         }
-    } else if (IS_ERROR(obj)) {
+    } else if (IS_ERROR_OBJ(obj)) {
         ObjError *err = AS_ERROR(obj);
         if (name->length == 4 && memcmp(name->chars, "kind", 4) == 0) {
             R(dest) = err->kind ? OBJ_VAL(err->kind) : NULL_VAL;
@@ -6642,10 +7572,6 @@ LBL_GETFIELD_TRY: {
     Value obj = R(GET_B(inst));
     ObjString *name = AS_STRING(K(GET_C(inst)));
     Value result = NULL_VAL;
-    const char *kind = "LookupError";
-    const char *message = "Field not found";
-    const char *hint = NULL;
-    char *message_owned = NULL;
 
     if (__builtin_expect(IS_DICT(obj), 1)) {
         if (dict_get_mono_cached(AS_DICT(obj), name, &result)) {
@@ -6653,10 +7579,6 @@ LBL_GETFIELD_TRY: {
             R(dest + 1) = NULL_VAL;
             DISPATCH();
         }
-        kind = "KeyError";
-        message_owned = mg_format("Key not found: %.*s", name->length, name->chars);
-        message = message_owned ? message_owned : "Key not found";
-        hint = "Check dict.has(dict, key) or provide a default value.";
     } else if (IS_INSTANCE(obj)) {
         ObjInstance *inst_obj = AS_INSTANCE(obj);
         ObjStruct *klass = inst_obj->klass;
@@ -6678,31 +7600,16 @@ LBL_GETFIELD_TRY: {
             R(dest + 1) = NULL_VAL;
             DISPATCH();
         }
-        kind = "FieldError";
-        message_owned = mg_format("Field not found: %.*s", name->length, name->chars);
-        if (message_owned) message = message_owned;
-        hint = "Check the struct field name.";
     } else if (IS_NATIVE_HANDLE(obj)) {
         if (dict_get(AS_NATIVE_HANDLE(obj)->methods, name, &result)) {
             R(dest) = result;
             R(dest + 1) = NULL_VAL;
             DISPATCH();
         }
-        kind = "FieldError";
-        message_owned = mg_format("Native handle '%s' has no method '%.*s'",
-                                  AS_NATIVE_HANDLE(obj)->type_name->chars,
-                                  name->length, name->chars);
-        message = message_owned ? message_owned : "Native handle method not found";
-        hint = "Check the native handle method name registered by the host.";
-    } else {
-        kind = "TypeError";
-        message = "Value has no fields";
-        hint = "Use field access on structs, dicts, errors, or native handles.";
     }
 
     SAVE_FRAME();
-    Value err = make_error_value(vm, kind, message, hint);
-    free(message_owned);
+    Value err = field_lookup_error_value(vm, obj, name);
     LOAD_FRAME();
     R(dest) = NULL_VAL;
     R(dest + 1) = err;
@@ -6718,10 +7625,6 @@ LBL_GETFIELD_PROP: {
     Value obj = R(GET_B(inst));
     ObjString *name = AS_STRING(K(GET_C(inst)));
     Value result = NULL_VAL;
-    const char *kind = "LookupError";
-    const char *message = "Field not found";
-    const char *hint = NULL;
-    char *message_owned = NULL;
 
     if (__builtin_expect(IS_DICT(obj), 1)) {
         if (dict_get_mono_cached(AS_DICT(obj), name, &result)) {
@@ -6729,10 +7632,6 @@ LBL_GETFIELD_PROP: {
             SKIP_ERROR_TEST();
             DISPATCH();
         }
-        kind = "KeyError";
-        message_owned = mg_format("Key not found: %.*s", name->length, name->chars);
-        message = message_owned ? message_owned : "Key not found";
-        hint = "Check dict.has(dict, key) or provide a default value.";
     } else if (IS_INSTANCE(obj)) {
         ObjInstance *inst_obj = AS_INSTANCE(obj);
         ObjStruct *klass = inst_obj->klass;
@@ -6754,31 +7653,16 @@ LBL_GETFIELD_PROP: {
             SKIP_ERROR_TEST();
             DISPATCH();
         }
-        kind = "FieldError";
-        message_owned = mg_format("Field not found: %.*s", name->length, name->chars);
-        if (message_owned) message = message_owned;
-        hint = "Check the struct field name.";
     } else if (IS_NATIVE_HANDLE(obj)) {
         if (dict_get(AS_NATIVE_HANDLE(obj)->methods, name, &result)) {
             R(dest) = result;
             SKIP_ERROR_TEST();
             DISPATCH();
         }
-        kind = "FieldError";
-        message_owned = mg_format("Native handle '%s' has no method '%.*s'",
-                                  AS_NATIVE_HANDLE(obj)->type_name->chars,
-                                  name->length, name->chars);
-        message = message_owned ? message_owned : "Native handle method not found";
-        hint = "Check the native handle method name registered by the host.";
-    } else {
-        kind = "TypeError";
-        message = "Value has no fields";
-        hint = "Use field access on structs, dicts, errors, or native handles.";
     }
 
     SAVE_FRAME();
-    Value err = make_error_value(vm, kind, message, hint);
-    free(message_owned);
+    Value err = field_lookup_error_value(vm, obj, name);
     LOAD_FRAME();
     R(dest) = NULL_VAL;
     FAIL_TO_ERROR_TEST(err);
@@ -6887,7 +7771,7 @@ field_set_generic: {
             DISPATCH();
         }
         SAVE_FRAME();
-        vm_runtime_error(vm, "Struct '%s' has no field '%s'.", klass->name->chars, name->chars);
+        struct_field_error(vm, klass, name);
         return INTERPRET_RUNTIME_ERROR;
     } else if (IS_STRUCT(obj)) {
         /* Setting a method on a struct definition */
@@ -6901,14 +7785,13 @@ field_set_generic: {
     } else if (IS_DICT(obj)) {
         if (__builtin_expect(AS_DICT(obj)->read_only, 0)) {
             SAVE_FRAME();
-            enum_write_error(vm, name);
+            enum_write_error(vm, OBJ_VAL(name));
             return INTERPRET_RUNTIME_ERROR;
         }
         dict_set(vm, AS_DICT(obj), name, val);
     } else {
         SAVE_FRAME();
-        vm_runtime_error(vm, "Cannot set field '%s': only structs and dicts have fields, got %s.",
-                         name->chars, value_type_name(obj));
+        field_set_type_error(vm, obj, name);
         return INTERPRET_RUNTIME_ERROR;
     }
     DISPATCH();
@@ -6923,8 +7806,7 @@ LBL_ITER_PREP: {
     Value iterable = R(GET_B(inst));
     if (__builtin_expect(!IS_ARRAY(iterable) && !IS_DICT(iterable), 0)) {
         SAVE_FRAME();
-        vm_runtime_error(vm, "A for loop expected an array or a dict, got %s.",
-                         value_type_name(iterable));
+        iterate_type_error(vm, iterable);
         return INTERPRET_RUNTIME_ERROR;
     }
     /* R[A] is the position in the iterable, which is in R[A - 1]. */
@@ -6969,13 +7851,13 @@ LBL_ITER_NEXT: {
     } else if (IS_DICT(iterable)) {
         ObjDict *dict = AS_DICT(iterable);
         while (idx < dict->entry_count &&
-               (dict->entries[idx].key == NULL || dict->entries[idx].key == TOMBSTONE_KEY)) {
+               dict->entries[idx].key == DICT_DELETED_KEY) {
             idx++;
         }
         if (idx >= dict->entry_count) {
             DISPATCH();
         }
-        R(var_reg) = OBJ_VAL(dict->entries[idx].key);
+        R(var_reg) = dict->entries[idx].key;
         R(var_reg + 1) = dict->entries[idx].value;
         R(iter_reg) = NUMBER_VAL(idx + 1);
     } else {
@@ -7386,6 +8268,46 @@ void vm_clear_module_paths(VM *vm) {
     vm->module_path_count = 0;
 }
 
+void vm_set_module_resolver(VM *vm, MgModuleResolver resolver, void *userdata) {
+    if (!vm) return;
+    vm->module_resolver = resolver;
+    vm->module_resolver_userdata = resolver ? userdata : NULL;
+}
+
+bool vm_provide_module(VM *vm, const char *canonical_name, const char *source,
+                       size_t length) {
+    if (!vm || !canonical_name || (!source && length > 0)) return false;
+    char *name = mg_format("%s", canonical_name);
+    char *text = malloc(length + 1);
+    if (!name || !text) {
+        free(name);
+        free(text);
+        return false;
+    }
+    if (length > 0) memcpy(text, source, length);
+    text[length] = '\0';
+    free(vm->provided_module_name);
+    free(vm->provided_module_source);
+    vm->provided_module_name = name;
+    vm->provided_module_source = text;
+    return true;
+}
+
+bool vm_forget_module(VM *vm, const char *canonical_name) {
+    if (!vm) return false;
+    Value cache = NULL_VAL;
+    if (!vm_get_global_value(vm, "@modules", &cache) || !IS_DICT(cache)) return false;
+    ObjDict *modules = AS_DICT(cache);
+    if (!canonical_name) {
+        bool had_modules = modules->count > 0;
+        ObjDict *empty = new_dict(vm);
+        vm_set_global_value(vm, "@modules", OBJ_VAL(empty));
+        return had_modules;
+    }
+    ObjString *key = copy_string(vm, canonical_name, (int)strlen(canonical_name));
+    return dict_delete(modules, key);
+}
+
 static bool is_absolute_path(const char *path) {
     if (path[0] == '/' || path[0] == '\\') return true;
 #ifdef _WIN32
@@ -7465,32 +8387,71 @@ bool vm_resolve_module_path(VM *vm, const char *importer, const char *path,
     return try_module_candidate("", 0, path, try_mg_extension, out, out_size);
 }
 
+/* Keeps the errors of a failed compile for vm_compile_error, makes the first
+   one the last error, and prints them all unless the VM keeps errors quiet. */
+static MG_NOINLINE void report_compile_errors(VM *vm, MgDiagnostic *errors, int count) {
+    for (int i = 0; i < count; i++) {
+        /* Paths print with '/' everywhere, as in runtime errors. */
+        char *file = errors[i].file ? normalized_path_dup(errors[i].file) : NULL;
+        if (file) {
+            free(errors[i].file);
+            errors[i].file = file;
+        }
+        char *related = errors[i].related_file ? normalized_path_dup(errors[i].related_file)
+                                               : NULL;
+        if (related) {
+            free(errors[i].related_file);
+            errors[i].related_file = related;
+        }
+    }
+    mg_diag_free(vm->compile_errors, vm->compile_error_count);
+    vm->compile_errors = errors;
+    vm->compile_error_count = count;
+
+    const MgDiagnostic *first = &errors[0];
+    set_error_text(&vm->last_error_message, mg_format("%s", first->message ? first->message : ""),
+                   error_text_out_of_memory);
+    snprintf(vm->last_error_kind, sizeof(vm->last_error_kind), "CompileError");
+    clear_error_place(vm);
+    vm->last_error_line = first->line;
+    vm->last_error_column = first->column;
+    vm->last_error_length = first->length;
+    if (first->file) set_error_text(&vm->last_error_file, mg_format("%s", first->file), no_error_text);
+    if (first->hint) set_error_text(&vm->last_error_hint, mg_format("%s", first->hint), no_error_text);
+
+    if (vm->suppress_error_output) return;
+    fflush(stdout);
+    for (int i = 0; i < count; i++) {
+        if (i > 0) fputc('\n', stderr);
+        mg_diag_print(stderr, &errors[i], "error", vm->color_errors);
+    }
+}
+
 ObjFunction *vm_compile_named(VM *vm, const char *source, const char *name) {
     if (!vm || !source) return NULL;
     /* Top-level code always has a name (as with vm_compile), so traces can
        tell it from an anonymous function, which has none. */
     if (!name || !name[0]) name = "<script>";
     vm_clear_error(vm);
-    /* Parse */
+    MgDiagSource frame;
+    mg_diag_begin(&frame, source, name);
+    ObjFunction *function = NULL;
     bool had_error = false;
     ASTNode *ast = parse(source, &had_error);
-    if (had_error) {
-        ast_free(ast);
-        return NULL;
+    if (!had_error && mg_typecheck_ast(ast, false)) {
+        optimize_ast(ast);
+        function = compile_named(vm, ast, name, (int)strlen(name));
     }
-
-    if (!mg_typecheck_ast(ast, false)) {
-        ast_free(ast);
-        return NULL;
-    }
-
-    /* Optimize (constant folding) */
-    optimize_ast(ast);
-
-    /* Compile */
-    const char *source_name = name ? name : "<script>";
-    ObjFunction *function = compile_named(vm, ast, source_name, (int)strlen(source_name));
     ast_free(ast);
+    mg_diag_end(&frame);
+    if (!frame.outer) {
+        int count = 0;
+        MgDiagnostic *errors = mg_diag_take(&count);
+        if (count > 0) {
+            function = NULL;
+            report_compile_errors(vm, errors, count);
+        }
+    }
     if (vm->memory_limit_reported) return NULL;
     return function;
 }
@@ -7555,6 +8516,248 @@ InterpretResult vm_run_function(VM *vm, ObjFunction *function) {
     vm->stack_size = 0;
     vm->stack_top = 0;
     vm->frame_count = 0;
+    return result;
+}
+
+/* After a host call or resume between runs, the closures queued with
+   task.run run, as they do after a script. A failure drops the rest. */
+static InterpretResult run_queued_tasks(VM *vm) {
+    InterpretResult result = INTERPRET_OK;
+    while (result == INTERPRET_OK && vm->task_queue.count > 0) {
+        ObjClosure *task = vm->task_queue.items[0];
+        memmove(vm->task_queue.items, vm->task_queue.items + 1,
+                sizeof(ObjClosure *) * (vm->task_queue.count - 1));
+        vm->task_queue.count--;
+        result = vm_run_closure(vm, task);
+        close_upvalues(vm, vm->stack);
+        clear_stack_range(vm, 0, vm->stack_top);
+        vm->stack_size = 0;
+        vm->stack_top = 0;
+        vm->frame_count = 0;
+    }
+    if (result != INTERPRET_OK) vm->task_queue.count = 0;
+    clear_upvalue_cache(vm);
+    vm->calling_native_userdata = NULL;
+    return result;
+}
+
+static void copy_call_results(const Value *values, int count, Value *results,
+                              int max_results, int *result_count) {
+    int written = count < max_results ? count : max_results;
+    for (int i = 0; i < written; i++) results[i] = values[i];
+    if (result_count) *result_count = count;
+}
+
+/* vm_call on a native function: no frame, just the call. */
+static InterpretResult call_native_from_host(VM *vm, ObjNative *native, int argc,
+                                             Value *args, Value *results,
+                                             int max_results, int *result_count) {
+    if (native->arity >= 0 && native->arity != argc) {
+        native_arity_error(vm, native, argc);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    /* The native's own multiple results and yield flag must not leak into a
+       native that is running vm_call. */
+    ObjCoroutine *coroutine = vm->current_coroutine;
+    int outer_return_count = vm->native_return_count;
+    Value outer_returns[256];
+    if (outer_return_count > 0) {
+        memcpy(outer_returns, vm->native_return_values, sizeof(Value) * (size_t)outer_return_count);
+    }
+    vm->current_coroutine = NULL;
+    vm->native_return_count = 0;
+    void *previous_userdata = vm->calling_native_userdata;
+    vm->calling_native_userdata = native->userdata;
+    Value result = invoke_native_with_stable_args(vm, native, argc, args);
+    vm->calling_native_userdata = previous_userdata;
+
+    InterpretResult status = INTERPRET_OK;
+    if (vm->last_error_message[0] != '\0') {
+        status = INTERPRET_RUNTIME_ERROR;
+    } else if (vm->native_return_count > 0) {
+        copy_call_results(vm->native_return_values, vm->native_return_count,
+                          results, max_results, result_count);
+    } else if (IS_ERROR_OBJ(result)) {
+        Value failed[2] = {NULL_VAL, result};
+        copy_call_results(failed, 2, results, max_results, result_count);
+    } else {
+        copy_call_results(&result, 1, results, max_results, result_count);
+    }
+
+    vm->current_coroutine = coroutine;
+    vm->yield_requested = false;
+    vm->native_return_count = outer_return_count;
+    if (outer_return_count > 0) {
+        memcpy(vm->native_return_values, outer_returns, sizeof(Value) * (size_t)outer_return_count);
+    }
+    return status;
+}
+
+InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
+                        Value *results, int max_results, int *result_count) {
+    if (result_count) *result_count = 0;
+    if (!vm || argc < 0 || argc >= MAX_REGISTERS || (argc > 0 && !args) ||
+        max_results < 0 || (max_results > 0 && !results)) {
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    bool nested = vm->frame_count > 0;
+    if (!nested) vm_clear_error(vm);
+
+    /* The arguments may live in memory the call moves or frees, such as the
+       stack of the native that is calling. */
+    Value arg_copy[MAX_REGISTERS];
+    if (argc > 0) memcpy(arg_copy, args, sizeof(Value) * (size_t)argc);
+
+    if (IS_NATIVE(callable)) {
+        return call_native_from_host(vm, AS_NATIVE(callable), argc, arg_copy,
+                                     results, max_results, result_count);
+    }
+    if (!IS_CLOSURE(callable)) {
+        char what[128];
+        describe_value(vm, callable, what, sizeof(what));
+        vm_runtime_error(vm, "vm_call() needs a function, but got %s.", what);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    ObjClosure *closure = AS_CLOSURE(callable);
+    ObjFunction *function = closure->function;
+    if (function->arity != argc) {
+        call_arity_error(vm, function, argc);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    if (nested && vm->host_call_depth >= MG_MAX_HOST_CALL_DEPTH) {
+        vm_runtime_error(vm, "More than %d host calls are nested.", MG_MAX_HOST_CALL_DEPTH);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    int reg_need = function->reg_count > 0 ? function->reg_count : MAX_REGISTERS;
+    if (reg_need < argc + 1) reg_need = argc + 1;
+
+    /* Inside a running script, the call gets its own stack and frames, as a
+       coroutine does, and the script's are saved where the GC can see them.
+       Between runs the VM's own stack is free. */
+    SavedVMContext caller;
+    if (nested) {
+        save_vm_context(vm, &caller);
+        vm->saved_contexts = &caller;
+        int capacity = reg_need < STACK_INIT_SIZE ? STACK_INIT_SIZE : reg_need;
+        Value *stack = malloc(sizeof(Value) * (size_t)capacity);
+        if (!stack) {
+            vm->saved_contexts = caller.next;
+            vm_runtime_error(vm, "Out of memory starting a host call.");
+            return INTERPRET_RUNTIME_ERROR;
+        }
+        vm->stack = stack;
+        vm->stack_capacity = capacity;
+        vm->open_upvalues = NULL;
+        vm->current_coroutine = NULL;
+        vm->yield_requested = false;
+        vm->native_return_count = 0;
+        clear_upvalue_cache(vm);
+        vm->host_call_depth++;
+    } else {
+        ensure_stack(vm, reg_need);
+    }
+
+    vm->stack[0] = OBJ_VAL(closure);
+    for (int i = 0; i < argc; i++) vm->stack[1 + i] = arg_copy[i];
+    for (int i = argc + 1; i < reg_need; i++) vm->stack[i] = NULL_VAL;
+    vm->stack_size = reg_need;
+    vm->stack_top = reg_need;
+    CallFrame *frame = &vm->frames[0];
+    frame->closure = closure;
+    frame->ip = function->chunk.code;
+    frame->slots = vm->stack;
+    frame->call_dest = 0;
+    frame->expected_returns = 1;
+    frame->caller_stack_top = 0;
+    vm->frame_count = 1;
+    vm->yield_count = 0;
+
+    bool previous_collect = vm->collect_returns;
+    vm->collect_returns = true;
+    InterpretResult result = vm_execute(vm);
+    vm->collect_returns = previous_collect;
+
+    /* yield_values holds the results; keep a rooted copy while queued tasks
+       run and the context is restored. */
+    Value produced[256];
+    int produced_count = result == INTERPRET_OK ? vm->yield_count : 0;
+    if (produced_count > 0) {
+        memcpy(produced, vm->yield_values, sizeof(Value) * (size_t)produced_count);
+    }
+    NativeArgRoot produced_root = {produced, produced_count, vm->native_arg_roots};
+    vm->native_arg_roots = &produced_root;
+
+    close_upvalues(vm, vm->stack);
+    clear_stack_range(vm, 0, vm->stack_top);
+    vm->stack_size = 0;
+    vm->stack_top = 0;
+    vm->frame_count = 0;
+    vm->yield_count = 0;
+    vm->yield_requested = false;
+    vm->native_return_count = 0;
+
+    if (nested) {
+        free(vm->stack);
+        vm->host_call_depth--;
+        vm->saved_contexts = caller.next;
+        restore_vm_context(vm, &caller);
+    } else if (result == INTERPRET_OK) {
+        result = run_queued_tasks(vm);
+    } else {
+        vm->task_queue.count = 0;
+    }
+
+    vm->native_arg_roots = produced_root.previous;
+    if (result == INTERPRET_OK) {
+        copy_call_results(produced, produced_count, results, max_results, result_count);
+    }
+    return result;
+}
+
+InterpretResult vm_resume(VM *vm, Value coroutine, Value *results, int max_results,
+                          int *result_count) {
+    if (result_count) *result_count = 0;
+    if (!vm || max_results < 0 || (max_results > 0 && !results)) {
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    bool nested = vm->frame_count > 0;
+    if (!nested) vm_clear_error(vm);
+    if (!IS_COROUTINE(coroutine)) {
+        char what[128];
+        describe_value(vm, coroutine, what, sizeof(what));
+        vm_record_error(vm, "TypeError", "vm_resume() needs a coroutine, but got %s.", what);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    ObjCoroutine *co = AS_COROUTINE(coroutine);
+    if (co->state == COROUTINE_DEAD || co->state == COROUTINE_RUNNING) {
+        vm_record_error(vm, "StateError", co->state == COROUTINE_DEAD
+                                              ? "This coroutine has finished."
+                                              : "This coroutine is already running.");
+        return INTERPRET_RUNTIME_ERROR;
+    }
+
+    Value produced[256];
+    int produced_count = 0;
+    char *error = NULL;
+    InterpretResult result = run_coroutine(vm, co, false, produced, &produced_count, &error);
+    free(error);
+    if (result == INTERPRET_RUNTIME_ERROR) produced_count = 0;
+
+    NativeArgRoot produced_root = {produced, produced_count, vm->native_arg_roots};
+    vm->native_arg_roots = &produced_root;
+    if (!nested) {
+        if (result == INTERPRET_RUNTIME_ERROR) {
+            vm->task_queue.count = 0;
+        } else {
+            InterpretResult tasks = run_queued_tasks(vm);
+            if (tasks != INTERPRET_OK) result = tasks;
+        }
+    }
+    vm->native_arg_roots = produced_root.previous;
+
+    if (result == INTERPRET_OK || result == INTERPRET_YIELD) {
+        copy_call_results(produced, produced_count, results, max_results, result_count);
+    }
     return result;
 }
 

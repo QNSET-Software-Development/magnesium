@@ -1,0 +1,9 @@
+error: This 'for' loop has no 'end'.
+ --> tests/test_error_unclosed_block.mg:4:5
+  |
+4 |     for item in items
+  |     ^^^ never closed
+ ...
+7 | end
+  | --- this 'end' is indented like the outer block
+  = hint: Add 'end' after the last line of the 'for' loop.

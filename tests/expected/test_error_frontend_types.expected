@@ -1,4 +1,46 @@
-[line 7] Error: Type error: Unknown field 'missing' on Box.
-[line 9] Error: Type error: Expected function for initializer, got function.
-[line 18] Error: Type error: Expected data shape for initializer, got dict.
-[line 21] Error: Type error: Unknown field 'missing' on data shape.
+error: Box has no field 'missing'.
+ --> tests/test_error_frontend_types.mg:7:21
+  |
+7 | let bad_box = Box { missing = 1 }
+  |                     ^^^^^^^ not a field of Box
+  = hint: Its only field is value.
+
+error: This value is fn(string): string, but the variable is declared as fn(number): number.
+ --> tests/test_error_frontend_types.mg:9:40
+  |
+9 | let bad_callback: fn(number): number = fn(value: string): string
+  |                                        ^^ this is fn(string): string
+
+error: This value is &<string, string>, but the variable is declared as a Named.
+  --> tests/test_error_frontend_types.mg:18:24
+   |
+18 | let bad_shape: Named = generic
+   |                        ^^^^^^^ this is &<string, string>
+
+error: Named has no field 'missing'.
+  --> tests/test_error_frontend_types.mg:21:22
+   |
+21 | let missing = shaped.missing
+   |                      ^^^^^^^ not a field of Named
+   = hint: Its only field is name.
+
+error: Named has no field 'missing'.
+  --> tests/test_error_frontend_types.mg:22:25
+   |
+22 | let missing_key = shaped["missing"]
+   |                         ^^^^^^^^^^^ not a field of Named
+   = hint: Its only field is name.
+
+error: Named has no field 'missing'.
+  --> tests/test_error_frontend_types.mg:23:7
+   |
+23 | shaped["missing"] = 1
+   |       ^^^^^^^^^^^ not a field of Named
+   = hint: Its only field is name.
+
+error: &<name: string> has no field 'missing'.
+  --> tests/test_error_frontend_types.mg:25:31
+   |
+25 | let missing_unnamed = unnamed.missing
+   |                               ^^^^^^^ not declared
+   = hint: Its only field is name.

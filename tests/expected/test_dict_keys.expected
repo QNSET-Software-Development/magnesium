@@ -1,0 +1,24 @@
+&< 1 = "one", 2 = "two", true = "yes", -3 = "minus", name = "n" >
+lookups:	one	one	yes	minus	n	null
+zero and minus zero:	zero	zero
+other numbers:	half	large	two
+arrays by identity:	array a	null
+structs by identity:	point	null
+number	1
+number	2
+bool	true
+number	-3
+string	name
+number	0
+number	1.5
+number	4294967296
+array	[1]
+instance	Point { x = 1 }
+number keys in a loop:	30
+has:	true	false	false
+get:	default	null	null
+delete:	true	false	9
+clone:	yes	array a
+missing:	null	KeyError	The dict has no key 99.
+require:	five
+1 and "1":	string one	number one	2

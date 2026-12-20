@@ -1,0 +1,30 @@
+error: Use 'fn', not 'function'.
+ --> tests/test_error_other_language_words.mg:3:1
+  |
+3 | function add(a, b)
+  | ^^^^^^^^
+
+error: Use 'fn', not 'function'.
+ --> tests/test_error_other_language_words.mg:6:14
+  |
+6 | let double = function(x)
+  |              ^^^^^^^^
+
+error: Use 'fn', not 'function'.
+ --> tests/test_error_other_language_words.mg:9:16
+  |
+9 | let list = [1, function(x) return x end]
+  |                ^^^^^^^^
+
+error: Use 'elseif', not 'elif'.
+  --> tests/test_error_other_language_words.mg:13:1
+   |
+13 | elif n == 2 then
+   | ^^^^
+
+error: Expected a variable name after 'let'.
+  --> tests/test_error_other_language_words.mg:18:5
+   |
+18 | let = 3
+   |     ^ found '='
+   = hint: To compare two values, use '=='.

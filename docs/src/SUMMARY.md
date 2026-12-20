@@ -24,6 +24,7 @@
   - [Standard Library](./reference/standard-library.md)
     - [Global Functions](./reference/std/global-functions.md)
     - [math](./reference/std/math.md)
+    - [bit](./reference/std/bit.md)
     - [string](./reference/std/string.md)
     - [array](./reference/std/array.md)
     - [dict](./reference/std/dict.md)

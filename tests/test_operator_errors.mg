@@ -1,7 +1,7 @@
 // An operator type error reads the same however the compiler built the
 // expression: x / 2 runs as a multiply, a > b as b < a, 1 + x as x + 1,
 // and some pairs of operations run as one instruction. The message names
-// the kind of operation and the wrong types, not the operator.
+// the kind of operation and the values of the wrong types, not the operator.
 
 fn message(f)
     let co = coroutine.create(f)

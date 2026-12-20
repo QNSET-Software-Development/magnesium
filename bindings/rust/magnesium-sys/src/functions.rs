@@ -46,10 +46,16 @@ extern "C" {
     pub fn vm_last_error_line(vm: *mut VM) -> c_int;
     pub fn vm_last_error_file(vm: *mut VM) -> *const c_char;
     pub fn vm_last_error_function(vm: *mut VM) -> *const c_char;
+    pub fn vm_last_error_column(vm: *mut VM) -> c_int;
+    pub fn vm_last_error_hint(vm: *mut VM) -> *const c_char;
+    pub fn vm_compile_error_count(vm: *mut VM) -> c_int;
+    pub fn vm_compile_error(vm: *mut VM, index: c_int, out: *mut MgCompileError) -> bool;
     pub fn vm_clear_error(vm: *mut VM);
     pub fn vm_frame_count(vm: *mut VM) -> c_int;
     pub fn vm_stack_top(vm: *mut VM) -> c_int;
     pub fn vm_bytes_allocated(vm: *mut VM) -> size_t;
+    pub fn vm_peak_bytes_allocated(vm: *mut VM) -> size_t;
+    pub fn vm_reset_peak_bytes_allocated(vm: *mut VM);
     pub fn vm_last_error_value(vm: *mut VM, out: *mut Value) -> bool;
     pub fn vm_interpret(vm: *mut VM, source: *const c_char) -> InterpretResult;
     pub fn vm_interpret_named(
@@ -58,6 +64,28 @@ extern "C" {
         name: *const c_char,
     ) -> InterpretResult;
     pub fn vm_run_function(vm: *mut VM, function: *mut ObjFunction) -> InterpretResult;
+    pub fn vm_call(
+        vm: *mut VM,
+        callable: Value,
+        argc: c_int,
+        args: *const Value,
+        results: *mut Value,
+        max_results: c_int,
+        result_count: *mut c_int,
+    ) -> InterpretResult;
+    pub fn vm_resume(
+        vm: *mut VM,
+        coroutine: Value,
+        results: *mut Value,
+        max_results: c_int,
+        result_count: *mut c_int,
+    ) -> InterpretResult;
+    pub fn vm_set_hook(vm: *mut VM, hook: MgHook, interval: u32, userdata: *mut c_void);
+    pub fn vm_ticks(vm: *mut VM) -> u64;
+    pub fn vm_raise_error(vm: *mut VM, kind: *const c_char, message: *const c_char);
+    pub fn mg_version() -> *const c_char;
+    pub fn mg_version_number() -> c_int;
+    pub fn mg_bytecode_format() -> u32;
     pub fn vm_compile(vm: *mut VM, source: *const c_char) -> *mut ObjFunction;
     pub fn vm_compile_named(
         vm: *mut VM,
@@ -66,8 +94,21 @@ extern "C" {
     ) -> *mut ObjFunction;
     pub fn vm_save_bytecode(vm: *mut VM, function: *mut ObjFunction, path: *const c_char) -> bool;
     pub fn vm_load_bytecode(vm: *mut VM, path: *const c_char) -> *mut ObjFunction;
+    pub fn vm_load_bytecode_from_memory(
+        vm: *mut VM,
+        data: *const c_void,
+        size: size_t,
+    ) -> *mut ObjFunction;
     pub fn vm_add_module_path(vm: *mut VM, directory: *const c_char) -> bool;
     pub fn vm_clear_module_paths(vm: *mut VM);
+    pub fn vm_set_module_resolver(vm: *mut VM, resolver: MgModuleResolver, userdata: *mut c_void);
+    pub fn vm_provide_module(
+        vm: *mut VM,
+        canonical_name: *const c_char,
+        source: *const c_char,
+        length: size_t,
+    ) -> bool;
+    pub fn vm_forget_module(vm: *mut VM, canonical_name: *const c_char) -> bool;
     pub fn vm_set_deadline(vm: *mut VM, ms_from_now: u32);
     pub fn vm_clear_deadline(vm: *mut VM);
     pub fn vm_set_sandbox(vm: *mut VM, enabled: bool);
@@ -160,6 +201,10 @@ extern "C" {
     pub fn dict_get(dict: *mut ObjDict, key: *mut ObjString, value: *mut Value) -> bool;
     pub fn dict_set(vm: *mut VM, dict: *mut ObjDict, key: *mut ObjString, value: Value) -> bool;
     pub fn dict_delete(dict: *mut ObjDict, key: *mut ObjString) -> bool;
+    pub fn dict_key_is_valid(key: Value) -> bool;
+    pub fn dict_get_value(dict: *mut ObjDict, key: Value, value: *mut Value) -> bool;
+    pub fn dict_set_value(vm: *mut VM, dict: *mut ObjDict, key: Value, value: Value) -> bool;
+    pub fn dict_delete_value(dict: *mut ObjDict, key: Value) -> bool;
     pub fn dict_adjust_capacity(vm: *mut VM, dict: *mut ObjDict, capacity: c_int);
 
     // Table API

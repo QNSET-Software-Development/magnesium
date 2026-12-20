@@ -1,0 +1,9 @@
+if block:	5	99
+range variable:	[0, 1, 2]
+range body local:	[0, 10, 20]
+for-in variable:	["a", "b", "c"]
+for-in pair:	["x=1", "y=2", "z=3"]
+while body local:	[0, 1, 2]
+updated before the end:	[1, 1, 1]
+continue and break:	[0, 2, 4]
+adders:	11	12	13

@@ -8,9 +8,9 @@
 #include <string.h>
 #include "magnesium.h"
 
-/* First field of a .mgc file: 'M' 'G' and bytecode format 1.16. Like every
-   field it is stored little-endian, so a file starts 10 01 47 4D. */
-#define MGC_MAGIC 0x4D470110
+/* First field of a .mgc file: 'M' 'G' and bytecode format 1.17. Like every
+   field it is stored little-endian, so a file starts 11 01 47 4D. */
+#define MGC_MAGIC 0x4D470111
 
 #define BYTECODE_MAX_FUNCTION_DEPTH 64u
 #define BYTECODE_MAX_FUNCTIONS 65536u
@@ -55,6 +55,29 @@ static bool write_items(FILE *f, const void *data, size_t size, size_t count) {
     return count == 0 || fwrite(data, size, count, f) == count;
 }
 
+/* Where a .mgc file is read from: an open file, or bytes in memory. Both go
+   through the same reader, limits and verifier. */
+typedef struct {
+    FILE *file;
+    const uint8_t *data;
+    size_t size;
+    size_t pos;
+} ByteReader;
+
+static bool reader_read(ByteReader *r, void *out, size_t length) {
+    if (length == 0) return true;
+    if (r->file) return fread(out, 1, length, r->file) == length;
+    if (length > r->size - r->pos) return false;
+    memcpy(out, r->data + r->pos, length);
+    r->pos += length;
+    return true;
+}
+
+static bool reader_at_end(ByteReader *r) {
+    if (r->file) return fgetc(r->file) == EOF && !ferror(r->file);
+    return r->pos == r->size;
+}
+
 /* Every multi-byte field in a .mgc file is little-endian, whatever the byte
    order of the host that wrote or reads it. */
 static bool write_u32(FILE *f, uint32_t value) {
@@ -71,31 +94,31 @@ static bool write_u64(FILE *f, uint64_t value) {
     return write_u32(f, (uint32_t)value) && write_u32(f, (uint32_t)(value >> 32));
 }
 
-static bool read_u32(FILE *f, uint32_t *out) {
+static bool read_u32(ByteReader *r, uint32_t *out) {
     uint8_t bytes[4];
-    if (fread(bytes, 1, 4, f) != 4) return false;
+    if (!reader_read(r, bytes, 4)) return false;
     *out = (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
            (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
     return true;
 }
 
-static bool read_i32(FILE *f, int32_t *out) {
+static bool read_i32(ByteReader *r, int32_t *out) {
     uint32_t value;
-    if (!read_u32(f, &value)) return false;
+    if (!read_u32(r, &value)) return false;
     *out = (int32_t)value;
     return true;
 }
 
-static bool read_int(FILE *f, int *out) {
+static bool read_int(ByteReader *r, int *out) {
     int32_t value;
-    if (!read_i32(f, &value)) return false;
+    if (!read_i32(r, &value)) return false;
     *out = value;
     return true;
 }
 
-static bool read_u64(FILE *f, uint64_t *out) {
+static bool read_u64(ByteReader *r, uint64_t *out) {
     uint32_t low, high;
-    if (!read_u32(f, &low) || !read_u32(f, &high)) return false;
+    if (!read_u32(r, &low) || !read_u32(r, &high)) return false;
     *out = (uint64_t)high << 32 | low;
     return true;
 }
@@ -114,10 +137,10 @@ static bool write_string(FILE *f, ObjString *string) {
     return true;
 }
 
-static bool read_string(VM *vm, FILE *f, bool allow_null,
+static bool read_string(VM *vm, ByteReader *r, bool allow_null,
                         BytecodeReadContext *context, ObjString **out) {
     int32_t length;
-    if (!read_i32(f, &length)) return false;
+    if (!read_i32(r, &length)) return false;
     if (length == -1) {
         if (!allow_null) return false;
         *out = NULL;
@@ -131,7 +154,7 @@ static bool read_string(VM *vm, FILE *f, bool allow_null,
 
     char *chars = malloc((size_t)length + 1);
     if (!chars) return false;
-    if (fread(chars, sizeof(char), (size_t)length, f) != (size_t)length) {
+    if (!reader_read(r, chars, (size_t)length)) {
         free(chars);
         return false;
     }
@@ -141,7 +164,7 @@ static bool read_string(VM *vm, FILE *f, bool allow_null,
 }
 
 static bool write_value(VM *vm, FILE *f, Value value);
-static bool read_value(VM *vm, FILE *f, BytecodeReadContext *context,
+static bool read_value(VM *vm, ByteReader *r, BytecodeReadContext *context,
                        Value *out);
 
 static bool write_function(VM *vm, FILE *f, ObjFunction *function) {
@@ -161,6 +184,9 @@ static bool write_function(VM *vm, FILE *f, ObjFunction *function) {
     for (int i = 0; i < chunk->count; i++) {
         if (!write_i32(f, chunk->lines[i])) return false;
     }
+    for (int i = 0; i < chunk->count; i++) {
+        if (!write_i32(f, chunk->columns ? chunk->columns[i] : 0)) return false;
+    }
     if (!write_i32(f, chunk->const_count)) return false;
 
     for (int i = 0; i < chunk->const_count; i++) {
@@ -169,7 +195,7 @@ static bool write_function(VM *vm, FILE *f, ObjFunction *function) {
     return true;
 }
 
-static ObjFunction *read_function(VM *vm, FILE *f,
+static ObjFunction *read_function(VM *vm, ByteReader *r,
                                   BytecodeReadContext *context) {
     if (context->depth >= BYTECODE_MAX_FUNCTION_DEPTH ||
         context->function_count >= BYTECODE_MAX_FUNCTIONS) {
@@ -182,9 +208,9 @@ static ObjFunction *read_function(VM *vm, FILE *f,
     vm_push(vm, OBJ_VAL(function));
     bool ok = false;
 
-    if (!read_int(f, &function->arity) ||
-        !read_int(f, &function->upvalue_count) ||
-        !read_int(f, &function->reg_count)) {
+    if (!read_int(r, &function->arity) ||
+        !read_int(r, &function->upvalue_count) ||
+        !read_int(r, &function->reg_count)) {
         goto done;
     }
     if (function->arity < 0 || function->arity > 256 ||
@@ -192,17 +218,17 @@ static ObjFunction *read_function(VM *vm, FILE *f,
         function->reg_count < 0 || function->reg_count > 256) {
         goto done;
     }
-    if (!read_string(vm, f, true, context, &function->name)) goto done;
+    if (!read_string(vm, r, true, context, &function->name)) goto done;
     if (function->name) {
         gc_write_barrier(vm, (Obj *)function, OBJ_VAL(function->name));
     }
-    if (!read_string(vm, f, true, context, &function->source_name)) goto done;
+    if (!read_string(vm, r, true, context, &function->source_name)) goto done;
     if (function->source_name) {
         gc_write_barrier(vm, (Obj *)function, OBJ_VAL(function->source_name));
     }
 
     Chunk *chunk = &function->chunk;
-    if (!read_int(f, &chunk->count)) goto done;
+    if (!read_int(r, &chunk->count)) goto done;
     if (chunk->count < 0 ||
         chunk->count > BYTECODE_MAX_FUNCTION_INSTRUCTIONS ||
         !add_to_budget(&context->instruction_count,
@@ -215,7 +241,7 @@ static ObjFunction *read_function(VM *vm, FILE *f,
         chunk->code = malloc(sizeof(Instruction) * (size_t)chunk->count);
         if (!chunk->code) goto done;
         for (int i = 0; i < chunk->count; i++) {
-            if (!read_u32(f, &chunk->code[i])) goto done;
+            if (!read_u32(r, &chunk->code[i])) goto done;
         }
     }
 
@@ -223,11 +249,18 @@ static ObjFunction *read_function(VM *vm, FILE *f,
         chunk->lines = malloc(sizeof(int) * (size_t)chunk->count);
         if (!chunk->lines) goto done;
         for (int i = 0; i < chunk->count; i++) {
-            if (!read_int(f, &chunk->lines[i])) goto done;
+            if (!read_int(r, &chunk->lines[i])) goto done;
+        }
+        /* Columns only point errors into the source; a negative one is
+           not something the compiler writes. */
+        chunk->columns = malloc(sizeof(int) * (size_t)chunk->count);
+        if (!chunk->columns) goto done;
+        for (int i = 0; i < chunk->count; i++) {
+            if (!read_int(r, &chunk->columns[i]) || chunk->columns[i] < 0) goto done;
         }
     }
 
-    if (!read_int(f, &chunk->const_count)) goto done;
+    if (!read_int(r, &chunk->const_count)) goto done;
     if (chunk->const_count < 0 ||
         chunk->const_count > BYTECODE_MAX_FUNCTION_CONSTANTS ||
         !add_to_budget(&context->constant_count,
@@ -246,7 +279,7 @@ static ObjFunction *read_function(VM *vm, FILE *f,
         }
     }
     for (int i = 0; i < chunk->const_count; i++) {
-        if (!read_value(vm, f, context, &chunk->constants[i])) goto done;
+        if (!read_value(vm, r, context, &chunk->constants[i])) goto done;
         gc_write_barrier(vm, (Obj *)function, chunk->constants[i]);
     }
 
@@ -292,14 +325,14 @@ static bool write_value(VM *vm, FILE *f, Value value) {
     return false;
 }
 
-static bool read_value(VM *vm, FILE *f, BytecodeReadContext *context,
+static bool read_value(VM *vm, ByteReader *r, BytecodeReadContext *context,
                        Value *out) {
     uint8_t type;
-    if (fread(&type, sizeof(uint8_t), 1, f) != 1) return false;
+    if (!reader_read(r, &type, sizeof(uint8_t))) return false;
     switch (type) {
         case 0: { /* Number */
             Value val;
-            if (!read_u64(f, &val)) return false;
+            if (!read_u64(r, &val)) return false;
             if (!IS_NUMERIC(val)) return false;
             *out = val;
             return true;
@@ -309,18 +342,18 @@ static bool read_value(VM *vm, FILE *f, BytecodeReadContext *context,
             return true;
         case 2: { /* Bool */
             uint8_t b;
-            if (fread(&b, sizeof(uint8_t), 1, f) != 1 || b > 1) return false;
+            if (!reader_read(r, &b, sizeof(uint8_t)) || b > 1) return false;
             *out = BOOL_VAL(b);
             return true;
         }
         case 3: {
             ObjString *string;
-            if (!read_string(vm, f, false, context, &string)) return false;
+            if (!read_string(vm, r, false, context, &string)) return false;
             *out = OBJ_VAL(string);
             return true;
         }
         case 4: {
-            ObjFunction *function = read_function(vm, f, context);
+            ObjFunction *function = read_function(vm, r, context);
             if (!function) return false;
             *out = OBJ_VAL(function);
             return true;
@@ -641,12 +674,22 @@ static bool validate_control_flow(ObjFunction *function) {
 
             case OP_TESTJMP:
             case OP_TESTERRJMP:
+            case OP_FORPREP_STEP:
             case OP_FORLOOP:
             case OP_FORLOOP_INC:
             case OP_FORLOOP_NUM:
             case OP_FORLOOP_INC_NUM:
+            case OP_FORLOOP_STEP:
                 if (!valid_instruction_target(starts, count,
                                               (long long)offset + 1)) {
+                    goto done;
+                }
+                /* TESTJMP, TESTERRJMP and FORPREP_STEP do not check for
+                   interrupts, so a backward one could loop past a deadline;
+                   the compiler only makes forward ones. The FORLOOP family
+                   jumps back to its loop's body and checks. */
+                if ((op == OP_TESTJMP || op == OP_TESTERRJMP || op == OP_FORPREP_STEP) &&
+                    GET_AsBx_sBx(inst) < 0) {
                     goto done;
                 }
                 target =
@@ -669,6 +712,10 @@ static bool validate_control_flow(ObjFunction *function) {
             case OP_SUB_GE_TEST:
             case OP_ITER_NEXT:
                 if (!valid_instruction_target(starts, count, next)) goto done;
+                /* A fused test takes its JMP word without checking for
+                   interrupts, so it must not jump backward. ITER_NEXT's JMP
+                   runs as an ordinary instruction. */
+                if (op != OP_ITER_NEXT && GET_sBx(chunk->code[offset + 1]) < 0) goto done;
                 target = next + GET_sBx(chunk->code[offset + 1]);
                 if (!valid_instruction_target(starts, count, target)) goto done;
                 break;
@@ -816,6 +863,11 @@ static bool validate_function(ObjFunction *function) {
                     !valid_reg(function, GET_AsBx_A(inst) + 1) ||
                     !valid_asbx_target(function, offset, inst)) return false;
                 break;
+            case OP_FORPREP_STEP:
+            case OP_FORLOOP_STEP:
+                if (!valid_reg_span(function, GET_AsBx_A(inst), 5) ||
+                    !valid_asbx_target(function, offset, inst)) return false;
+                break;
             case OP_ADDLOCAL_MULI:
             case OP_SUBLOCAL_MULI:
             case OP_ADDLOCAL_DIVI:
@@ -931,7 +983,11 @@ static bool validate_function(ObjFunction *function) {
                 break;
             }
             case OP_RETURN:
-                if (!valid_reg_span(function, GET_A(inst), GET_B(inst))) return false;
+                /* B = 0 returns null through R[A], so R[A] must exist. */
+                if (!valid_reg_span(function, GET_A(inst), GET_B(inst)) ||
+                    (GET_B(inst) == 0 && !valid_reg(function, GET_A(inst)))) {
+                    return false;
+                }
                 break;
             case OP_NEWARRAY:
             case OP_NEWDICT:
@@ -1008,27 +1064,59 @@ bool vm_save_bytecode(VM *vm, ObjFunction *function, const char *path) {
     return ok;
 }
 
-ObjFunction *vm_load_bytecode(VM *vm, const char *path) {
-    if (!vm || !path) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+uint32_t mg_bytecode_format(void) {
+    return MGC_MAGIC & 0xFFFFu;
+}
 
+/* Reads one whole .mgc image. On failure it leaves the reason in the VM's
+   last error. */
+static ObjFunction *load_bytecode(VM *vm, ByteReader *r) {
+    vm_clear_error(vm);
     uint32_t magic;
-    if (!read_u32(f, &magic) || magic != MGC_MAGIC) {
-        fclose(f);
+    if (!read_u32(r, &magic) || (magic >> 16) != (MGC_MAGIC >> 16)) {
+        vm_record_error(vm, "BytecodeError", "Not a Magnesium bytecode file.");
+        return NULL;
+    }
+    if (magic != MGC_MAGIC) {
+        uint32_t format = magic & 0xFFFFu;
+        vm_record_error(vm, "BytecodeError",
+                        "This bytecode is format %u.%u; Magnesium %s reads format %u.%u. "
+                        "Compile the source again with this runtime.",
+                        (unsigned)(format >> 8), (unsigned)(format & 0xFFu), MG_VERSION_STRING,
+                        (unsigned)(mg_bytecode_format() >> 8),
+                        (unsigned)(mg_bytecode_format() & 0xFFu));
         return NULL;
     }
 
     BytecodeReadContext context = {0};
-    ObjFunction *function = read_function(vm, f, &context);
-    if (!function) {
-        fclose(f);
+    ObjFunction *function = read_function(vm, r, &context);
+    if (!function || !reader_at_end(r)) {
+        /* An allocation stopped by the memory limit already left a MemoryError. */
+        if (!vm->memory_limit_reported) {
+            vm_record_error(vm, "BytecodeError",
+                            "The bytecode is truncated, damaged or fails verification.");
+        }
         return NULL;
     }
-    if (fgetc(f) != EOF || ferror(f)) {
-        fclose(f);
+    return function;
+}
+
+ObjFunction *vm_load_bytecode(VM *vm, const char *path) {
+    if (!vm || !path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        vm_clear_error(vm);
+        vm_record_error(vm, "BytecodeError", "Cannot open the file.");
         return NULL;
     }
+    ByteReader reader = {f, NULL, 0, 0};
+    ObjFunction *function = load_bytecode(vm, &reader);
     fclose(f);
     return function;
+}
+
+ObjFunction *vm_load_bytecode_from_memory(VM *vm, const void *data, size_t size) {
+    if (!vm || (!data && size > 0)) return NULL;
+    ByteReader reader = {NULL, (const uint8_t *)data, size, 0};
+    return load_bytecode(vm, &reader);
 }

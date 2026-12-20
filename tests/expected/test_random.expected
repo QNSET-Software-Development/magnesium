@@ -1,0 +1,13 @@
+default seed:	0.6012629994179048	0.7477740925472398
+seed 42:	0.08386297105988216	0.3789802506626686
+same seed, same sequence:	true
+dice:	[6, 6, 3, 3, 3, 2, 5, 6, 1, 2]
+range picks:	[12, 11, 10, 11, 11, 11]
+0 and -0:	true
+seed	0.5	0.6803228623183044
+seed	1.1805916207174113e+21	0.6811637531997669
+seed	inf	0.4683442529333033
+seed	nan	0.9345313441170886
+distinct fractions:	100000
+child first value:	0.6012629994179048
+parent first value after spawn:	true

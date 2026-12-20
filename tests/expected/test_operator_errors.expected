@@ -1,28 +1,28 @@
 -- arithmetic
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-Arithmetic expected numbers, got string. To join text, use + with two strings.
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
+Arithmetic needs numbers, but got a string ("n").
 -- two wrong types, either order
-Arithmetic expected numbers, got null and string. To join text, use + with two strings.
-Arithmetic expected numbers, got null and string. To join text, use + with two strings.
-Arithmetic expected numbers, got array and null.
+Arithmetic needs numbers, but got a string ("n") and null.
+Arithmetic needs numbers, but got a string ("n") and null.
+Arithmetic needs numbers, but got an array (1 item) and null.
 -- comparison
-Comparison expected numbers, got string.
-Comparison expected numbers, got string.
-Comparison expected numbers, got string.
-Comparison expected numbers, got string.
-Comparison expected numbers, got string.
+This comparison needs numbers, but got a string ("n").
+This comparison needs numbers, but got a string ("n").
+This comparison needs numbers, but got a string ("n").
+This comparison needs numbers, but got a string ("n").
+This comparison needs numbers, but got a string ("n").
 -- unary minus names its operator
-Unary '-' expected a number, got string.
+'-' needs a number, but got a string ("n").
 -- an int modulo a literal 0 is nan
 nan
 nan

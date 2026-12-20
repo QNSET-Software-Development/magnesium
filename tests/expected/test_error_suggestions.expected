@@ -1,0 +1,20 @@
+error: Undefined variable 'totl'.
+ --> tests/test_error_suggestions.mg:5:7
+  |
+5 | print(totl)
+  |       ^^^^ not found
+  = hint: The closest name is 'total'.
+
+error: Undefined variable 'Counter'.
+ --> tests/test_error_suggestions.mg:6:7
+  |
+6 | print(Counter)
+  |       ^^^^^^^ not found
+  = hint: The closest name is 'counter'.
+
+error: Undefined variable 'nil'.
+ --> tests/test_error_suggestions.mg:7:15
+  |
+7 | let nothing = nil
+  |               ^^^ not found
+  = hint: Magnesium writes it 'null'.

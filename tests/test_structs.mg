@@ -16,7 +16,7 @@ fn Player.shift(self, dx, dy)
 end
 
 fn Player.greet(self)
-    print(_"I am {self.name} at ({self.x}, {self.y})")
+    print(_"{self.name} is at ({self.x}, {self.y})")
 end
 
 let p = Player { x = 0, y = 0, name = "Alice" }

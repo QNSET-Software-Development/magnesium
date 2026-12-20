@@ -1,7 +1,9 @@
 null	KeyError
 caught	KeyError
 8080
-error[KeyError]: Key not found: host
-  at tests/test_error_question_toplevel.mg:20 in script
-  hint: Check dict.has(dict, key) or provide a default value.
-[line 20] in tests/test_error_question_toplevel.mg()
+error[KeyError]: The dict has no key 'host'.
+  --> tests/test_error_question_toplevel.mg:20:40
+   |
+20 | let host = dict.require(config, "host")?
+   |                                        ^
+   = hint: Check with dict.has() first, or use dict.get() with a default.

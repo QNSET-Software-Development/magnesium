@@ -1,1 +1,9 @@
-[line 3] Error at 'PI': Cannot assign to constant.
+error: Cannot assign to 'PI': it is a constant.
+ --> tests/test_const.mg:3:1
+  |
+1 | const PI = 3.14159
+  |       -- declared as a constant here
+ ...
+3 | PI = 99
+  | ^^ assigned here
+  = hint: Declare it with 'let' instead of 'const' if it needs to change.

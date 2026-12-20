@@ -59,20 +59,20 @@ end
 
 ## Dict
 
-Dynamic key-value lookup. Keys are strings.
+Dynamic key-value lookup. Keys are usually strings, but any value except `null` and `nan` can be a key, such as a number, `true` or a struct (see [Dict Keys](../reference/syntax.md#dict-keys)).
 
 ```magnesium
 let config = &< host = "localhost", port = 8080, debug = true >
-print(config<"host">)     // localhost
-print(config<"port">)     // 8080
+print(config["host"])     // localhost
+print(config.port)        // 8080
 ```
 
 Set a value:
 ```magnesium
-config<"port"> = 3000
+config.port = 3000
 ```
 
-`config["port"]` and `config.port` read and write the same entry. The angle-bracket form stands out as a dict lookup, and it works with any key, including keys that are not valid names.
+`config["port"]` and `config.port` read and write the same entry. The brackets work with any key, including keys that are not valid names and keys that are not strings.
 
 ### Dict Lookup
 
@@ -80,14 +80,14 @@ Plain dict lookup returns `null` when the key is missing:
 
 ```magnesium
 let player = &< name = "Ada" >
-print(player<"level">)     // null
+print(player.level)     // null
 ```
 
 Use `?` when missing keys are errors:
 
 ```magnesium
 fn require_name(player)
-    return player<"name">?
+    return player.name?
 end
 ```
 
@@ -107,14 +107,19 @@ end
 
 `<` and `>` are also comparison operators, so a dict literal starts with `&<`, which nothing else uses.
 
-A lookup like `config<"host">` is told apart from a comparison by what sits between the brackets. When it is a single value, a name, string, number or `@global`, perhaps followed by `.field`, `[index]`, a call or another lookup, and a `>` comes right after, it is a lookup. Otherwise `<` means less-than. A key that is an expression needs parentheses:
+### Angle-Bracket Lookup
+
+Scripts written for earlier versions often look keys up with angle brackets: `config<"host">` is the same lookup as `config["host"]`, and it still works.
+
+It is told apart from a comparison by what sits between the brackets. When it is a single value, a name, string, number or `@global`, perhaps followed by `.field`, `[index]`, a call or another lookup, and a `>` comes right after, it is a lookup. Otherwise `<` means less-than. A key that is an expression needs parentheses:
 
 ```magnesium
 let prefix = "ho"
 print(config<(prefix + "st")>)   // localhost
+print(config[prefix + "st"])     // localhost
 ```
 
-Without the parentheses, `config<prefix + "st">` is a compile error that tells you to add them. And `a < b > c` reads as the lookup `a<b>`; write two comparisons as `a < b and b > c`.
+Without the parentheses, `config<prefix + "st">` is a compile error. And `a < b > c` reads as the lookup `a<b>`; write two comparisons as `a < b and b > c`.
 
 Magnesium does not expose a public table type. Arrays, dicts, and structs are different data containers because that keeps scripts data-oriented and keeps tooling precise.
 
@@ -160,7 +165,7 @@ A struct has exactly the fields it declares. Setting a field it does not declare
 
 | | Dict `&<>` | Struct |
 |---|---|---|
-| Keys | String | Field name |
+| Keys | Any value but `null` and `nan` | Field name |
 | Known at compile | No | Yes |
 | Performance | Hash lookup | Direct offset |
 | Use for | Dynamic data | Fixed shapes |
@@ -182,7 +187,7 @@ let data: PlayerData = &<
 >
 ```
 
-This is still a dict at runtime. The alias is static metadata for diagnostics and editor support. Values may carry extra fields such as `level`, but in `!strict` code, reading one the alias does not declare, like `data<"level">`, is a type error.
+This is still a dict at runtime. The alias is static metadata for diagnostics and editor support. Values may carry extra fields such as `level`, but in `!strict` code, reading one the alias does not declare, like `data.level`, is a type error.
 
 ## Enums
 
@@ -193,12 +198,12 @@ enum Direction { Up, Down, Left, Right }
 
 let dir = Direction.Left
 print(dir)                 // 2
-print(Direction<"Up">)     // 0
+print(Direction["Up"])     // 0
 ```
 
 An enum is a read-only dict that numbers its variants from 0, so `Direction.Up` is `0` and `Direction.Left` is `2`. Use enums when a value should come from a small known set.
 
-The compiler replaces `Direction.Left`, `Direction<"Left">` and `Direction["Left"]` with the number, so a misspelled variant such as `Direction.Lfet` is a compile error instead of `null`. Assigning to an enum is a compile error too, and a write the compiler cannot see, through another variable or a function such as `dict.set`, is a runtime error. A key known only when the code runs, as in `Direction<name>`, is looked up then and gives `null` for a name the enum does not have. Enums print and iterate like any dict, and `dict.clone` gives a copy that can change.
+The compiler replaces `Direction.Left` and `Direction["Left"]` with the number, so a misspelled variant such as `Direction.Lfet` is a compile error instead of `null`. Assigning to an enum is a compile error too, and a write the compiler cannot see, through another variable or a function such as `dict.set`, is a runtime error. A key known only when the code runs, as in `Direction[name]`, is looked up then and gives `null` for a name the enum does not have. Enums print and iterate like any dict, and `dict.clone` gives a copy that can change.
 
 ## Choosing a Collection
 

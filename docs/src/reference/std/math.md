@@ -2,7 +2,7 @@
 
 Mathematical functions and constants. All trigonometric functions use radians.
 
-Every function expects numbers; any other argument is a runtime error such as `math.sqrt expected a number.` A result outside the real numbers is `nan` rather than an error: `math.sqrt(-1)` and `math.asin(2)` are both `nan`.
+Every function expects numbers; any other argument is a runtime error such as `math.sqrt() needs a number, but got a string ("a").` A result outside the real numbers is `nan` rather than an error: `math.sqrt(-1)` and `math.asin(2)` are both `nan`.
 
 ## Constants
 
@@ -102,12 +102,15 @@ print(math.random(6))         // 1 .. 6
 print(math.random(10, 20))    // 10 .. 20
 ```
 
+The generator is xoshiro256** (Blackman and Vigna), seeded through SplitMix64. Each VM has its own generator: a VM started with `vm.spawn` begins its own sequence, and seeding one VM never changes another's numbers. A VM that is never seeded starts as if seeded with `0`, so it gives the same numbers on every run.
+
 ## math.randomseed(x)
 
-Seed the random number generator. Use once at program start for reproducible runs.
+Seed the random number generator of the running VM. The same seed gives the same sequence on every platform. A whole number in the 64-bit integer range is used by its value; any other number, such as a fraction, `inf` or `nan`, is used by its bits, and `0` and `-0` are the same seed.
 
 ```magnesium
-math.randomseed(42)
+math.randomseed(42)          // the same numbers on every run and platform
+math.randomseed(os.time())   // different numbers on each run
 ```
 
 ## math.round(x)

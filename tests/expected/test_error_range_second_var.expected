@@ -1,1 +1,6 @@
-[line 1] Error at 'second': Range loops accept exactly one loop variable.
+error: A range loop takes one variable.
+ --> tests/test_error_range_second_var.mg:1:12
+  |
+1 | for first, second in 0..3
+  |            ^^^^^^
+  = hint: Two variables work with an array or a dict, as in 'for i, item in list'.

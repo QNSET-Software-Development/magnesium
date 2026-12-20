@@ -1,1 +1,6 @@
-[line 5] Error at 'c': Expected 'then' after if condition. Note: 'x<y>' is a dict lookup; write a comparison chain as 'a < b and b > c'.
+error: Expected 'then' after the condition.
+ --> tests/test_error_dict_lookup_chain.mg:5:12
+  |
+5 | if a < b > c then
+  |            ^ found the name 'c'
+  = hint: 'a<b>' reads as a dict lookup. To compare twice, write 'a < b and b > c'.
