@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- The book's front page says it describes Magnesium 1.3 instead of 1.2, and its list of chapters names `while`.
+- The book's syntax highlighter knows `while`, `step` after a range, the `bit` module, and hexadecimal, exponent and `_`-separated numbers.
+- The variables chapter shows the new number forms and how to swap two variables.
+
+### Continuous integration
+
+- The workflows use current versions of GitHub's actions, which run on Node.js 24.
+- The docs workflow deploys the book only from the public repository. In a copy without a Pages site, the deploy step always failed.
+
 ## v1.3.0 - 2026-12-20
 
 1.3.0 adds `while` loops, range steps, assignments to several targets, exponent, hexadecimal and `_`-separated number literals, trailing commas, dict keys of any value and a `bit` module. Errors now mark the exact code they are about, name the values involved and suggest a fix, on the command line, in the language server and through the embedding API, and every message is reworded to say the problem in one sentence and the fix in a hint. It fixes compiler bugs that could end a loop early, let a loop skip its deadline checks, read an argument too late and gave closures made in a loop the wrong variables, makes `nan == nan` false, makes calls and loops faster, and makes `math.random` give the same numbers on every platform. Hosts get new controls: calling script functions and resuming coroutines, a module resolver, hooks with a deterministic count of work, loading bytecode from memory, version queries and peak memory. The language server's formatter is fixed, Magnesium is colored in every editor theme, the VS Code extension is hardened, and the repository links point to the new home of the project. The bytecode format is now 1.17, so `.mgc` files built by 1.2.0 must be rebuilt.

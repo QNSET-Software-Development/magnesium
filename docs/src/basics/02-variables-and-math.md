@@ -48,6 +48,16 @@ let total = apples + oranges
 print(total)  // 8
 ```
 
+## Writing Numbers
+
+Whole numbers and fractions are written as usual. A few other forms make some numbers easier to read:
+
+```magnesium
+let population = 1_000_000   // _ groups the digits
+let distance = 1.5e8         // 150000000
+let mask = 0xFF              // 255, in hexadecimal
+```
+
 ## Changing a Variable
 
 ```magnesium
@@ -71,6 +81,15 @@ score %= 5
 ```
 
 These are shorter forms of `score = score + 10` and similar updates.
+
+Several variables can change at once. Every value is worked out first, so this swaps two variables:
+
+```magnesium
+let first = "Ada"
+let second = "Bo"
+first, second = second, first
+print(first)  // Bo
+```
 
 ## Global Variables
 
