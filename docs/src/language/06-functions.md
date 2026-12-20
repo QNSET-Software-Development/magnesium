@@ -38,6 +38,17 @@ end
 describe_pet("Fluffy", "cat", 3)
 ```
 
+Arguments are evaluated left to right, and each parameter gets the value its argument had at that moment, even if a later argument changes the variable it came from:
+
+```magnesium
+let count = 1
+fn bump()
+    count = 2
+    return 0
+end
+print(count, bump())   // 1  0
+```
+
 ## Return Values
 
 ```magnesium
@@ -77,7 +88,7 @@ This is useful for `value, err` APIs. Success paths can return only the value, w
 
 ```magnesium
 fn find_player(players, name)
-    return players<name>?
+    return players[name]?
 end
 ```
 
@@ -130,7 +141,7 @@ countdown(5)  // 5 4 3 2 1 Blast off!
 
 ![Flow is concerned](../assets/images/FlowAngry.png)
 
-Always include a base case (`n <= 0` above). Without it, the function calls itself until the program stops with a `Stack overflow.` error, after 255 nested calls.
+Always include a base case (`n <= 0` above). Without it, the function calls itself until the program stops with a stack overflow error, after 255 nested calls.
 
 ## Functions as Values
 

@@ -1,8 +1,13 @@
-error[KeyError]: Key not found: missing
+error[KeyError]: The dict has no key 'missing'.
   at tests/test_error_anonymous_fn.mg:5 in <fn>
-  hint: Check dict.has(dict, key) or provide a default value.
+  hint: Check with dict.has() first, or use dict.get() with a default.
 <fn>
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-[line 15] in <fn>()
-[line 12] in apply()
-[line 14] in tests/test_error_anonymous_fn.mg()
+error[RuntimeError]: Arithmetic needs numbers, but got a string ("a").
+  --> tests/test_error_anonymous_fn.mg:15:14
+   |
+15 |     return x - "a"
+   |              ^
+   = hint: To join text, turn the other value into a string with tostring(x).
+  at <fn> (tests/test_error_anonymous_fn.mg:15:14)
+  at apply (tests/test_error_anonymous_fn.mg:12:12)
+  at <script> (tests/test_error_anonymous_fn.mg:14:1)

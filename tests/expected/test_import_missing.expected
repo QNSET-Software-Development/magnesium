@@ -1,1 +1,6 @@
-[line 1] Error at '"tests/does_not_exist"': Cannot find module file. Relative paths are searched next to the importing file, then in the module paths, then in the working directory.
+error: Cannot find the module "tests/does_not_exist".
+ --> tests/test_import_missing.mg:1:8
+  |
+1 | import "tests/does_not_exist" as nope
+  |        ^^^^^^^^^^^^^^^^^^^^^^ not found
+  = hint: Modules are looked up next to this file, then in the module paths, then in the working directory.

@@ -1,8 +1,18 @@
 /* ========================================================================
  * Magnesium Lexer / Scanner
- * Tokenizes source code into a stream of tokens.
+ * Tokenizes source code into a stream of tokens. Also holds the
+ * diagnostics that point errors into the source text (see magnesium.h).
  * ======================================================================== */
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <unistd.h>
+#endif
 #include "magnesium.h"
 
 void scanner_init(Scanner *scanner, const char *source) {
@@ -212,6 +222,8 @@ static MgTokenType identifier_type(Scanner *scanner) {
             return check_keyword(scanner, 1, 5, "eturn", TOKEN_RETURN);
         case 's':
             return check_keyword(scanner, 1, 5, "truct", TOKEN_STRUCT);
+        case 'w':
+            return check_keyword(scanner, 1, 4, "hile", TOKEN_WHILE);
         case 't':
             if (len > 1) {
                 switch (scanner->start[1]) {
@@ -235,15 +247,69 @@ static Token scan_identifier(Scanner *scanner) {
     return make_token(scanner, identifier_type(scanner));
 }
 
-static Token scan_number(Scanner *scanner) {
-    while (is_digit(peek(scanner))) advance(scanner);
+static bool is_hex_digit(char c) {
+    return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
 
-    /* Look for decimal part, but not range operator (..) */
-    if (peek(scanner) == '.' && peek_next(scanner) != '.' && is_digit(peek_next(scanner))) {
-        advance(scanner); /* consume the '.' */
-        while (is_digit(peek(scanner))) advance(scanner);
+/* Consumes the rest of a run of digits whose first digit was just read. A
+   single '_' may stand between two digits; returns false at any other '_'. */
+static bool scan_digit_run(Scanner *scanner, bool (*digit)(char)) {
+    for (;;) {
+        if (digit(peek(scanner))) {
+            advance(scanner);
+        } else if (peek(scanner) == '_') {
+            if (!digit(peek_next(scanner))) return false;
+            advance(scanner);
+        } else {
+            return true;
+        }
+    }
+}
+
+static const char MISPLACED_SEPARATOR[] =
+    "A '_' in a number must stand between two digits.";
+
+/* A number literal: decimal digits with an optional fraction and exponent
+   (12, 1.5, 6.02e23, 1e-9), or hexadecimal digits after 0x (0xFF). Its first
+   digit has been read. The parser converts the text. */
+static Token scan_number(Scanner *scanner) {
+    if (scanner->start[0] == '0' && (peek(scanner) == 'x' || peek(scanner) == 'X')) {
+        advance(scanner);
+        if (!is_hex_digit(peek(scanner))) {
+            return error_token(scanner, "Expected hex digits after '0x'.");
+        }
+        advance(scanner);
+        if (!scan_digit_run(scanner, is_hex_digit)) {
+            return error_token(scanner, MISPLACED_SEPARATOR);
+        }
+    } else {
+        if (!scan_digit_run(scanner, is_digit)) {
+            return error_token(scanner, MISPLACED_SEPARATOR);
+        }
+        /* A fraction, but not the range operator (..) */
+        if (peek(scanner) == '.' && is_digit(peek_next(scanner))) {
+            advance(scanner);
+            advance(scanner);
+            if (!scan_digit_run(scanner, is_digit)) {
+                return error_token(scanner, MISPLACED_SEPARATOR);
+            }
+        }
+        if (peek(scanner) == 'e' || peek(scanner) == 'E') {
+            advance(scanner);
+            if (peek(scanner) == '+' || peek(scanner) == '-') advance(scanner);
+            if (!is_digit(peek(scanner))) {
+                return error_token(scanner, "Expected digits after the 'e' in a number.");
+            }
+            advance(scanner);
+            if (!scan_digit_run(scanner, is_digit)) {
+                return error_token(scanner, MISPLACED_SEPARATOR);
+            }
+        }
     }
 
+    if (is_alpha(peek(scanner))) {
+        return error_token(scanner, "A number cannot be followed by a letter.");
+    }
     return make_token(scanner, TOKEN_NUMBER);
 }
 
@@ -254,7 +320,7 @@ static Token scan_string(Scanner *scanner) {
         advance(scanner);
     }
 
-    if (is_at_end(scanner)) return error_token(scanner, "Unterminated string.");
+    if (is_at_end(scanner)) return error_token(scanner, "This string is never closed.");
     advance(scanner); /* closing quote */
     return make_token(scanner, TOKEN_STRING);
 }
@@ -291,7 +357,7 @@ static Token scan_interp_string(Scanner *scanner) {
         advance(scanner);
     }
 
-    if (is_at_end(scanner)) return error_token(scanner, "Unterminated interpolated string.");
+    if (is_at_end(scanner)) return error_token(scanner, "This string is never closed.");
     advance(scanner); /* closing quote */
     return make_token(scanner, TOKEN_INTERP_STRING);
 }
@@ -361,4 +427,537 @@ Token scan_token(Scanner *scanner) {
     }
 
     return error_token(scanner, "Unexpected character.");
+}
+
+/* ========================================================================
+ * Diagnostics
+ *
+ * Errors collect in a per-thread list from the outermost mg_diag_begin
+ * until mg_diag_take hands them over. Each one copies the text of its
+ * source line, since an imported module's source is freed before the
+ * errors are printed.
+ * ======================================================================== */
+
+/* At most this many errors are kept from one compile. */
+#define MG_DIAG_MAX 50
+/* Source lines longer than this are cut when copied. */
+#define MG_DIAG_MAX_LINE 400
+
+static MG_THREAD_LOCAL MgDiagSource *diag_frame;
+static MG_THREAD_LOCAL MgDiagnostic *diag_items;
+static MG_THREAD_LOCAL int diag_count;
+static MG_THREAD_LOCAL int diag_capacity;
+static MG_THREAD_LOCAL int diag_last = -1;
+
+static char *diag_vformat(const char *format, va_list args) {
+    va_list copy;
+    va_copy(copy, args);
+    int needed = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (needed < 0) needed = 0;
+    char *text = (char *)mg_xmalloc((size_t)needed + 1);
+    vsnprintf(text, (size_t)needed + 1, format, args);
+    return text;
+}
+
+static char *diag_strdup(const char *text) {
+    if (!text) return NULL;
+    size_t length = strlen(text);
+    char *copy = (char *)mg_xmalloc(length + 1);
+    memcpy(copy, text, length + 1);
+    return copy;
+}
+
+void mg_diag_begin(MgDiagSource *frame, const char *text, const char *file) {
+    frame->text = text;
+    frame->length = text ? strlen(text) : 0;
+    frame->file = file ? file : "<script>";
+    frame->outer = diag_frame;
+    if (!diag_frame) {
+        /* A new compile: drop anything an earlier one left behind. */
+        mg_diag_free(diag_items, diag_count);
+        diag_items = NULL;
+        diag_count = 0;
+        diag_capacity = 0;
+    }
+    diag_frame = frame;
+    diag_last = -1;
+}
+
+void mg_diag_end(MgDiagSource *frame) {
+    if (diag_frame == frame) diag_frame = frame->outer;
+    diag_last = -1;
+}
+
+int mg_diag_count(void) {
+    return diag_count;
+}
+
+MgDiagnostic *mg_diag_take(int *count) {
+    MgDiagnostic *items = diag_items;
+    *count = diag_count;
+    diag_items = NULL;
+    diag_count = 0;
+    diag_capacity = 0;
+    diag_last = -1;
+    return items;
+}
+
+void mg_diag_free(MgDiagnostic *diagnostics, int count) {
+    if (!diagnostics) return;
+    for (int i = 0; i < count; i++) {
+        MgDiagnostic *d = &diagnostics[i];
+        free(d->file);
+        free(d->message);
+        free(d->label);
+        free(d->hint);
+        free(d->source_line);
+        free(d->related_file);
+        free(d->related_label);
+        free(d->related_source_line);
+    }
+    free(diagnostics);
+}
+
+void mg_diag_detach(void) {
+    diag_last = -1;
+}
+
+void mg_diag_related_from(int index) {
+    if (diag_last < 0 || index < 0 || index >= diag_count || index == diag_last) return;
+    MgDiagnostic *d = &diag_items[diag_last];
+    const MgDiagnostic *from = &diag_items[index];
+    free(d->related_file);
+    free(d->related_label);
+    free(d->related_source_line);
+    d->related_file = diag_strdup(from->file);
+    d->related_line = from->line;
+    d->related_column = from->column;
+    d->related_length = from->length;
+    d->related_label = diag_strdup(from->message);
+    d->related_source_line = diag_strdup(from->source_line);
+}
+
+/* The frame whose text holds `at`, or NULL. */
+static MgDiagSource *diag_frame_of(const char *at) {
+    if (!at) return NULL;
+    for (MgDiagSource *frame = diag_frame; frame; frame = frame->outer) {
+        if (frame->text && at >= frame->text && at <= frame->text + frame->length) {
+            return frame;
+        }
+    }
+    return NULL;
+}
+
+int mg_diag_column(const char *at) {
+    MgDiagSource *frame = diag_frame_of(at);
+    if (!frame) return 0;
+    const char *line_start = at;
+    while (line_start > frame->text && line_start[-1] != '\n') line_start--;
+    return (int)(at - line_start) + 1;
+}
+
+/* A copy of the line that starts at `line_start`, without its line break. */
+static char *diag_copy_line(const char *line_start, const char *text_end) {
+    const char *end = line_start;
+    while (end < text_end && *end != '\n') end++;
+    if (end > line_start && end[-1] == '\r') end--;
+    size_t length = (size_t)(end - line_start);
+    if (length > MG_DIAG_MAX_LINE) length = MG_DIAG_MAX_LINE;
+    char *copy = (char *)mg_xmalloc(length + 1);
+    memcpy(copy, line_start, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+/* Finds where `at` is: its file, line, column and source line, with
+   `*length` cut to the end of that line. Without `at`, the source line of
+   `*line` in the innermost frame. */
+static void diag_locate(const char *at, int *length, int *line, int *column,
+                        char **file, char **source_line) {
+    MgDiagSource *frame = diag_frame_of(at);
+    *column = 0;
+    *source_line = NULL;
+    if (frame) {
+        const char *text = frame->text;
+        int found_line = 1;
+        const char *line_start = text;
+        for (const char *p = text; p < at; p++) {
+            if (*p == '\n') {
+                found_line++;
+                line_start = p + 1;
+            }
+        }
+        *line = found_line;
+        *column = (int)(at - line_start) + 1;
+        *file = diag_strdup(frame->file);
+        *source_line = diag_copy_line(line_start, text + frame->length);
+        int rest = (int)strlen(*source_line) - (*column - 1);
+        if (rest < 0) rest = 0;
+        if (*length > rest) *length = rest;
+        if (*length < 0) *length = 0;
+        return;
+    }
+    *length = 0;
+    frame = diag_frame;
+    *file = diag_strdup(frame ? frame->file : "<script>");
+    if (!frame || !frame->text || *line <= 0) return;
+    const char *p = frame->text;
+    const char *end = frame->text + frame->length;
+    for (int current = 1; current < *line && p < end; p++) {
+        if (*p == '\n') current++;
+    }
+    if (p < end || (p == end && *line == 1)) {
+        *source_line = diag_copy_line(p, end);
+    }
+}
+
+void mg_diag_error(const char *at, int length, int line, const char *format, ...) {
+    diag_last = -1;
+    if (diag_count >= MG_DIAG_MAX) return;
+    if (diag_count == diag_capacity) {
+        diag_capacity = diag_capacity < 8 ? 8 : diag_capacity * 2;
+        diag_items = (MgDiagnostic *)mg_xrealloc(diag_items,
+                                                 sizeof(MgDiagnostic) * (size_t)diag_capacity);
+    }
+    MgDiagnostic *d = &diag_items[diag_count];
+    memset(d, 0, sizeof(*d));
+    va_list args;
+    va_start(args, format);
+    d->message = diag_vformat(format, args);
+    va_end(args);
+    d->line = line;
+    d->length = length;
+    diag_locate(at, &d->length, &d->line, &d->column, &d->file, &d->source_line);
+    diag_last = diag_count++;
+}
+
+void mg_diag_label(const char *format, ...) {
+    if (diag_last < 0) return;
+    MgDiagnostic *d = &diag_items[diag_last];
+    va_list args;
+    va_start(args, format);
+    free(d->label);
+    d->label = diag_vformat(format, args);
+    va_end(args);
+}
+
+void mg_diag_hint(const char *format, ...) {
+    if (diag_last < 0) return;
+    MgDiagnostic *d = &diag_items[diag_last];
+    va_list args;
+    va_start(args, format);
+    free(d->hint);
+    d->hint = diag_vformat(format, args);
+    va_end(args);
+}
+
+void mg_diag_related(const char *at, int length, int line, const char *format, ...) {
+    if (diag_last < 0) return;
+    MgDiagnostic *d = &diag_items[diag_last];
+    free(d->related_file);
+    free(d->related_label);
+    free(d->related_source_line);
+    va_list args;
+    va_start(args, format);
+    d->related_label = diag_vformat(format, args);
+    va_end(args);
+    d->related_line = line;
+    d->related_length = length;
+    diag_locate(at, &d->related_length, &d->related_line, &d->related_column,
+                &d->related_file, &d->related_source_line);
+}
+
+/* --- Printing --- */
+
+const char *mg_display_path(const char *path) {
+    if (!path) return "<script>";
+    char cwd[1024];
+#ifdef _WIN32
+    if (!_getcwd(cwd, (int)sizeof(cwd))) return path;
+#else
+    if (!getcwd(cwd, sizeof(cwd))) return path;
+#endif
+    size_t length = strlen(cwd);
+    while (length > 0 && (cwd[length - 1] == '/' || cwd[length - 1] == '\\')) length--;
+    if (length == 0 || strlen(path) <= length + 1) return path;
+    for (size_t i = 0; i < length; i++) {
+        char a = path[i] == '\\' ? '/' : path[i];
+        char b = cwd[i] == '\\' ? '/' : cwd[i];
+#ifdef _WIN32
+        a = (char)tolower((unsigned char)a);
+        b = (char)tolower((unsigned char)b);
+#endif
+        if (a != b) return path;
+    }
+    if (path[length] != '/' && path[length] != '\\') return path;
+    return path + length + 1;
+}
+
+#define DIAG_RESET "\x1b[0m"
+#define DIAG_BOLD "\x1b[1m"
+#define DIAG_RED "\x1b[1;31m"
+#define DIAG_BLUE "\x1b[1;34m"
+#define DIAG_CYAN "\x1b[1;36m"
+
+static void diag_style(FILE *out, bool color, const char *style) {
+    if (color) fputs(style, out);
+}
+
+/* The screen column where byte `column` of `text` starts, with tabs as four
+   spaces and each UTF-8 character as one. */
+static int diag_screen_column(const char *text, int column) {
+    int screen = 0;
+    for (int i = 0; i < column - 1 && text[i]; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '\t') screen += 4;
+        else if ((c & 0xC0) != 0x80) screen++;
+    }
+    return screen;
+}
+
+static int diag_screen_width(const char *text, int column, int length) {
+    int start = diag_screen_column(text, column);
+    int end = diag_screen_column(text, column + length);
+    return end > start ? end - start : 1;
+}
+
+static void diag_gutter(FILE *out, bool color, int width, int line) {
+    diag_style(out, color, DIAG_BLUE);
+    if (line > 0) fprintf(out, "%*d |", width, line);
+    else fprintf(out, "%*s |", width, "");
+    diag_style(out, color, DIAG_RESET);
+}
+
+static void diag_source_row(FILE *out, bool color, int width, int line, const char *text) {
+    diag_gutter(out, color, width, line);
+    if (text[0]) fputc(' ', out);
+    for (const char *p = text; *p; p++) {
+        if (*p == '\t') fputs("    ", out);
+        else fputc(*p, out);
+    }
+    fputc('\n', out);
+}
+
+static void diag_marker_row(FILE *out, bool color, int width, const char *text, int column,
+                            int length, char mark, const char *label) {
+    diag_gutter(out, color, width, 0);
+    fprintf(out, " %*s", diag_screen_column(text, column), "");
+    diag_style(out, color, mark == '^' ? DIAG_RED : DIAG_BLUE);
+    int marks = diag_screen_width(text, column, length > 0 ? length : 1);
+    for (int i = 0; i < marks; i++) fputc(mark, out);
+    if (label && label[0]) fprintf(out, " %s", label);
+    diag_style(out, color, DIAG_RESET);
+    fputc('\n', out);
+}
+
+static int diag_digits(int n) {
+    int digits = 1;
+    while (n >= 10) {
+        n /= 10;
+        digits++;
+    }
+    return digits;
+}
+
+void mg_diag_print(FILE *out, const MgDiagnostic *d, const char *heading, bool color) {
+    diag_style(out, color, DIAG_RED);
+    fputs(heading ? heading : "error", out);
+    diag_style(out, color, DIAG_RESET);
+    diag_style(out, color, DIAG_BOLD);
+    fprintf(out, ": %s", d->message ? d->message : "");
+    diag_style(out, color, DIAG_RESET);
+    fputc('\n', out);
+
+    bool related_here = d->related_file && d->related_line > 0 && d->related_source_line &&
+                        d->file && strcmp(d->related_file, d->file) == 0 && d->source_line;
+    int widest = d->line;
+    if (related_here && d->related_line > widest) widest = d->related_line;
+    int width = diag_digits(widest > 0 ? widest : 1);
+
+    diag_style(out, color, DIAG_BLUE);
+    fprintf(out, "%*s--> ", width, "");
+    diag_style(out, color, DIAG_RESET);
+    const char *file = mg_display_path(d->file);
+    if (d->line > 0 && d->column > 0) {
+        fprintf(out, "%s:%d:%d\n", file, d->line, d->column);
+    } else if (d->line > 0) {
+        fprintf(out, "%s:%d\n", file, d->line);
+    } else {
+        fprintf(out, "%s\n", file);
+    }
+
+    if (d->source_line) {
+        diag_gutter(out, color, width, 0);
+        fputc('\n', out);
+        /* The two places in line order, with "..." between distant lines. */
+        bool related_first = related_here && d->related_line < d->line;
+        if (related_first) {
+            diag_source_row(out, color, width, d->related_line, d->related_source_line);
+            if (d->related_column > 0) {
+                diag_marker_row(out, color, width, d->related_source_line, d->related_column,
+                                d->related_length, '-', d->related_label);
+            }
+            if (d->line - d->related_line > 1) {
+                diag_style(out, color, DIAG_BLUE);
+                fprintf(out, "%*s...\n", width, "");
+                diag_style(out, color, DIAG_RESET);
+            }
+        }
+        diag_source_row(out, color, width, d->line, d->source_line);
+        /* Two places on one line: the one further left first. */
+        if (related_here && d->related_line == d->line && d->related_column > 0 &&
+            d->related_column < d->column) {
+            diag_marker_row(out, color, width, d->source_line, d->related_column,
+                            d->related_length, '-', d->related_label);
+        }
+        if (d->column > 0) {
+            diag_marker_row(out, color, width, d->source_line, d->column, d->length, '^',
+                            d->label);
+        }
+        if (related_here && d->related_line == d->line && d->related_column > 0 &&
+            d->related_column >= d->column) {
+            diag_marker_row(out, color, width, d->source_line, d->related_column,
+                            d->related_length, '-', d->related_label);
+        }
+        if (related_here && d->related_line > d->line) {
+            if (d->related_line - d->line > 1) {
+                diag_style(out, color, DIAG_BLUE);
+                fprintf(out, "%*s...\n", width, "");
+                diag_style(out, color, DIAG_RESET);
+            }
+            diag_source_row(out, color, width, d->related_line, d->related_source_line);
+            if (d->related_column > 0) {
+                diag_marker_row(out, color, width, d->related_source_line, d->related_column,
+                                d->related_length, '-', d->related_label);
+            }
+        }
+    }
+
+    if (d->related_file && d->related_line > 0 && !related_here && d->related_label) {
+        fprintf(out, "%*s = ", width, "");
+        diag_style(out, color, DIAG_BLUE);
+        fputs("note", out);
+        diag_style(out, color, DIAG_RESET);
+        if (d->related_column > 0) {
+            fprintf(out, ": %s:%d:%d: %s\n", mg_display_path(d->related_file), d->related_line,
+                    d->related_column, d->related_label);
+        } else {
+            fprintf(out, ": %s:%d: %s\n", mg_display_path(d->related_file), d->related_line,
+                    d->related_label);
+        }
+    }
+    if (d->hint && d->hint[0]) {
+        fprintf(out, "%*s = ", width, "");
+        diag_style(out, color, DIAG_CYAN);
+        fputs("hint", out);
+        diag_style(out, color, DIAG_RESET);
+        fprintf(out, ": %s\n", d->hint);
+    }
+}
+
+/* --- Suggestions --- */
+
+/* Names longer than this are never compared. */
+#define MG_SUGGEST_MAX 48
+
+void mg_suggest_begin(MgSuggestion *suggestion, const char *name, int length) {
+    suggestion->name = name;
+    suggestion->name_length = length;
+    suggestion->best = NULL;
+    suggestion->best_length = 0;
+    /* Names of one or two letters only match in another case; longer ones
+       allow one edit, two from 6 letters and three from 12. */
+    suggestion->best_distance = length < 3 ? 1 : length < 6 ? 2 : length < 12 ? 3 : 4;
+}
+
+/* Edits (insert, delete, change, swap two neighbours) from a to b, where a
+   change of case costs nothing. */
+static int suggest_distance(const char *a, int a_length, const char *b, int b_length) {
+    int rows[3][MG_SUGGEST_MAX + 1];
+    int *before = rows[0], *previous = rows[1], *current = rows[2];
+    for (int j = 0; j <= b_length; j++) previous[j] = j;
+    for (int i = 1; i <= a_length; i++) {
+        current[0] = i;
+        for (int j = 1; j <= b_length; j++) {
+            char ca = (char)tolower((unsigned char)a[i - 1]);
+            char cb = (char)tolower((unsigned char)b[j - 1]);
+            int cost = ca == cb ? 0 : 1;
+            int best = previous[j] + 1;
+            if (current[j - 1] + 1 < best) best = current[j - 1] + 1;
+            if (previous[j - 1] + cost < best) best = previous[j - 1] + cost;
+            if (i > 1 && j > 1 &&
+                ca == (char)tolower((unsigned char)b[j - 2]) &&
+                (char)tolower((unsigned char)a[i - 2]) == cb &&
+                before[j - 2] + 1 < best) {
+                best = before[j - 2] + 1;
+            }
+            current[j] = best;
+        }
+        int *spare = before;
+        before = previous;
+        previous = current;
+        current = spare;
+    }
+    return previous[b_length];
+}
+
+void mg_suggest_offer(MgSuggestion *suggestion, const char *candidate, int length) {
+    if (!candidate || length <= 0 || length > MG_SUGGEST_MAX ||
+        suggestion->name_length > MG_SUGGEST_MAX) {
+        return;
+    }
+    /* Hidden names such as __builtin_tostring are never suggested. */
+    if (length >= 2 && candidate[0] == '_' && candidate[1] == '_') return;
+    if (length == suggestion->name_length &&
+        memcmp(candidate, suggestion->name, (size_t)length) == 0) {
+        return;
+    }
+    int difference = length - suggestion->name_length;
+    if (difference < 0) difference = -difference;
+    if (difference >= suggestion->best_distance) return;
+    int distance = suggest_distance(suggestion->name, suggestion->name_length,
+                                    candidate, length);
+    if (distance < suggestion->best_distance) {
+        suggestion->best = candidate;
+        suggestion->best_length = length;
+        suggestion->best_distance = distance;
+    }
+}
+
+/* How many characters of names a list shows before it only counts them. */
+#define MG_NAMES_SHOWN 100
+
+void mg_names_begin(MgNameList *list) {
+    list->text[0] = '\0';
+    list->used = 0;
+    list->listed = 0;
+    list->count = 0;
+}
+
+void mg_names_add(MgNameList *list, const char *name, int length) {
+    if (!name || length <= 0) return;
+    list->count++;
+    /* After the first name that does not fit, the rest are only counted,
+       so the names shown keep their order. */
+    if (list->listed < list->count - 1) return;
+    int separator = list->listed > 0 ? 2 : 0;
+    if (list->used + separator + length > MG_NAMES_SHOWN) return;
+    list->used += snprintf(list->text + list->used, sizeof(list->text) - (size_t)list->used,
+                           "%s%.*s", separator ? ", " : "", length, name);
+    list->listed++;
+}
+
+const char *mg_names_hint(const MgNameList *list, const char *singular, const char *plural,
+                          char *out, size_t size) {
+    if (!out || size == 0 || list->listed == 0) return NULL;
+    if (list->count == 1) {
+        snprintf(out, size, "Its only %s is %s.", singular, list->text);
+    } else if (list->listed < list->count) {
+        snprintf(out, size, "Its %s are %s and %d more.", plural, list->text,
+                 list->count - list->listed);
+    } else {
+        snprintf(out, size, "Its %s are %s.", plural, list->text);
+    }
+    return out;
 }

@@ -1,3 +1,18 @@
-[line 8] Error: Type error: Missing required field 'score' for data shape.
-[line 12] Error: Type error: Expected number for initializer, got string.
-[line 13] Error: Type error: Cannot call number value.
+error: This dict is missing the field 'score'.
+ --> tests/test_error_typecheck_strict.mg:8:26
+  |
+8 | let player: PlayerData = &<
+  |                          ^^
+
+error: This value is a string, but the variable is declared as a number.
+  --> tests/test_error_typecheck_strict.mg:12:21
+   |
+12 | let score: number = "bad"
+   |                     ^^^^^ this is a string
+
+error: Cannot call a number.
+  --> tests/test_error_typecheck_strict.mg:13:1
+   |
+13 | score()
+   | ^^^^^
+   = hint: Only functions and structs can be called.

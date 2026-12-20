@@ -1,7 +1,7 @@
 [1, "a", null, true, [2, [3]], []]
 &< name = "Ada", age = 36 >	&<>
 Point { x = 1, y = -2.5 }	Tag {}
-<struct Point>	<fn named>	<fn>	<native print>	<native sqrt>
+<struct Point>	<fn named>	<fn>	<native print>	<native math.sqrt>
 say "hi"	now
 
 ["say \"hi\"\tnow\n", "back\\slash", "nul\0"]

@@ -12,7 +12,7 @@ Most scripting languages use stack-based VMs. Magnesium uses up to 256 registers
 
 The compiler assigns temporary values and locals to registers. A function call writes return values back into the caller's destination registers. If the caller asks for more return values than the callee returns, the VM fills the remaining destination registers with `null`.
 
-The instruction set has 109 opcodes, dispatched with computed goto. Every 1,024 calls and loop iterations the VM checks for cancellation, an expired deadline and memory that grew past the host's limit.
+The instruction set has 111 opcodes, dispatched with computed goto. Every 1,024 calls and loop iterations the VM checks for cancellation, an expired deadline and memory that grew past the host's limit.
 
 ## NaN Boxing
 
@@ -38,9 +38,9 @@ Four direct-mapped caches for hot-path lookups:
 - **Global** (128 entries): `OP_GETGLOBAL`/`OP_SETGLOBAL`
 - **Field** (128 entries): Struct field access
 - **Method** (128 entries): Method dispatch
-- **Dict** (256 entries): `dict.require`, and `?` lookups with a computed key (`d<key>?`)
+- **Dict** (256 entries): `dict.require`, and `?` lookups with a computed key (`d[key]?`)
 
-Every other dict read, including `d<"key">?` with a constant key, `d<key>`, `d.key` and `d["key"]`, uses a separate one-entry cache stored in each dict. A miss falls back to the hash table. Every collection, minor or major, clears the four caches, so no entry can match a new object that reuses a freed object's memory.
+Every other dict read, including `d["key"]?` with a constant key, `d[key]` and `d.key`, uses a separate one-entry cache stored in each dict. `d<key>` compiles exactly like `d[key]`. A miss falls back to the hash table. Every collection, minor or major, clears the four caches, so no entry can match a new object that reuses a freed object's memory.
 
 ## Bytecode Format
 
@@ -72,18 +72,18 @@ Source → Lexer → Parser → AST → Type check → Constant folding → Comp
 Postfix `?` on a lookup compiles to a fallible lookup opcode instead of a normal lookup:
 
 ```magnesium
-return dict<key>?
+return dict[key]?
 ```
 
 The fallible lookup writes the value and an error register, and a `TESTERRJMP` after it skips the error path when there is no error. The error path either jumps to the enclosing `catch`, returns `null, err` from the function after running pending `defer`s, or, in top-level code, calls the internal `__builtin_error` to report the error and stop the script.
 
-A lookup by a constant key (`d<"key">?`), and an update such as `total += d<"key">?`, fuse the lookup and the test when leaving needs no cleanup (no pending `defer` to run and no captured local to close). The error path is then always three instructions, so on success the instruction skips the `TESTERRJMP` and the path by that fixed distance without reading the jump, and the pair costs one dispatch. On failure it stores the error and lets the `TESTERRJMP` run into the error path. The bytecode loader checks the fixed length. Where cleanup is needed, the lookup and the `TESTERRJMP` stay separate instructions. Inside `try`, an update is fused only when the `?` is its first term (`total += d<"key">?`), because the other terms change the variable before the lookup runs, and `catch` must never see a half-done update.
+A lookup by a constant key (`d["key"]?` or `d.key?`), and an update such as `total += d["key"]?`, fuse the lookup and the test when leaving needs no cleanup (no pending `defer` to run and no captured local to close). The error path is then always three instructions, so on success the instruction skips the `TESTERRJMP` and the path by that fixed distance without reading the jump, and the pair costs one dispatch. On failure it stores the error and lets the `TESTERRJMP` run into the error path. The bytecode loader checks the fixed length. Where cleanup is needed, the lookup and the `TESTERRJMP` stay separate instructions. Inside `try`, an update is fused only when the `?` is its first term (`total += d["key"]?`), because the other terms change the variable before the lookup runs, and `catch` must never see a half-done update.
 
 Plain lookup still uses the nullable lookup opcode:
 
 ```magnesium
-dict<key>       // value or null
-dict<key>?      // value or propagated error
+dict[key]       // value or null
+dict[key]?      // value or propagated error
 ```
 
 This keeps the fast nullable path simple and makes fallible behavior explicit in bytecode.

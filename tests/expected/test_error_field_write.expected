@@ -1,4 +1,8 @@
 null	null	null
 2
-Cannot set field 'size': only structs and dicts have fields, got array.
-[line 8] in tests/test_error_field_write.mg()
+error[RuntimeError]: Cannot set the field 'size' on an array (2 items).
+ --> tests/test_error_field_write.mg:8:7
+  |
+8 | items.size = 2
+  |       ^^^^
+  = hint: Only structs and dicts have fields.

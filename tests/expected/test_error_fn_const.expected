@@ -1,1 +1,9 @@
-[line 6] Error at 'stable': Cannot assign to constant.
+error: Cannot assign to 'stable': it is a function.
+ --> tests/test_error_fn_const.mg:6:5
+  |
+1 | fn stable()
+  |    ------ declared as a function here
+ ...
+6 |     stable = 2
+  |     ^^^^^^ assigned here
+  = hint: For a function that can change, write 'let stable = fn(...) ... end'.

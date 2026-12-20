@@ -3,14 +3,14 @@ null
 null
 error
 KeyError
-Key not found: port
-Check dict.has(dict, key) or provide a default value.
+The dict has no key 'port'.
+Check with dict.has() first, or use dict.get() with a default.
 null
 KeyError
-Key not found: port
+The dict has no key 'port'.
 caught
 KeyError
-Key not found: port
+The dict has no key 'port'.
 null
 ConfigError
 Broken config

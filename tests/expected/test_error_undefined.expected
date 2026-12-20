@@ -1,1 +1,6 @@
-[line 1] Error at 'missing_name': Undefined variable.
+error: Undefined variable 'missing_name'.
+ --> tests/test_error_undefined.mg:1:7
+  |
+1 | print(missing_name)
+  |       ^^^^^^^^^^^^ not found
+  = hint: Declare it first with 'let missing_name = ...', or check the spelling.

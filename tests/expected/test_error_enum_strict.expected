@@ -1,2 +1,16 @@
-[line 7] Error at 'Rde': Enum 'Color' has no member 'Rde'.
-[line 8] Error at 'Red': Enum 'Color' is read-only: its members cannot be assigned.
+error: Enum 'Color' has no member 'Rde'.
+ --> tests/test_error_enum_strict.mg:7:26
+  |
+5 | enum Color { Red, Green, Blue }
+  |      ----- the enum is declared here
+ ...
+7 | let typo: number = Color.Rde
+  |                          ^^^ not a member of Color
+  = hint: The closest member is 'Red'.
+
+error: The members of enum 'Color' cannot change.
+ --> tests/test_error_enum_strict.mg:8:7
+  |
+8 | Color.Red = 7
+  |       ^^^
+  = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.

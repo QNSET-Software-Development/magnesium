@@ -1,1 +1,6 @@
-[line 4] Error at '<': Dict lookup keys that are expressions must be wrapped in parentheses, e.g. d<(a + b)>.
+error: A lookup key that is an expression needs parentheses.
+ --> tests/test_error_dict_lookup_key.mg:4:11
+  |
+4 | let v = d<"a" + b>
+  |           ^^^^^^^ an expression
+  = hint: Use '["a" + b]' or '<("a" + b)>'.

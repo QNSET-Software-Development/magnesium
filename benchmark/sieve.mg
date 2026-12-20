@@ -2,7 +2,7 @@ fn sieve(n)
     let count = 0
     let flags = []
     for i in 0..=n push(flags, true) end
-    
+
     for i in 2..=n
         if flags[i] then
             count = count + 1

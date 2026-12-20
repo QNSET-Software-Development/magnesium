@@ -1,2 +1,5 @@
-FFI sqrt argument 1 expected number, got string.
-[line 3] in tests/test_error_ffi_type.mg()
+error[RuntimeError]: The C function sqrt needs a number for argument 1, but got a string ("16").
+ --> tests/test_error_ffi_type.mg:3:14
+  |
+3 | print(c_math.sqrt("16"))
+  |              ^^^^

@@ -11,6 +11,32 @@
 #include "magnesium.h"
 #include "lsp.h"
 
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <windows.h>
+#else
+  #include <unistd.h>
+#endif
+
+/* Whether errors on stderr can be colored: stderr is a console or terminal
+   and NO_COLOR (no-color.org) is not set. On Windows this also turns on
+   the console's handling of ANSI colors. */
+static bool errors_in_color(void) {
+    const char *no_color = getenv("NO_COLOR");
+    if (no_color && no_color[0]) return false;
+#ifdef _WIN32
+    HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode = 0;
+    if (handle == INVALID_HANDLE_VALUE || !GetConsoleMode(handle, &mode)) return false;
+    if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) return true;
+    return SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+#else
+    const char *term = getenv("TERM");
+    if (term && strcmp(term, "dumb") == 0) return false;
+    return isatty(STDERR_FILENO) != 0;
+#endif
+}
+
 static void print_usage(void) {
     printf("Magnesium v%s\n", MG_VERSION_STRING);
     printf("Usage: magnesium [options] <script.mg> | <script.mgc> | -\n");
@@ -28,44 +54,44 @@ static void print_usage(void) {
 static char *read_file(const char *path) {
     FILE *file = fopen(path, "rb");
     if (!file) {
-        fprintf(stderr, "Could not open file \"%s\".\n", path);
+        fprintf(stderr, "error: Cannot open \"%s\".\n", path);
         exit(74);
     }
 
     if (fseek(file, 0L, SEEK_END) != 0) {
-        fprintf(stderr, "Could not seek file \"%s\".\n", path);
+        fprintf(stderr, "error: Cannot read \"%s\".\n", path);
         fclose(file);
         exit(74);
     }
     long end = ftell(file);
     if (end < 0 || (unsigned long)end > (unsigned long)(SIZE_MAX - 1)) {
-        fprintf(stderr, "Could not determine the size of \"%s\".\n", path);
+        fprintf(stderr, "error: Cannot read the size of \"%s\".\n", path);
         fclose(file);
         exit(74);
     }
     size_t file_size = (size_t)end;
     if (fseek(file, 0L, SEEK_SET) != 0) {
-        fprintf(stderr, "Could not rewind file \"%s\".\n", path);
+        fprintf(stderr, "error: Cannot read \"%s\".\n", path);
         fclose(file);
         exit(74);
     }
 
     char *buffer = (char *)malloc(file_size + 1);
     if (!buffer) {
-        fprintf(stderr, "Not enough memory to read \"%s\".\n", path);
+        fprintf(stderr, "error: Out of memory reading \"%s\".\n", path);
         fclose(file);
         exit(74);
     }
 
     size_t bytes_read = fread(buffer, sizeof(char), file_size, file);
     if (bytes_read < file_size) {
-        fprintf(stderr, "Could not read file \"%s\".\n", path);
+        fprintf(stderr, "error: Cannot read \"%s\".\n", path);
         fclose(file);
         free(buffer);
         exit(74);
     }
     if (memchr(buffer, '\0', file_size) != NULL) {
-        fprintf(stderr, "Source file \"%s\" contains an embedded NUL byte.\n", path);
+        fprintf(stderr, "error: \"%s\" contains a NUL byte.\n", path);
         fclose(file);
         free(buffer);
         exit(65);
@@ -73,7 +99,7 @@ static char *read_file(const char *path) {
 
     buffer[bytes_read] = '\0';
     if (fclose(file) != 0) {
-        fprintf(stderr, "Could not close file \"%s\".\n", path);
+        fprintf(stderr, "error: Cannot close \"%s\".\n", path);
         free(buffer);
         exit(74);
     }
@@ -163,12 +189,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--check") == 0) {
             check_only = true;
         } else if (strcmp(argv[i], "--lsp") == 0) {
-            return mg_lsp_run() ? 0 : 1;
+            return mg_lsp_run();
         } else if (strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--time") == 0) {
             time_execution = true;
         } else if (strcmp(argv[i], "--timeout") == 0) {
             if (i + 1 >= argc || !parse_whole_number(argv[i + 1], &timeout_ms)) {
-                fprintf(stderr, "Error: --timeout expects a whole number of milliseconds.\n");
+                fprintf(stderr, "error: --timeout needs a whole number of milliseconds.\n");
                 return 1;
             }
             has_timeout = true;
@@ -177,7 +203,7 @@ int main(int argc, char **argv) {
             if (i + 1 >= argc || !parse_whole_number(argv[i + 1], &memory_limit_mb) ||
                 memory_limit_mb == 0 ||
                 (size_t)memory_limit_mb * 1024 * 1024 / (1024 * 1024) != memory_limit_mb) {
-                fprintf(stderr, "Error: --memory-limit expects a whole number of megabytes above 0.\n");
+                fprintf(stderr, "error: --memory-limit needs a whole number of megabytes, 1 or more.\n");
                 return 1;
             }
             i++;
@@ -185,26 +211,26 @@ int main(int argc, char **argv) {
             if (i + 1 < argc) {
                 const char *src_path = argv[i+1];
                 if (i + 2 != argc) {
-                    fprintf(stderr, "Error: build accepts exactly one script path.\n");
+                    fprintf(stderr, "error: build takes one script path.\n");
                     return 1;
                 }
                 char *out_path = build_output_path(src_path);
                 if (!out_path) {
-                    fprintf(stderr, "Out of memory creating output path.\n");
+                    fprintf(stderr, "error: Out of memory.\n");
                     return 1;
                 }
 
                 char *source = read_file(src_path);
                 VM *vm = vm_new();
                 if (!vm) {
-                    fprintf(stderr, "Out of memory.\n");
+                    fprintf(stderr, "error: Out of memory.\n");
                     free(out_path);
                     free(source);
                     return 1;
                 }
+                vm->color_errors = errors_in_color();
                 ObjFunction *func = vm_compile_named(vm, source, src_path);
                 if (!func) {
-                    fprintf(stderr, "Compilation failed.\n");
                     vm_delete(vm);
                     free(out_path);
                     free(source);
@@ -214,7 +240,7 @@ int main(int argc, char **argv) {
                 if (vm_save_bytecode(vm, func, out_path)) {
                     printf("Built %s\n", out_path);
                 } else {
-                    fprintf(stderr, "Failed to write %s\n", out_path);
+                    fprintf(stderr, "error: Cannot write %s.\n", out_path);
                     vm_delete(vm);
                     free(out_path);
                     free(source);
@@ -225,14 +251,14 @@ int main(int argc, char **argv) {
                 free(source);
                 return 0;
             } else {
-                fprintf(stderr, "Error: No script provided to build.\n");
+                fprintf(stderr, "error: build needs a script path.\n");
                 return 1;
             }
         } else if (argv[i][0] == '-' && strcmp(argv[i], "-") != 0) {
-            fprintf(stderr, "Error: Unknown option \"%s\".\n", argv[i]);
+            fprintf(stderr, "error: Unknown option \"%s\".\n", argv[i]);
             return 1;
         } else if (script_path) {
-            fprintf(stderr, "Error: Multiple script paths were provided.\n");
+            fprintf(stderr, "error: Give one script path, not several.\n");
             return 1;
         } else {
             script_path = argv[i];
@@ -240,16 +266,17 @@ int main(int argc, char **argv) {
     }
 
     if (!script_path) {
-        fprintf(stderr, "Error: No script provided.\n");
+        fprintf(stderr, "error: No script given.\n");
         print_usage();
         return 1;
     }
 
     VM *vm = vm_new();
     if (!vm) {
-        fprintf(stderr, "Out of memory.\n");
+        fprintf(stderr, "error: Out of memory.\n");
         return 1;
     }
+    vm->color_errors = errors_in_color();
     if (has_timeout) vm_set_deadline(vm, timeout_ms);
     if (memory_limit_mb != 0) {
         vm_set_memory_limit(vm, (size_t)memory_limit_mb * 1024 * 1024);
@@ -260,12 +287,12 @@ int main(int argc, char **argv) {
         bool contains_nul = false;
         char *source = read_stdin(&contains_nul);
         if (!source) {
-            fprintf(stderr, "Could not read standard input.\n");
+            fprintf(stderr, "error: Cannot read standard input.\n");
             vm_delete(vm);
             return 74;
         }
         if (contains_nul) {
-            fprintf(stderr, "Standard input contains an embedded NUL byte.\n");
+            fprintf(stderr, "error: Standard input contains a NUL byte.\n");
             free(source);
             vm_delete(vm);
             return 65;
@@ -287,7 +314,8 @@ int main(int argc, char **argv) {
     } else if (ends_with(script_path, ".mgc")) {
         ObjFunction *func = vm_load_bytecode(vm, script_path);
         if (!func) {
-            fprintf(stderr, "Could not load bytecode from %s\n", script_path);
+            fprintf(stderr, "error: Cannot load %s: %s\n", script_path,
+                    vm_last_error(vm));
             vm_delete(vm);
             return 1;
         }

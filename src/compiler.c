@@ -24,6 +24,7 @@ void chunk_init(Chunk *chunk) {
     chunk->capacity = 0;
     chunk->code = NULL;
     chunk->lines = NULL;
+    chunk->columns = NULL;
     chunk->const_count = 0;
     chunk->const_capacity = 0;
     chunk->constants = NULL;
@@ -32,6 +33,7 @@ void chunk_init(Chunk *chunk) {
 void chunk_free(Chunk *chunk) {
     free(chunk->code);
     free(chunk->lines);
+    free(chunk->columns);
     free(chunk->constants);
     chunk_init(chunk);
 }
@@ -41,9 +43,11 @@ void chunk_write(Chunk *chunk, Instruction inst, int line) {
         chunk->capacity = chunk->capacity < 8 ? 8 : chunk->capacity * 2;
         chunk->code = mg_xrealloc(chunk->code, sizeof(Instruction) * chunk->capacity);
         chunk->lines = mg_xrealloc(chunk->lines, sizeof(int) * chunk->capacity);
+        chunk->columns = mg_xrealloc(chunk->columns, sizeof(int) * chunk->capacity);
     }
     chunk->code[chunk->count] = inst;
     chunk->lines[chunk->count] = line;
+    chunk->columns[chunk->count] = 0;
     chunk->count++;
 }
 
@@ -103,6 +107,9 @@ typedef struct {
     ASTNode *struct_decl;
     /* The enum declaration that created this (constant) local, or NULL. */
     ASTNode *enum_decl;
+    /* What declared a constant other than 'const', for its error: "a
+       function", "a struct", "an imported module" or "the caught error". */
+    const char *declared_as;
 } Local;
 
 typedef struct {
@@ -126,6 +133,9 @@ typedef struct {
     ASTNode *fn_decl;
     int binding_reg;
 } InlineCandidate;
+
+/* Constants hoisted out of the loops of one function at once */
+#define MAX_HOISTED_CONSTANTS 8
 
 typedef struct Compiler Compiler;
 typedef struct {
@@ -181,12 +191,24 @@ struct Compiler {
     ASTNode **struct_decls;
     int struct_decl_count;
 
+    /* Constants the loops being compiled load once, before they start, and
+       the hidden locals that hold them (see hoist_loop_constants). */
+    ASTNode *hoisted_nodes[MAX_HOISTED_CONSTANTS];
+    int hoisted_regs[MAX_HOISTED_CONSTANTS];
+    int hoisted_count;
+
     /* Loop state for break/continue */
     int loop_start;      /* instruction offset of loop top */
     int loop_scope_depth;/* scope depth to restore on break/continue */
     int *break_jumps;    /* patch list for break statements */
     int break_count;
     int break_capacity;
+    /* In a range loop, continue jumps forward to the loop's FORLOOP;
+       elsewhere it jumps back to loop_start. */
+    bool continue_forward;
+    int *continue_jumps; /* patch list for continue in a range loop */
+    int continue_count;
+    int continue_capacity;
 
     int error_handler_reg;
     int error_handler_depth;
@@ -204,6 +226,32 @@ struct Compiler {
 
 static MG_THREAD_LOCAL Compiler *current = NULL;
 
+/* The innermost node being compiled that has a place in the source. The
+   instructions emitted for it get its column, so a runtime error points at
+   the operator, call or name that failed, and errors with no place of their
+   own point here. */
+static MG_THREAD_LOCAL ASTNode *focus_node = NULL;
+static MG_THREAD_LOCAL const char *focus_column_start = NULL;
+static MG_THREAD_LOCAL int focus_column_value = 0;
+
+/* The place of the focus node for an instruction on `line`: its column in
+   the low 16 bits and the length of its text in the next 15 (see Chunk). */
+static int focus_column(int line) {
+    if (!focus_node || !focus_node->start || focus_node->line != line) return 0;
+    if (focus_node->start != focus_column_start) {
+        focus_column_start = focus_node->start;
+        int column = mg_diag_column(focus_node->start);
+        int length = focus_node->length;
+        if (column > 0xFFFF) column = 0;
+        if (length < 0) length = 0;
+        if (length > 0x7FFF) length = 0x7FFF;
+        focus_column_value = column > 0 ? column | (length << 16) : 0;
+    }
+    return focus_column_value;
+}
+
+static void error_here(const char *message);
+
 /* Helpers */
 static Chunk *current_chunk(void) {
     return &current->function->chunk;
@@ -215,8 +263,11 @@ static int alloc_reg(void) {
         current->max_reg = current->next_reg;
     if (r >= MAX_REGISTERS) {
         if (!current->register_overflow_reported) {
-            fprintf(stderr, "Error: Too many registers needed (maximum is %d).\n",
-                    MAX_REGISTERS);
+            char message[160];
+            snprintf(message, sizeof(message),
+                     "This function uses more than %d registers.", MAX_REGISTERS);
+            error_here(message);
+            mg_diag_hint("Move part of the function into another function.");
             current->register_overflow_reported = true;
         }
         current->had_error = true;
@@ -240,20 +291,31 @@ static void free_temp(int reg) {
 }
 
 static void emit(Instruction inst, int line) {
-    chunk_write(current_chunk(), inst, line);
+    Chunk *chunk = current_chunk();
+    chunk_write(chunk, inst, line);
+    chunk->columns[chunk->count - 1] = focus_column(line);
 }
 
 static void error_at(Token *token, const char *message) {
     current->had_error = true;
-    fprintf(stderr, "[line %d] Error", token->line);
+    mg_diag_error(token->start, token->length, token->line, "%s", message);
+}
 
-    if (token->type == TOKEN_EOF) {
-        fprintf(stderr, " at end");
-    } else if (token->type != TOKEN_ERROR) {
-        fprintf(stderr, " at '%.*s'", token->length, token->start);
+/* An error at the source text of `node` (see ASTNode.start). */
+static void error_node(ASTNode *node, const char *message) {
+    current->had_error = true;
+    mg_diag_error(node->start, node->length, node->line, "%s", message);
+}
+
+/* An error at the code being compiled, for limits that have no place of
+   their own. */
+static void error_here(const char *message) {
+    current->had_error = true;
+    if (focus_node) {
+        mg_diag_error(focus_node->start, focus_node->length, focus_node->line, "%s", message);
+    } else {
+        mg_diag_error(NULL, 0, 0, "%s", message);
     }
-
-    fprintf(stderr, ": %s\n", message);
 }
 
 /* R[dest] = R[obj].K[k]. GETFIELD's C operand holds 8 bits, so a name
@@ -311,9 +373,10 @@ static int emit_immediate_test_jump(OpCode op, int reg, int imm, int line) {
 /* TESTJMP, TESTERRJMP and the FORLOOP family hold a 16-bit jump. */
 static bool asbx_jump_fits(int jump, int offset) {
     if (jump >= -0x8000 && jump <= 0x7FFF) return true;
-    Token token = {TOKEN_ERROR, "", 0, current_chunk()->lines[offset]};
-    error_at(&token, "Block too long: an if, loop or error check can jump over at most "
-                     "32767 instructions. Move part of the block into a function.");
+    current->had_error = true;
+    mg_diag_error(NULL, 0, current_chunk()->lines[offset],
+                  "This block is too long: it compiles to more than 32767 instructions.");
+    mg_diag_hint("Move part of the block into a function.");
     return false;
 }
 
@@ -389,8 +452,11 @@ static int make_constant(Value value) {
        wrap to another constant. */
     if (constant >= MAX_CONSTANTS) {
         if (!current->constant_overflow_reported) {
-            fprintf(stderr, "Error: Too many constants in one function (maximum is %d). "
-                            "Move part of the code into functions.\n", MAX_CONSTANTS);
+            char message[160];
+            snprintf(message, sizeof(message),
+                     "This function has more than %d constants.", MAX_CONSTANTS);
+            error_here(message);
+            mg_diag_hint("Move part of the function into another function.");
             current->constant_overflow_reported = true;
         }
         current->had_error = true;
@@ -432,10 +498,11 @@ static void begin_scope(void) {
 
 static void end_scope(int line) {
     /* Close upvalues BEFORE executing defers so that defer closures
-       see closed upvalue values */
+       see closed upvalue values. The scope's own locals are at
+       scope_depth until it is decremented below. */
     int close_from = current->local_count;
     while (close_from > 0 &&
-           current->locals[close_from - 1].depth > current->scope_depth) {
+           current->locals[close_from - 1].depth >= current->scope_depth) {
         Local *local = &current->locals[close_from - 1];
         if (local->is_captured) {
             emit(ENCODE_ABx(OP_CLOSE_UPVAL, local->reg, 0), line);
@@ -500,7 +567,12 @@ static void emit_scope_exit_cleanup(int target_depth, int line) {
 
 static Local *add_local(Token name, int reg, bool is_const) {
     if (current->local_count >= MAX_LOCALS) {
-        error_at(&name, "Too many local variables in one function.");
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "This function has more than %d local variables.", MAX_LOCALS);
+        error_at(&name, message);
+        mg_diag_hint("Move part of the function into another function, or group values in "
+                     "a dict or struct.");
         return NULL;
     }
     Local *local = &current->locals[current->local_count++];
@@ -511,6 +583,7 @@ static Local *add_local(Token name, int reg, bool is_const) {
     local->is_captured = false;
     local->struct_decl = NULL;
     local->enum_decl = NULL;
+    local->declared_as = NULL;
     return local;
 }
 
@@ -590,7 +663,7 @@ static void register_builtins(void) {
         "print", "len", "push", "type", "tostring", "tonumber",
         "assert", "error", "input",
         "Err", "Error",
-        "math", "string", "array", "dict", "io", "fs", "path",
+        "math", "bit", "string", "array", "dict", "io", "fs", "path",
         "os", "process", "task", "vm", "coroutine",
         "__builtin_print", "__builtin_len", "__builtin_push", "__builtin_type",
         "__builtin_tostring", "__builtin_tonumber", "__builtin_error",
@@ -672,8 +745,12 @@ static int add_upvalue(Compiler *compiler, int index, bool is_local) {
         }
     }
     if (count >= MAX_UPVALUES) {
-        Token token = {TOKEN_ERROR, "", 0, 0};
-        error_at(&token, "Too many captured variables in one function.");
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "This function uses more than %d variables from outer functions.",
+                 MAX_UPVALUES);
+        error_here(message);
+        mg_diag_hint("Pass some of them in as parameters, or group them in a dict.");
         return 0;
     }
     compiler->upvalues[count].index = index;
@@ -724,6 +801,10 @@ static void compiler_init(Compiler *compiler, VM *vm, FunctionType type, Token *
     compiler->loop_start = -1;
     compiler->loop_scope_depth = -1;
     compiler->break_jumps = NULL;
+    compiler->continue_forward = false;
+    compiler->continue_jumps = NULL;
+    compiler->continue_count = 0;
+    compiler->continue_capacity = 0;
     compiler->break_count = 0;
     compiler->break_capacity = 0;
     compiler->error_handler_reg = -1;
@@ -745,6 +826,7 @@ static void compiler_init(Compiler *compiler, VM *vm, FunctionType type, Token *
     compiler->owned_string_count = 0;
     compiler->owned_string_capacity = 0;
     compiler->self_call_safe = false;
+    compiler->hoisted_count = 0;
     compiler->module_mode = false;
     compiler->module_exports_reg = -1;
     compiler->struct_decls = NULL;
@@ -813,6 +895,286 @@ static int compile_null(ASTNode *node) {
     return reg;
 }
 
+/* ========================================================================
+ * Loop constants
+ *
+ * A constant that a loop body reads through a register, such as the false
+ * in flags[j] = false or the 1000000 in while i < 1000000, is loaded once
+ * before the loop into a hidden local instead of on every iteration. Only
+ * operand positions use it (compile_operand): their instruction reads the
+ * register and never writes it.
+ * ======================================================================== */
+static bool is_constant_node(ASTNode *node) {
+    return node && (node->type == NODE_NUMBER || node->type == NODE_STRING ||
+                    node->type == NODE_BOOL || node->type == NODE_NULL);
+}
+
+static bool same_constant(ASTNode *a, ASTNode *b) {
+    if (a->type != b->type) return false;
+    switch (a->type) {
+        case NODE_NUMBER:
+            return memcmp(&a->as.number.value, &b->as.number.value, sizeof(double)) == 0;
+        case NODE_STRING:
+            return a->as.string.length == b->as.string.length &&
+                   memcmp(a->as.string.value, b->as.string.value,
+                          (size_t)a->as.string.length) == 0;
+        case NODE_BOOL:
+            return a->as.boolean.value == b->as.boolean.value;
+        default:
+            return true;
+    }
+}
+
+static int hoisted_constant_reg(ASTNode *node) {
+    if (!is_constant_node(node)) return -1;
+    for (int i = current->hoisted_count - 1; i >= 0; i--) {
+        if (same_constant(current->hoisted_nodes[i], node)) return current->hoisted_regs[i];
+    }
+    return -1;
+}
+
+/* An operand: a hoisted constant's register, or the expression compiled. */
+static int compile_operand(ASTNode *node) {
+    int reg = hoisted_constant_reg(node);
+    return reg >= 0 ? reg : compile_node(node);
+}
+
+typedef struct {
+    ASTNode *nodes[MAX_HOISTED_CONSTANTS];
+    int count;
+} HoistList;
+
+static void hoist_candidate(HoistList *list, ASTNode *node) {
+    if (!is_constant_node(node) || list->count >= MAX_HOISTED_CONSTANTS) return;
+    for (int i = 0; i < list->count; i++) {
+        if (same_constant(list->nodes[i], node)) return;
+    }
+    list->nodes[list->count++] = node;
+}
+
+static bool is_comparison_op(MgTokenType op) {
+    return op == TOKEN_EQUAL_EQUAL || op == TOKEN_BANG_EQUAL || op == TOKEN_LESS ||
+           op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER || op == TOKEN_GREATER_EQUAL;
+}
+
+static bool number_fits_i8(ASTNode *node, int *out);
+
+/* Whether compile_binary loads this constant operand into a register: it
+   folds two numbers, and gives small numbers and number right operands of
+   arithmetic their own instructions. */
+static bool binary_operand_needs_register(ASTNode *binary, ASTNode *operand) {
+    ASTNode *left = binary->as.binary.left;
+    ASTNode *right = binary->as.binary.right;
+    MgTokenType op = binary->as.binary.op;
+    int imm;
+    if (left->type == NODE_NUMBER && right->type == NODE_NUMBER) return false;
+    if (operand == left) {
+        if (left->type == NODE_NUMBER && number_fits_i8(left, &imm) &&
+            (op == TOKEN_PLUS || op == TOKEN_STAR)) {
+            return false;
+        }
+        return true;
+    }
+    if (right->type != NODE_NUMBER) return true;
+    if (number_fits_i8(right, &imm)) return false;
+    return is_comparison_op(op);
+}
+
+static bool is_push_call(ASTNode *node);
+
+/* Collects the constants a loop body (and its condition) reads in operand
+   positions, without entering function bodies. */
+static void hoist_scan(ASTNode *node, HoistList *list) {
+    if (!node || list->count >= MAX_HOISTED_CONSTANTS) return;
+    switch (node->type) {
+        case NODE_BLOCK:
+            for (int i = 0; i < node->as.block.stmts.count; i++) {
+                hoist_scan(node->as.block.stmts.nodes[i], list);
+            }
+            break;
+        case NODE_EXPRESSION_STMT:
+            hoist_scan(node->as.expr_stmt.expr, list);
+            break;
+        case NODE_ASSIGN:
+            if (node->as.assign.target->type == NODE_INDEX) {
+                ASTNode *target = node->as.assign.target;
+                hoist_scan(target->as.index_expr.object, list);
+                if (target->as.index_expr.index->type != NODE_STRING) {
+                    hoist_candidate(list, target->as.index_expr.index);
+                }
+                hoist_scan(target->as.index_expr.index, list);
+                hoist_candidate(list, node->as.assign.value);
+            }
+            hoist_scan(node->as.assign.value, list);
+            break;
+        case NODE_FIELD_SET:
+            hoist_scan(node->as.field_set.object, list);
+            hoist_candidate(list, node->as.field_set.value);
+            hoist_scan(node->as.field_set.value, list);
+            break;
+        case NODE_LET:
+        case NODE_CONST:
+            hoist_scan(node->as.var_decl.initializer, list);
+            break;
+        case NODE_IF:
+            hoist_scan(node->as.if_stmt.condition, list);
+            hoist_scan(node->as.if_stmt.then_branch, list);
+            hoist_scan(node->as.if_stmt.else_branch, list);
+            break;
+        case NODE_LOOP:
+            hoist_scan(node->as.loop_stmt.condition, list);
+            hoist_scan(node->as.loop_stmt.body, list);
+            break;
+        case NODE_FOR_RANGE:
+            hoist_scan(node->as.for_range.body, list);
+            break;
+        case NODE_FOR_IN:
+            hoist_scan(node->as.for_in.body, list);
+            break;
+        case NODE_CALL:
+            if (is_push_call(node)) hoist_candidate(list, node->as.call.args.nodes[1]);
+            for (int i = 0; i < node->as.call.args.count; i++) {
+                hoist_scan(node->as.call.args.nodes[i], list);
+            }
+            break;
+        case NODE_BINARY:
+            if (is_constant_node(node->as.binary.left) &&
+                binary_operand_needs_register(node, node->as.binary.left)) {
+                hoist_candidate(list, node->as.binary.left);
+            }
+            if (is_constant_node(node->as.binary.right) &&
+                binary_operand_needs_register(node, node->as.binary.right)) {
+                hoist_candidate(list, node->as.binary.right);
+            }
+            hoist_scan(node->as.binary.left, list);
+            hoist_scan(node->as.binary.right, list);
+            break;
+        case NODE_UNARY:
+            hoist_scan(node->as.unary.operand, list);
+            break;
+        case NODE_LOGICAL:
+            hoist_scan(node->as.logical.left, list);
+            hoist_scan(node->as.logical.right, list);
+            break;
+        case NODE_INDEX:
+            hoist_scan(node->as.index_expr.object, list);
+            if (node->as.index_expr.index->type == NODE_NUMBER) {
+                hoist_candidate(list, node->as.index_expr.index);
+            }
+            hoist_scan(node->as.index_expr.index, list);
+            break;
+        default:
+            break;
+    }
+}
+
+/* Loads the constants a loop reads in operand positions into hidden locals
+   before the loop starts. Returns the hoisted count to restore once the
+   loop is compiled; the hidden locals belong to the current scope. */
+static int hoist_loop_constants(ASTNode *condition, ASTNode *body, int line) {
+    int saved = current->hoisted_count;
+    HoistList list;
+    list.count = 0;
+    hoist_scan(condition, &list);
+    hoist_scan(body, &list);
+    static const Token hidden = {TOKEN_IDENTIFIER, "#constant", 9, 0};
+    for (int i = 0; i < list.count; i++) {
+        ASTNode *node = list.nodes[i];
+        if (current->hoisted_count >= MAX_HOISTED_CONSTANTS ||
+            current->next_reg >= MAX_REGISTERS - 32) {
+            break;
+        }
+        if (hoisted_constant_reg(node) >= 0) continue;
+        int reg = alloc_reg();
+        if (node->type == NODE_NUMBER) {
+            emit(ENCODE_ABx(OP_LOADK, reg, make_constant(NUMBER_VAL(node->as.number.value))), line);
+        } else if (node->type == NODE_STRING) {
+            int k = string_constant(current->vm, node->as.string.value, node->as.string.length);
+            emit(ENCODE_ABx(OP_LOADK, reg, k), line);
+        } else if (node->type == NODE_BOOL) {
+            emit(ENCODE_ABC(OP_LOADBOOL, reg, node->as.boolean.value ? 1 : 0, 0), line);
+        } else {
+            emit(ENCODE_ABC(OP_LOADNIL, reg, 0, 0), line);
+        }
+        add_local(hidden, reg, true);
+        current->hoisted_nodes[current->hoisted_count] = node;
+        current->hoisted_regs[current->hoisted_count] = reg;
+        current->hoisted_count++;
+    }
+    return saved;
+}
+
+static bool token_is(Token *token, const char *text) {
+    size_t length = strlen(text);
+    return (size_t)token->length == length && memcmp(token->start, text, length) == 0;
+}
+
+/* Names from other languages and what Magnesium writes instead. */
+static const char *other_language_hint(Token *name) {
+    if (token_is(name, "function") || token_is(name, "def") || token_is(name, "func") ||
+        token_is(name, "fun")) {
+        return "Declare a function with 'fn', as in 'fn add(a, b) return a + b end'.";
+    }
+    if (token_is(name, "var") || token_is(name, "local")) {
+        return "Declare a variable with 'let', as in 'let count = 0'.";
+    }
+    if (token_is(name, "nil") || token_is(name, "None") || token_is(name, "undefined") ||
+        token_is(name, "NULL") || token_is(name, "nullptr")) {
+        return "Magnesium writes it 'null'.";
+    }
+    if (token_is(name, "elif") || token_is(name, "elsif")) {
+        return "Write 'elseif'.";
+    }
+    if (token_is(name, "this")) {
+        return "Magnesium calls it 'self', and a method takes it as its first parameter: "
+               "'fn Point.length(self)'.";
+    }
+    if (token_is(name, "self")) {
+        return "A method takes 'self' as its first parameter: 'fn Point.length(self)'.";
+    }
+    if (token_is(name, "println") || token_is(name, "puts") || token_is(name, "console")) {
+        return "Write 'print(...)'.";
+    }
+    return NULL;
+}
+
+/* The error for a name that is not a variable here, with the closest name
+   that is. */
+static void undefined_name_error(Token *name) {
+    current->had_error = true;
+    mg_diag_error(name->start, name->length, name->line, "Undefined variable '%.*s'.",
+                  name->length, name->start);
+    mg_diag_label("not found");
+
+    const char *hint = other_language_hint(name);
+    if (hint) {
+        mg_diag_hint("%s", hint);
+        return;
+    }
+    MgSuggestion suggestion;
+    mg_suggest_begin(&suggestion, name->start, name->length);
+    for (Compiler *compiler = current; compiler; compiler = compiler->enclosing) {
+        for (int i = compiler->local_count - 1; i >= 0; i--) {
+            Token *local = &compiler->locals[i].name;
+            mg_suggest_offer(&suggestion, local->start, local->length);
+        }
+    }
+    Compiler *root = get_root_compiler();
+    for (int i = 0; i < root->global_count; i++) {
+        mg_suggest_offer(&suggestion, root->globals[i]->chars, root->globals[i]->length);
+    }
+    static const char *const literals[] = {"true", "false", "null"};
+    for (int i = 0; i < 3; i++) {
+        mg_suggest_offer(&suggestion, literals[i], (int)strlen(literals[i]));
+    }
+    if (suggestion.best) {
+        mg_diag_hint("The closest name is '%.*s'.", suggestion.best_length, suggestion.best);
+    } else {
+        mg_diag_hint("Declare it first with 'let %.*s = ...', or check the spelling.",
+                     name->length, name->start);
+    }
+}
+
 static int compile_identifier(ASTNode *node) {
     Token *name = &node->as.identifier.name;
 
@@ -844,7 +1206,7 @@ static int compile_identifier(ASTNode *node) {
     }
 
     /* Not a local, upvalue or known global: a compile error */
-    error_at(name, "Undefined variable.");
+    undefined_name_error(name);
     int reg = alloc_reg();
     int k = identifier_constant(current->vm, name);
     emit(ENCODE_ABx(OP_GETGLOBAL, reg, k), node->line);
@@ -880,7 +1242,7 @@ static bool compile_identifier_into(ASTNode *node, int dest) {
         return true;
     }
 
-    error_at(name, "Undefined variable.");
+    undefined_name_error(name);
     int k = identifier_constant(current->vm, name);
     emit(ENCODE_ABx(OP_GETGLOBAL, dest, k), node->line);
     return true;
@@ -987,7 +1349,7 @@ no_fold:;
         return dest;
     }
 
-    int left = compile_node(node->as.binary.left);
+    int left = compile_operand(node->as.binary.left);
     int dest = alloc_reg();
 
     if (node->as.binary.right->type == NODE_NUMBER) {
@@ -1035,7 +1397,7 @@ no_fold:;
     }
 
 compile_right_register: ;
-    int right = compile_node(node->as.binary.right);
+    int right = compile_operand(node->as.binary.right);
     switch (node->as.binary.op) {
         case TOKEN_PLUS:
             emit(ENCODE_ABC(OP_ADD, dest, left, right), node->line);
@@ -1074,10 +1436,9 @@ compile_right_register: ;
         case TOKEN_DOT_DOT_EQUAL: {
             /* The parser turns `for x in a..b` into a range loop; a range
                anywhere else has no value. */
-            Token token = {node->as.binary.op,
-                           node->as.binary.op == TOKEN_DOT_DOT ? ".." : "..=",
-                           node->as.binary.op == TOKEN_DOT_DOT ? 2 : 3, node->line};
-            error_at(&token, "A range can only follow 'in' in a for loop, as in 'for i in 0..10'.");
+            error_node(node, "A range can only be used in a for loop.");
+            mg_diag_hint("To make an array of numbers, push them in a loop: "
+                         "'for i in 0..10 push(list, i) end'.");
             break;
         }
         default:
@@ -1088,7 +1449,17 @@ compile_right_register: ;
     return dest;
 }
 
+static bool compile_binary_into_body(ASTNode *node, int dest);
+
 static bool compile_binary_into(ASTNode *node, int dest) {
+    ASTNode *saved_focus = focus_node;
+    if (node->start) focus_node = node;
+    bool done = compile_binary_into_body(node, dest);
+    focus_node = saved_focus;
+    return done;
+}
+
+static bool compile_binary_into_body(ASTNode *node, int dest) {
     int imm_left;
     if (number_fits_i8(node->as.binary.left, &imm_left) &&
         (node->as.binary.op == TOKEN_PLUS || node->as.binary.op == TOKEN_STAR)) {
@@ -1146,7 +1517,7 @@ static bool compile_binary_into(ASTNode *node, int dest) {
         return true;
     }
 
-    int left = compile_node(node->as.binary.left);
+    int left = compile_operand(node->as.binary.left);
 
     if (node->as.binary.right->type == NODE_NUMBER) {
         int imm;
@@ -1186,7 +1557,7 @@ static bool compile_binary_into(ASTNode *node, int dest) {
         }
     }
 
-    int right = compile_node(node->as.binary.right);
+    int right = compile_operand(node->as.binary.right);
 
     switch (node->as.binary.op) {
         case TOKEN_PLUS:          emit(ENCODE_ABC(OP_ADD, dest, left, right), node->line); break;
@@ -1210,7 +1581,17 @@ static bool compile_binary_into(ASTNode *node, int dest) {
     return true;
 }
 
+static bool compile_node_into_reg_body(ASTNode *node, int dest);
+
 static bool compile_node_into_reg(ASTNode *node, int dest) {
+    ASTNode *saved_focus = focus_node;
+    if (node->start) focus_node = node;
+    bool done = compile_node_into_reg_body(node, dest);
+    focus_node = saved_focus;
+    return done;
+}
+
+static bool compile_node_into_reg_body(ASTNode *node, int dest) {
     switch (node->type) {
         case NODE_NUMBER:
         case NODE_STRING:
@@ -1450,14 +1831,26 @@ static void free_compiler_owned_strings(Compiler *compiler) {
     free(compiler->owned_strings);
 }
 
+static bool call_args_are_safe(NodeList *args);
+static void compile_node_to(ASTNode *node, int dest);
+
 static int compile_inline_call(ASTNode *node, InlineCandidate *candidate) {
     ASTNode *fn_decl = candidate->fn_decl;
     int arg_count = node->as.call.args.count;
     if (arg_count != fn_decl->as.fn_decl.param_count) return -1;
 
+    /* A parameter can stand for the variable passed to it, unless a later
+       argument could run code that changes that variable: then each
+       argument is copied when it is evaluated, as in a real call. */
+    bool copy_args = !call_args_are_safe(&node->as.call.args);
     int arg_regs[8];
     for (int i = 0; i < arg_count; i++) {
-        arg_regs[i] = compile_node(node->as.call.args.nodes[i]);
+        if (copy_args) {
+            arg_regs[i] = alloc_reg();
+            compile_node_to(node->as.call.args.nodes[i], arg_regs[i]);
+        } else {
+            arg_regs[i] = compile_node(node->as.call.args.nodes[i]);
+        }
     }
 
     int saved_local_count = current->local_count;
@@ -1475,8 +1868,6 @@ static bool token_matches_string(Token *token, ObjString *string) {
            token->length == string->length &&
            memcmp(token->start, string->chars, token->length) == 0;
 }
-
-static bool call_args_are_safe(NodeList *args);
 
 static bool call_arg_is_safe(ASTNode *expr) {
     if (!expr) return false;
@@ -1579,11 +1970,15 @@ static bool compile_local_update_fused_term(ASTNode *expr, MgTokenType update_op
             int obj = compile_node(inner->as.index_expr.object);
             int err_reg = alloc_reg();
             /* The update handles the TESTERRJMP that follows (see the VM),
-               which gets the error in a register of its own. */
+               which gets the error in a register of its own. Its errors
+               point at the '?'. */
+            ASTNode *saved_focus = focus_node;
+            if (expr->start) focus_node = expr;
             emit(ENCODE_ABC(update_op == TOKEN_PLUS ? OP_ADDLOCAL_FIELD_PROP
                                                     : OP_SUBLOCAL_FIELD_PROP,
                             target_reg, obj, field_k), expr->line);
             compile_fused_error_path(err_reg, expr->line);
+            focus_node = saved_focus;
             free_temp(err_reg);
             free_temp(obj);
             return true;
@@ -1745,16 +2140,65 @@ static bool local_update_chain_has_fused_term(ASTNode *expr, Token *target) {
            local_update_term_can_fuse(expr->as.binary.right);
 }
 
+/* True for instructions that write R[A] and read nothing they write. */
+static bool writes_only_a(OpCode op) {
+    switch (op) {
+        case OP_LOADK: case OP_LOADNIL:
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: case OP_NEG:
+        case OP_ADDK: case OP_SUBK: case OP_MULK: case OP_DIVK: case OP_MODK:
+        case OP_ADDI: case OP_SUBI: case OP_MULI: case OP_DIVI: case OP_MODI:
+        case OP_EQ: case OP_NEQ: case OP_LT: case OP_LE:
+        case OP_EQI: case OP_NEQI: case OP_LTI: case OP_LEI: case OP_GTI: case OP_GEI:
+        case OP_NOT: case OP_NEWARRAY: case OP_NEWDICT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* Compiles node into dest, such as a call's argument slot, at this point in
+   the evaluation order. An arithmetic, comparison or `not` expression, or an
+   empty array or dict literal, ends with the one instruction that writes its
+   result, and nothing jumps past it, so that instruction writes dest
+   directly instead of a temporary that is then copied. */
+static void compile_node_to(ASTNode *node, int dest) {
+    if (compile_simple_into(node, dest)) return;
+    int reg = compile_node(node);
+    if (reg == dest) return;
+    Chunk *chunk = current_chunk();
+    if ((node->type == NODE_BINARY || node->type == NODE_UNARY ||
+         node->type == NODE_ARRAY_LITERAL || node->type == NODE_DICT_LITERAL) &&
+        reg == current->next_reg - 1 && is_temp_reg(reg) && chunk->count > 0) {
+        Instruction last = chunk->code[chunk->count - 1];
+        if (GET_A(last) == (Instruction)reg && writes_only_a((OpCode)GET_OPCODE(last))) {
+            chunk->code[chunk->count - 1] =
+                (last & ~((Instruction)0xFF << 8)) | ((Instruction)dest << 8);
+            free_temp(reg);
+            return;
+        }
+    }
+    emit(ENCODE_ABC(OP_MOVE, dest, reg, 0), node->line);
+    free_temp(reg);
+}
+
+/* push(array, value) with the built-in push. */
+static bool is_push_call(ASTNode *node) {
+    return node->as.call.args.count == 2 &&
+           node->as.call.callee->type == NODE_IDENTIFIER &&
+           is_push_name(&node->as.call.callee->as.identifier.name) &&
+           !get_root_compiler()->push_shadowed &&
+           !resolve_local_in_chain(current, &node->as.call.callee->as.identifier.name);
+}
+
 static int compile_call(ASTNode *node) {
     int arg_count = node->as.call.args.count;
     bool is_method_call = (node->as.call.callee->type == NODE_FIELD_GET);
     int max_args = is_method_call ? UINT8_MAX - 1 : UINT8_MAX;
     if (arg_count > max_args) {
-        Token token = {TOKEN_LEFT_PAREN, "(", 1, node->line};
-        error_at(&token,
-                 is_method_call
-                     ? "A method call supports at most 254 explicit arguments."
-                     : "A function call supports at most 255 arguments.");
+        error_node(node, is_method_call
+                             ? "A method call takes at most 254 arguments."
+                             : "A function call takes at most 255 arguments.");
+        mg_diag_hint("Pass the values in an array or dict instead.");
         arg_count = max_args;
     }
 
@@ -1833,7 +2277,7 @@ static int compile_call(ASTNode *node) {
         !get_root_compiler()->push_shadowed &&
         !resolve_local_in_chain(current, &node->as.call.callee->as.identifier.name)) {
         int array_reg = compile_node(node->as.call.args.nodes[0]);
-        int value_reg = compile_node(node->as.call.args.nodes[1]);
+        int value_reg = compile_operand(node->as.call.args.nodes[1]);
         emit(ENCODE_ABC(OP_ARRAY_PUSH, array_reg, value_reg, 0), node->line);
         free_temp(value_reg);
         free_temp(array_reg);
@@ -1889,63 +2333,27 @@ static int compile_call(ASTNode *node) {
     int saved_next_reg = current->next_reg;
     current->next_reg = base + total_args + 1;
 
-    int obj_reg = -1;
-    int callee;
-    if (direct_self_call || direct_local_callee != -1 || global_call_k != -1) {
-        callee = base;
-    } else if (is_method_call) {
+    /* The callee, the receiver and the arguments go into their slots in
+       source order, so a later argument that changes a variable cannot
+       change an earlier one. CALLSELF, CALLR and CALLG name their callee. */
+    if (is_method_call) {
         ASTNode *fg = node->as.call.callee;
         mcallfield_k = identifier_constant(current->vm, &fg->as.field_get.name);
         use_mcallfield = (mcallfield_k <= 255);
-        obj_reg = compile_node(fg->as.field_get.object);
-        if (use_mcallfield) {
-            callee = base;
-        } else {
-            callee = alloc_reg();
-            emit_getfield_k(callee, obj_reg, mcallfield_k, node->line);
+        compile_node_to(fg->as.field_get.object, base + 1);
+        if (!use_mcallfield) {
+            emit_getfield_k(base, base + 1, mcallfield_k, node->line);
         }
-    } else {
-        if (compile_simple_into(node->as.call.callee, base)) {
-            callee = base;
-        } else {
-            callee = compile_node(node->as.call.callee);
-        }
+    } else if (!direct_self_call && direct_local_callee == -1 && global_call_k == -1) {
+        compile_node_to(node->as.call.callee, base);
     }
 
-    int arg_regs[256];
     for (int i = 0; i < arg_count; i++) {
-        int expected = base + 1 + i + (is_method_call ? 1 : 0);
-        if (compile_simple_into(node->as.call.args.nodes[i], expected)) {
-            arg_regs[i] = expected;
-        } else {
-            arg_regs[i] = compile_node(node->as.call.args.nodes[i]);
-        }
+        compile_node_to(node->as.call.args.nodes[i],
+                        base + 1 + i + (is_method_call ? 1 : 0));
     }
 
     current->next_reg = saved_next_reg;
-
-    if (callee != base) {
-        emit(ENCODE_ABC(OP_MOVE, base, callee, 0), node->line);
-    }
-
-    if (is_method_call) {
-        if (obj_reg != base + 1) {
-            emit(ENCODE_ABC(OP_MOVE, base + 1, obj_reg, 0), node->line);
-        }
-        for (int i = 0; i < arg_count; i++) {
-            int expected = base + 2 + i;
-            if (arg_regs[i] != expected) {
-                emit(ENCODE_ABC(OP_MOVE, expected, arg_regs[i], 0), node->line);
-            }
-        }
-    } else {
-        for (int i = 0; i < arg_count; i++) {
-            int expected = base + 1 + i;
-            if (arg_regs[i] != expected) {
-                emit(ENCODE_ABC(OP_MOVE, expected, arg_regs[i], 0), node->line);
-            }
-        }
-    }
 
     if (direct_self_call) {
         emit(ENCODE_ABC(OP_CALLSELF, base, total_args, 2), node->line);
@@ -1961,26 +2369,31 @@ static int compile_call(ASTNode *node) {
     return base;
 }
 
+static int compile_call_with_expected_body(ASTNode *node, int expected_returns);
+
 static int compile_call_with_expected(ASTNode *node, int expected_returns) {
+    ASTNode *saved_focus = focus_node;
+    if (node->start) focus_node = node;
+    int base = compile_call_with_expected_body(node, expected_returns);
+    focus_node = saved_focus;
+    return base;
+}
+
+static int compile_call_with_expected_body(ASTNode *node, int expected_returns) {
     bool is_method_call = (node->as.call.callee->type == NODE_FIELD_GET);
     int arg_count = node->as.call.args.count;
     int max_args = is_method_call ? UINT8_MAX - 1 : UINT8_MAX;
     if (arg_count > max_args) {
-        Token token = {TOKEN_LEFT_PAREN, "(", 1, node->line};
-        error_at(&token,
-                 is_method_call
-                     ? "A method call supports at most 254 explicit arguments."
-                     : "A function call supports at most 255 arguments.");
+        error_node(node, is_method_call
+                             ? "A method call takes at most 254 arguments."
+                             : "A function call takes at most 255 arguments.");
+        mg_diag_hint("Pass the values in an array or dict instead.");
         arg_count = max_args;
     }
     if (expected_returns < 0 || expected_returns > UINT8_MAX - 1) {
-        Token token = {TOKEN_LEFT_PAREN, "(", 1, node->line};
-        error_at(&token,
-                 "A call supports at most 254 requested return values.");
+        error_node(node, "A call can assign at most 254 values.");
         expected_returns = expected_returns < 0 ? 0 : UINT8_MAX - 1;
     }
-    int obj_reg = -1;
-    int callee = -1;
     int mcallfield_k = -1;
     bool use_mcallfield0 = false;
 
@@ -1991,7 +2404,7 @@ static int compile_call_with_expected(ASTNode *node, int expected_returns) {
         !get_root_compiler()->push_shadowed &&
         !resolve_local_in_chain(current, &node->as.call.callee->as.identifier.name)) {
         int array_reg = compile_node(node->as.call.args.nodes[0]);
-        int value_reg = compile_node(node->as.call.args.nodes[1]);
+        int value_reg = compile_operand(node->as.call.args.nodes[1]);
         emit(ENCODE_ABC(OP_ARRAY_PUSH, array_reg, value_reg, 0), node->line);
         free_temp(value_reg);
         free_temp(array_reg);
@@ -2004,53 +2417,33 @@ static int compile_call_with_expected(ASTNode *node, int expected_returns) {
         return dest;
     }
 
+    int total_args = arg_count + (is_method_call ? 1 : 0);
+    int base = alloc_reg();
+    int slots_after_base = total_args > expected_returns - 1 ? total_args : expected_returns - 1;
+    for (int i = 0; i < slots_after_base; i++) alloc_reg();
+    int saved_next_reg = current->next_reg;
+
+    /* As in compile_call, everything goes into its slot in source order. */
     if (is_method_call) {
         ASTNode *fg = node->as.call.callee;
-        obj_reg = compile_node(fg->as.field_get.object);
+        compile_node_to(fg->as.field_get.object, base + 1);
         int k = identifier_constant(current->vm, &fg->as.field_get.name);
         if (expected_returns == 0 && k <= 255) {
             use_mcallfield0 = true;
             mcallfield_k = k;
         } else {
-            callee = alloc_reg();
-            emit_getfield_k(callee, obj_reg, k, node->line);
+            emit_getfield_k(base, base + 1, k, node->line);
         }
     } else {
-        callee = compile_node(node->as.call.callee);
+        compile_node_to(node->as.call.callee, base);
     }
 
-    int arg_regs[256];
     for (int i = 0; i < arg_count; i++) {
-        arg_regs[i] = compile_node(node->as.call.args.nodes[i]);
+        compile_node_to(node->as.call.args.nodes[i],
+                        base + 1 + i + (is_method_call ? 1 : 0));
     }
 
-    int total_args = arg_count + (is_method_call ? 1 : 0);
-    int base = alloc_reg();
-    int slots_after_base = total_args > expected_returns - 1 ? total_args : expected_returns - 1;
-    for (int i = 0; i < slots_after_base; i++) alloc_reg();
-
-    if (!use_mcallfield0 && callee != base) {
-        emit(ENCODE_ABC(OP_MOVE, base, callee, 0), node->line);
-    }
-
-    if (is_method_call) {
-        if (obj_reg != base + 1) {
-            emit(ENCODE_ABC(OP_MOVE, base + 1, obj_reg, 0), node->line);
-        }
-        for (int i = 0; i < arg_count; i++) {
-            int expected = base + 2 + i;
-            if (arg_regs[i] != expected) {
-                emit(ENCODE_ABC(OP_MOVE, expected, arg_regs[i], 0), node->line);
-            }
-        }
-    } else {
-        for (int i = 0; i < arg_count; i++) {
-            int expected = base + 1 + i;
-            if (arg_regs[i] != expected) {
-                emit(ENCODE_ABC(OP_MOVE, expected, arg_regs[i], 0), node->line);
-            }
-        }
-    }
+    current->next_reg = saved_next_reg;
 
     if (use_mcallfield0) {
         emit(ENCODE_ABC(OP_MCALLFIELD0, base, total_args, mcallfield_k), node->line);
@@ -2083,7 +2476,7 @@ static int compile_index_op(ASTNode *node, OpCode op) {
         free_temp(obj);
         return dest;
     }
-    int idx = compile_node(node->as.index_expr.index);
+    int idx = compile_operand(node->as.index_expr.index);
     int dest = alloc_reg();
     if (op == OP_GETINDEX_TRY) {
         alloc_reg();
@@ -2192,9 +2585,9 @@ static void compile_error_path(int err_reg, int line, bool fused) {
         }
         if (current_chunk()->count - no_err_jump - 1 != MG_FUSED_ERROR_PATH_WORDS) {
             /* An internal error: error_path_is_plain() let a longer path through. */
-            fprintf(stderr, "[line %d] The error path of a fused '?' is not %d instructions.\n",
-                    line, MG_FUSED_ERROR_PATH_WORDS);
             current->had_error = true;
+            mg_diag_error(NULL, 0, line, "Internal compiler error: the error path of a fused "
+                          "'?' is not %d instructions.", MG_FUSED_ERROR_PATH_WORDS);
         }
     }
 
@@ -2223,8 +2616,8 @@ static int compile_try(ASTNode *node) {
         return value_reg;
     }
 
-    Token token = {TOKEN_QUESTION, "?", 1, node->line};
-    error_at(&token, "'?' supports fallible lookups and calls.");
+    error_node(node, "'?' only works after a call or a lookup.");
+    mg_diag_hint("It passes on the error from a call or lookup, as in 'f()?' or 'd[key]?'.");
     return compile_node(expr);
 }
 
@@ -2380,8 +2773,8 @@ static int compile_struct_literal(ASTNode *node) {
 }
 
 static int compile_interp_string(ASTNode *node) {
-    fprintf(stderr, "[line %d] Error: Interpolated string not supported in compiler (should be desugared by parser).\n", node->line);
-    current->had_error = true;
+    error_node(node, "Internal compiler error: an interpolated string reached the compiler "
+                     "without being taken apart by the parser.");
     int reg = alloc_reg();
     emit(ENCODE_ABC(OP_LOADNIL, reg, 0, 0), node->line);
     return reg;
@@ -2423,10 +2816,10 @@ static int compile_function(ASTNode *node, FunctionType type) {
     }
     compiler.defer_count = 0;
 
-    /* Implicit return null */
+    /* Implicit return null: RETURN with no values writes null to its own
+       register. */
     int nil_reg = alloc_reg();
-    emit(ENCODE_ABC(OP_LOADNIL, nil_reg, 0, 0), node->line);
-    emit(ENCODE_ABC(OP_RETURN, nil_reg, 1, 0), node->line);
+    emit(ENCODE_ABC(OP_RETURN, nil_reg, 0, 0), node->line);
 
     ObjFunction *fn = compiler.function;
     fn->reg_count = compiler.max_reg;  /* actual register count for stack sizing */
@@ -2462,7 +2855,17 @@ static int compile_function(ASTNode *node, FunctionType type) {
 /* ========================================================================
  * compile_node: dispatch an expression node, return result register
  * ======================================================================== */
+static int compile_node_body(ASTNode *node);
+
 static int compile_node(ASTNode *node) {
+    ASTNode *saved_focus = focus_node;
+    if (node->start) focus_node = node;
+    int reg = compile_node_body(node);
+    focus_node = saved_focus;
+    return reg;
+}
+
+static int compile_node_body(ASTNode *node) {
     switch (node->type) {
         case NODE_NUMBER:        return compile_number(node);
         case NODE_STRING:        return compile_string(node);
@@ -2482,11 +2885,13 @@ static int compile_node(ASTNode *node) {
         case NODE_DICT_LITERAL:    return compile_dict_literal(node);
         case NODE_STRUCT_LITERAL:  return compile_struct_literal(node);
         case NODE_FN_DECL:         return compile_function(node, FUNC_FUNCTION);
+        case NODE_REGISTER:        return node->as.reg_ref.reg;
         default:
             /* An internal error: fail the compile rather than drop the code. */
-            fprintf(stderr, "[line %d] Cannot compile node type %d as expression.\n",
-                    node->line, node->type);
             current->had_error = true;
+            mg_diag_error(node->start, node->length, node->line,
+                          "Internal compiler error: cannot compile node type %d as an "
+                          "expression.", node->type);
             return alloc_reg();
     }
 }
@@ -2494,20 +2899,47 @@ static int compile_node(ASTNode *node) {
 /* ========================================================================
  * Statement Compilation
  * ======================================================================== */
-static bool is_local_const(Compiler *compiler, Token *name) {
-    for (int i = compiler->local_count - 1; i >= 0; i--) {
-        if (identifiers_equal(name, &compiler->locals[i].name)) {
-            return compiler->locals[i].is_const;
+/* The local `name` refers to, searching outward from `compiler`, or NULL. */
+static Local *find_local_in_chain(Compiler *compiler, Token *name) {
+    for (Compiler *c = compiler; c != NULL; c = c->enclosing) {
+        for (int i = c->local_count - 1; i >= 0; i--) {
+            if (identifiers_equal(name, &c->locals[i].name)) return &c->locals[i];
         }
     }
-    return false;
+    return NULL;
 }
 
+/* Whether `name` refers to a constant. The nearest declaration decides, so
+   a variable inside a function may reuse the name of an outer constant. */
 static bool is_const_in_chain(Compiler *compiler, Token *name) {
-    for (Compiler *c = compiler; c != NULL; c = c->enclosing) {
-        if (is_local_const(c, name)) return true;
+    Local *local = find_local_in_chain(compiler, name);
+    return local && local->is_const;
+}
+
+static void const_assign_error(Token *name) {
+    current->had_error = true;
+    Local *local = find_local_in_chain(current, name);
+    if (local && local->enum_decl) {
+        mg_diag_error(name->start, name->length, name->line,
+                      "Cannot assign to '%.*s': it is an enum.", name->length, name->start);
+        return;
     }
-    return false;
+    const char *what = local && local->declared_as ? local->declared_as : "a constant";
+    mg_diag_error(name->start, name->length, name->line,
+                  "Cannot assign to '%.*s': it is %s.", name->length, name->start, what);
+    mg_diag_label("assigned here");
+    if (local && local->name.start) {
+        mg_diag_related(local->name.start, local->name.length, local->name.line,
+                        "declared as %s here", what);
+    }
+    if (!local || !local->declared_as) {
+        mg_diag_hint("Declare it with 'let' instead of 'const' if it needs to change.");
+    } else if (strcmp(local->declared_as, "a function") == 0) {
+        mg_diag_hint("For a function that can change, write 'let %.*s = fn(...) ... end'.",
+                     name->length, name->start);
+    } else {
+        mg_diag_hint("Copy it into a new variable with 'let' and change that.");
+    }
 }
 
 static bool emit_compound_binary(MgTokenType op, int dest, int left, int right,
@@ -2590,7 +3022,7 @@ static void compile_assign(ASTNode *node) {
     if (target->type == NODE_IDENTIFIER && !target->as.identifier.is_global) {
         Token *name = &target->as.identifier.name;
         if (is_const_in_chain(current, name)) {
-            error_at(name, "Cannot assign to constant.");
+            const_assign_error(name);
             return;
         }
         Local *local = resolve_local_entry(current, name);
@@ -2649,7 +3081,7 @@ static void compile_assign(ASTNode *node) {
         }
     }
 
-    int val = compile_node(node->as.assign.value);
+    int val = compile_operand(node->as.assign.value);
 
     if (target->type == NODE_IDENTIFIER) {
         Token *name = &target->as.identifier.name;
@@ -2677,10 +3109,10 @@ static void compile_assign(ASTNode *node) {
         }
         
         /* Error: assigning to undeclared local */
-        error_at(name, "Undefined variable.");
+        undefined_name_error(name);
     } else if (target->type == NODE_INDEX) {
         int obj = compile_node(target->as.index_expr.object);
-        int idx = compile_node(target->as.index_expr.index);
+        int idx = compile_operand(target->as.index_expr.index);
         emit(ENCODE_ABC(OP_SETINDEX, obj, idx, val), node->line);
     }
 }
@@ -2705,9 +3137,73 @@ static void compile_field_set(ASTNode *node) {
     }
 
     int obj = compile_node(node->as.field_set.object);
-    int val = compile_node(node->as.field_set.value);
+    int val = compile_operand(node->as.field_set.value);
     emit_field_set(node->as.field_set.object, obj, &node->as.field_set.name, val,
                    node->line);
+}
+
+/* Puts count values in consecutive registers and returns the first: one
+   per expression of a NODE_VALUE_LIST, or all the results of one call or try
+   block, or one expression's value followed by nulls. */
+static int compile_values(ASTNode *values, int count, int line) {
+    if (values->type == NODE_CALL) {
+        return compile_call_with_expected(values, count);
+    }
+    if (values->type == NODE_TRY_BLOCK) {
+        int base = compile_try_block(values);
+        for (int i = 2; i < count; i++) {
+            while (current->next_reg <= base + i) alloc_reg();
+            emit(ENCODE_ABC(OP_LOADNIL, base + i, 0, 0), line);
+        }
+        return base;
+    }
+    int base = current->next_reg;
+    for (int i = 0; i < count; i++) alloc_reg();
+    if (values->type == NODE_VALUE_LIST) {
+        for (int i = 0; i < count && i < values->as.value_list.items.count; i++) {
+            compile_node_to(values->as.value_list.items.nodes[i], base + i);
+        }
+        return base;
+    }
+    compile_node_to(values, base);
+    for (int i = 1; i < count; i++) {
+        emit(ENCODE_ABC(OP_LOADNIL, base + i, 0, 0), line);
+    }
+    return base;
+}
+
+/* a, b = <values>: computes every value, then assigns the targets from left
+   to right, each through the single-target assignment. */
+static void compile_multi_assign(ASTNode *node) {
+    int count = node->as.multi_assign.targets.count;
+    if (count > UINT8_MAX - 1) {
+        error_node(node, "An assignment can set at most 254 variables.");
+        return;
+    }
+    int base = compile_values(node->as.multi_assign.values, count, node->line);
+    for (int i = 0; i < count; i++) {
+        ASTNode *target = node->as.multi_assign.targets.nodes[i];
+        ASTNode value;
+        memset(&value, 0, sizeof(value));
+        value.type = NODE_REGISTER;
+        value.line = node->line;
+        value.as.reg_ref.reg = base + i;
+        ASTNode assign;
+        memset(&assign, 0, sizeof(assign));
+        assign.line = node->line;
+        if (target->type == NODE_FIELD_GET) {
+            assign.type = NODE_FIELD_SET;
+            assign.as.field_set.object = target->as.field_get.object;
+            assign.as.field_set.name = target->as.field_get.name;
+            assign.as.field_set.value = &value;
+            compile_field_set(&assign);
+        } else {
+            assign.type = NODE_ASSIGN;
+            assign.as.assign.target = target;
+            assign.as.assign.value = &value;
+            compile_assign(&assign);
+        }
+    }
 }
 
 static void compile_var_decl(ASTNode *node) {
@@ -2726,15 +3222,29 @@ static void compile_var_decl(ASTNode *node) {
     /* Multi-return: let a, b = func() */
     if (nnames > 1 && node->as.var_decl.initializer) {
         if (nnames > UINT8_MAX - 1) {
-            error_at(name,
-                     "A call can bind at most 254 return values in the current bytecode format.");
+            error_at(name, "A call can assign at most 254 values.");
             return;
         }
         /* A call or a try block fills every name. Any other initializer
            fills the first name, and the rest get null. */
         ASTNode *init = node->as.var_decl.initializer;
 
-        if (init->type == NODE_TRY_BLOCK) {
+        if (init->type == NODE_VALUE_LIST) {
+            int base = compile_values(init, nnames, node->line);
+            if (is_global) {
+                int k0 = identifier_constant(current->vm, name);
+                emit(ENCODE_ABx(OP_SETGLOBAL, base, k0), node->line);
+                for (int i = 1; i < nnames; i++) {
+                    int ki = identifier_constant(current->vm, &node->as.var_decl.extra_names[i - 1]);
+                    emit(ENCODE_ABx(OP_SETGLOBAL, base + i, ki), node->line);
+                }
+            } else {
+                add_local(*name, base, is_const);
+                for (int i = 1; i < nnames; i++) {
+                    add_local(node->as.var_decl.extra_names[i - 1], base + i, is_const);
+                }
+            }
+        } else if (init->type == NODE_TRY_BLOCK) {
             int base = compile_try_block(init);
             /*
              * A try block produces (value, error).  Keep general multi-binding
@@ -2859,9 +3369,13 @@ static void compile_var_decl(ASTNode *node) {
                 if (local) local->struct_decl = likely_struct(node->as.var_decl.initializer);
                 return;
             }
-            int val = compile_node(node->as.var_decl.initializer);
-            if (val != reg) {
-                emit(ENCODE_ABC(OP_MOVE, reg, val, 0), node->line);
+            if (current->error_handler_reg < 0) {
+                compile_node_to(node->as.var_decl.initializer, reg);
+            } else {
+                int val = compile_node(node->as.var_decl.initializer);
+                if (val != reg) {
+                    emit(ENCODE_ABC(OP_MOVE, reg, val, 0), node->line);
+                }
             }
             current->next_reg = reg + 1;
         } else {
@@ -2904,6 +3418,15 @@ static void add_break_jump(int offset) {
     current->break_jumps[current->break_count++] = offset;
 }
 
+static void add_continue_jump(int offset) {
+    if (current->continue_count >= current->continue_capacity) {
+        current->continue_capacity = current->continue_capacity < 8 ? 8 : current->continue_capacity * 2;
+        current->continue_jumps = mg_xrealloc(current->continue_jumps,
+                                              sizeof(int) * current->continue_capacity);
+    }
+    current->continue_jumps[current->continue_count++] = offset;
+}
+
 static void add_error_jump(int offset) {
     if (current->error_jump_count >= current->error_jump_capacity) {
         current->error_jump_capacity = current->error_jump_capacity < 4 ? 4 : current->error_jump_capacity * 2;
@@ -2929,6 +3452,16 @@ static bool node_contains_call(ASTNode *node) {
         case NODE_ASSIGN:
             return node_contains_call(node->as.assign.target) ||
                    node_contains_call(node->as.assign.value);
+        case NODE_VALUE_LIST:
+            for (int i = 0; i < node->as.value_list.items.count; i++) {
+                if (node_contains_call(node->as.value_list.items.nodes[i])) return true;
+            }
+            return false;
+        case NODE_MULTI_ASSIGN:
+            for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
+                if (node_contains_call(node->as.multi_assign.targets.nodes[i])) return true;
+            }
+            return node_contains_call(node->as.multi_assign.values);
         case NODE_FIELD_SET:
             return node_contains_call(node->as.field_set.value);
         case NODE_INDEX:
@@ -2957,10 +3490,12 @@ static bool node_contains_call(ASTNode *node) {
                    node_contains_call(node->as.if_stmt.then_branch) ||
                    node_contains_call(node->as.if_stmt.else_branch);
         case NODE_LOOP:
-            return node_contains_call(node->as.loop_stmt.body);
+            return node_contains_call(node->as.loop_stmt.condition) ||
+                   node_contains_call(node->as.loop_stmt.body);
         case NODE_FOR_RANGE:
             return node_contains_call(node->as.for_range.start) ||
                    node_contains_call(node->as.for_range.end) ||
+                   node_contains_call(node->as.for_range.step) ||
                    node_contains_call(node->as.for_range.body);
         case NODE_FOR_IN:
             return node_contains_call(node->as.for_in.iterable) ||
@@ -3006,6 +3541,20 @@ static bool node_calls_tostring_of_name(ASTNode *node, Token *name) {
         case NODE_ASSIGN:
             return node_calls_tostring_of_name(node->as.assign.target, name) ||
                    node_calls_tostring_of_name(node->as.assign.value, name);
+        case NODE_VALUE_LIST:
+            for (int i = 0; i < node->as.value_list.items.count; i++) {
+                if (node_calls_tostring_of_name(node->as.value_list.items.nodes[i], name)) {
+                    return true;
+                }
+            }
+            return false;
+        case NODE_MULTI_ASSIGN:
+            for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
+                if (node_calls_tostring_of_name(node->as.multi_assign.targets.nodes[i], name)) {
+                    return true;
+                }
+            }
+            return node_calls_tostring_of_name(node->as.multi_assign.values, name);
         case NODE_FIELD_SET:
             return node_calls_tostring_of_name(node->as.field_set.object, name) ||
                    node_calls_tostring_of_name(node->as.field_set.value, name);
@@ -3036,10 +3585,12 @@ static bool node_calls_tostring_of_name(ASTNode *node, Token *name) {
                    node_calls_tostring_of_name(node->as.if_stmt.then_branch, name) ||
                    node_calls_tostring_of_name(node->as.if_stmt.else_branch, name);
         case NODE_LOOP:
-            return node_calls_tostring_of_name(node->as.loop_stmt.body, name);
+            return node_calls_tostring_of_name(node->as.loop_stmt.condition, name) ||
+                   node_calls_tostring_of_name(node->as.loop_stmt.body, name);
         case NODE_FOR_RANGE:
             return node_calls_tostring_of_name(node->as.for_range.start, name) ||
                    node_calls_tostring_of_name(node->as.for_range.end, name) ||
+                   node_calls_tostring_of_name(node->as.for_range.step, name) ||
                    node_calls_tostring_of_name(node->as.for_range.body, name);
         case NODE_FOR_IN:
             return node_calls_tostring_of_name(node->as.for_in.iterable, name) ||
@@ -3054,13 +3605,109 @@ static bool node_calls_tostring_of_name(ASTNode *node, Token *name) {
     }
 }
 
+/* Instructions that take or skip the JMP word after them themselves. That
+   jump does not check for interrupts, so it must never point backward: a
+   loop it closed would miss deadlines, cancellation and hooks. */
+static bool takes_inline_jump(OpCode op) {
+    switch (op) {
+        case OP_EQI_TEST: case OP_NEQI_TEST: case OP_LTI_TEST: case OP_LEI_TEST:
+        case OP_GTI_TEST: case OP_GEI_TEST: case OP_MODI_EQI_TEST: case OP_MODI_NEQI_TEST:
+        case OP_ADD_GT_TEST: case OP_ADD_GE_TEST: case OP_SUB_GT_TEST: case OP_SUB_GE_TEST:
+        case OP_TESTSET:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* True when an instruction in [start, end) other than a plain JMP can go on
+   at end: a conditional jump to it, a fused test's own JMP to it, or a
+   LOADBOOL that skips the instruction just before it. Fusing that instruction with the back edge would leave end
+   outside the loop, so such a loop keeps its separate LOOP. */
+static bool branch_reaches(Chunk *chunk, int start, int end) {
+    for (int i = start; i < end; i++) {
+        Instruction inst = chunk->code[i];
+        switch (GET_OPCODE(inst)) {
+            case OP_TESTJMP:
+            case OP_TESTERRJMP:
+                if (i + 1 + GET_AsBx_sBx(inst) == end) return true;
+                break;
+            case OP_LOADBOOL:
+                if (GET_C(inst) && i + 2 == end) return true;
+                break;
+            default:
+                if (takes_inline_jump((OpCode)GET_OPCODE(inst)) && i + 1 < end &&
+                    i + 2 + GET_sBx(chunk->code[i + 1]) == end) {
+                    return true;
+                }
+                break;
+        }
+    }
+    return false;
+}
+
+/* True when the JMP at offset belongs to the fused test before it. */
+static bool is_inline_jump(int offset) {
+    return offset > 0 &&
+           takes_inline_jump((OpCode)GET_OPCODE(current_chunk()->code[offset - 1]));
+}
+
+/* Ends a loop body with the jump back to loop_start. A body whose last
+   statement is `n += <small number>` ends with that update and the jump as
+   one ADDI_LOOP, and a plain JMP to the end of the body goes straight to
+   loop_start. A fused test's own JMP keeps going through the back edge,
+   which checks for interrupts. */
+static void emit_loop_back(int loop_start, int line) {
+    int body_end = current_chunk()->count;
+    int loop_offset = body_end - loop_start + 1;
+
+    bool fused = false;
+    if (body_end > loop_start) {
+        Instruction last = current_chunk()->code[body_end - 1];
+        if (GET_OPCODE(last) == OP_ADDI && GET_A(last) == GET_B(last) && loop_offset <= 255 &&
+            !branch_reaches(current_chunk(), loop_start, body_end)) {
+            for (int i = loop_start; i < body_end - 1; i++) {
+                Instruction inst = current_chunk()->code[i];
+                if (GET_OPCODE(inst) == OP_JMP && !is_inline_jump(i)) {
+                    int target = i + 1 + GET_sBx(inst);
+                    if (target == body_end) {
+                        current_chunk()->code[i] = ENCODE_sBx(OP_JMP, loop_start - (i + 1));
+                    }
+                }
+            }
+            current_chunk()->code[body_end - 1] = ENCODE_ABC(OP_ADDI_LOOP, GET_A(last), GET_C(last) & 0xFF, loop_offset - 1);
+            fused = true;
+        }
+    }
+
+    if (!fused) {
+        for (int i = loop_start; i < body_end; i++) {
+            Instruction inst = current_chunk()->code[i];
+            if (GET_OPCODE(inst) == OP_JMP && !is_inline_jump(i)) {
+                int target = i + 1 + GET_sBx(inst);
+                if (target == body_end) {
+                    current_chunk()->code[i] = ENCODE_sBx(OP_JMP, loop_start - (i + 1));
+                }
+            }
+        }
+        emit(ENCODE_sBx(OP_LOOP, loop_offset), line);
+    }
+}
+
 static void compile_loop(ASTNode *node) {
     /* Save outer loop state */
+    bool outer_continue_forward = current->continue_forward;
+    current->continue_forward = false;
     int outer_start = current->loop_start;
     int outer_scope_depth = current->loop_scope_depth;
     int *outer_breaks = current->break_jumps;
     int outer_break_count = current->break_count;
     int outer_break_cap = current->break_capacity;
+
+    /* Constants the loop reads are loaded once, before it starts. */
+    begin_scope();
+    int saved_hoisted = hoist_loop_constants(node->as.loop_stmt.condition,
+                                             node->as.loop_stmt.body, node->line);
 
     current->loop_start = current_chunk()->count;
     current->loop_scope_depth = current->scope_depth;
@@ -3068,13 +3715,19 @@ static void compile_loop(ASTNode *node) {
     current->break_count = 0;
     current->break_capacity = 0;
 
+    /* A while loop leaves when its condition is false. */
+    JumpPatch exit_jump = {-1, false};
+    if (node->as.loop_stmt.condition) {
+        exit_jump = compile_condition_jump(node->as.loop_stmt.condition, node->line);
+    }
+
     begin_scope();
     compile_block(node->as.loop_stmt.body);
     end_scope(node->line);
 
-    /* Loop back */
-    int loop_offset = current_chunk()->count - current->loop_start + 1;
-    emit(ENCODE_sBx(OP_LOOP, loop_offset), node->line);
+    emit_loop_back(current->loop_start, node->line);
+
+    if (exit_jump.offset >= 0) patch_condition_jump(exit_jump);
 
     /* Patch breaks */
     for (int i = 0; i < current->break_count; i++) {
@@ -3088,6 +3741,10 @@ static void compile_loop(ASTNode *node) {
     current->break_jumps = outer_breaks;
     current->break_count = outer_break_count;
     current->break_capacity = outer_break_cap;
+    current->continue_forward = outer_continue_forward;
+
+    end_scope(node->line);
+    current->hoisted_count = saved_hoisted;
 }
 
 static void compile_for_range(ASTNode *node) {
@@ -3096,9 +3753,17 @@ static void compile_for_range(ASTNode *node) {
     int *outer_breaks = current->break_jumps;
     int outer_break_count = current->break_count;
     int outer_break_cap = current->break_capacity;
+    bool outer_continue_forward = current->continue_forward;
+    int *outer_continues = current->continue_jumps;
+    int outer_continue_count = current->continue_count;
+    int outer_continue_cap = current->continue_capacity;
     current->break_jumps = NULL;
     current->break_count = 0;
     current->break_capacity = 0;
+    current->continue_forward = true;
+    current->continue_jumps = NULL;
+    current->continue_count = 0;
+    current->continue_capacity = 0;
     current->loop_scope_depth = current->scope_depth;
 
     begin_scope();
@@ -3119,60 +3784,74 @@ static void compile_for_range(ASTNode *node) {
         current->next_reg = end_reg + 1;
     }
 
-    bool numeric_range = node_contains_call(node->as.for_range.body) &&
-                         !node_calls_tostring_of_name(node->as.for_range.body, &node->as.for_range.var);
-    emit(ENCODE_ABC(numeric_range ? OP_FORPREP_NUM : OP_FORPREP,
-                    iter_reg, 0, 0), node->line);
-    current->loop_start = current_chunk()->count;
+    ASTNode *step = node->as.for_range.step;
+    if (step) {
+        /* R[A+2] is the step and R[A+3] says whether the range is
+           inclusive; FORPREP_STEP also uses R[A+3] and R[A+4] to count a
+           fractional step. */
+        int step_reg = alloc_reg();
+        int flag_reg = alloc_reg();
+        int count_reg = alloc_reg();
+        if (!compile_simple_into(step, step_reg)) {
+            int step_val = compile_node(step);
+            emit(ENCODE_ABC(OP_MOVE, step_reg, step_val, 0), node->line);
+            current->next_reg = count_reg + 1;
+        }
+        emit(ENCODE_ABC(OP_LOADBOOL, flag_reg, node->as.for_range.inclusive ? 1 : 0, 0),
+             node->line);
+    }
 
-    OpCode for_op = node->as.for_range.inclusive
-        ? (numeric_range ? OP_FORLOOP_INC_NUM : OP_FORLOOP_INC)
-        : (numeric_range ? OP_FORLOOP_NUM : OP_FORLOOP);
-    int exit_jump = emit_asbx_jump(for_op, iter_reg, node->line);
+    int saved_hoisted = hoist_loop_constants(NULL, node->as.for_range.body, node->line);
+
+    /*
+     * The loop's FORLOOP is at the bottom: it counts and jumps back to the
+     * body while the range lasts, so each iteration runs one instruction for
+     * the loop itself. FORPREP is followed by a jump to that FORLOOP, which
+     * makes the first test. A step loop's FORPREP_STEP makes the first test
+     * itself and skips the loop when the range is empty.
+     */
+    OpCode for_op;
+    int entry_jump = -1;
+    int empty_jump = -1;
+    if (step) {
+        empty_jump = emit_asbx_jump(OP_FORPREP_STEP, iter_reg, node->line);
+        for_op = OP_FORLOOP_STEP;
+    } else {
+        bool numeric_range = node_contains_call(node->as.for_range.body) &&
+                             !node_calls_tostring_of_name(node->as.for_range.body,
+                                                          &node->as.for_range.var);
+        emit(ENCODE_ABC(numeric_range ? OP_FORPREP_NUM : OP_FORPREP,
+                        iter_reg, 0, 0), node->line);
+        entry_jump = emit_jump(OP_JMP, node->line);
+        for_op = node->as.for_range.inclusive
+            ? (numeric_range ? OP_FORLOOP_INC_NUM : OP_FORLOOP_INC)
+            : (numeric_range ? OP_FORLOOP_NUM : OP_FORLOOP);
+    }
+    int body_start = current_chunk()->count;
+    current->loop_start = body_start;
 
     compile_block(node->as.for_range.body);
     /*
      * The loop body's lexical scope exits on every completed iteration.
-     * Emit its defers/closed-upvalue work before the back edge so zero-trip
+     * Emit its defers/closed-upvalue work before the FORLOOP so zero-trip
      * loops skip it and break/continue paths do not run it twice.
      */
     end_scope(node->line);
 
-    int body_end = current_chunk()->count;
-    int loop_offset = body_end - current->loop_start + 1;
-
-    bool fused = false;
-    if (body_end > current->loop_start) {
-        Instruction last = current_chunk()->code[body_end - 1];
-        if (GET_OPCODE(last) == OP_ADDI && GET_A(last) == GET_B(last) && loop_offset <= 255) {
-            for (int i = current->loop_start; i < body_end - 1; i++) {
-                Instruction inst = current_chunk()->code[i];
-                if (GET_OPCODE(inst) == OP_JMP) {
-                    int target = i + 1 + GET_sBx(inst);
-                    if (target == body_end) {
-                        current_chunk()->code[i] = ENCODE_sBx(OP_JMP, current->loop_start - (i + 1));
-                    }
-                }
-            }
-            current_chunk()->code[body_end - 1] = ENCODE_ABC(OP_ADDI_LOOP, GET_A(last), GET_C(last) & 0xFF, loop_offset - 1);
-            fused = true;
-        }
+    /* The first entry and every continue go to the FORLOOP. */
+    if (entry_jump >= 0) patch_jump(entry_jump);
+    for (int i = 0; i < current->continue_count; i++) {
+        patch_jump(current->continue_jumps[i]);
     }
+    free(current->continue_jumps);
 
-    if (!fused) {
-        for (int i = current->loop_start; i < body_end; i++) {
-            Instruction inst = current_chunk()->code[i];
-            if (GET_OPCODE(inst) == OP_JMP) {
-                int target = i + 1 + GET_sBx(inst);
-                if (target == body_end) {
-                    current_chunk()->code[i] = ENCODE_sBx(OP_JMP, current->loop_start - (i + 1));
-                }
-            }
-        }
-        emit(ENCODE_sBx(OP_LOOP, loop_offset), node->line);
+    int forloop_at = current_chunk()->count;
+    emit(ENCODE_AsBx(for_op, iter_reg, 0), node->line);
+    int back = body_start - (forloop_at + 1);
+    if (asbx_jump_fits(back, forloop_at)) {
+        current_chunk()->code[forloop_at] = ENCODE_AsBx(for_op, iter_reg, back);
     }
-
-    patch_asbx_jump(exit_jump);
+    if (empty_jump >= 0) patch_asbx_jump(empty_jump);
 
     for (int i = 0; i < current->break_count; i++) {
         patch_jump(current->break_jumps[i]);
@@ -3184,9 +3863,16 @@ static void compile_for_range(ASTNode *node) {
     current->break_jumps = outer_breaks;
     current->break_count = outer_break_count;
     current->break_capacity = outer_break_cap;
+    current->continue_forward = outer_continue_forward;
+    current->continue_jumps = outer_continues;
+    current->continue_count = outer_continue_count;
+    current->continue_capacity = outer_continue_cap;
+    current->hoisted_count = saved_hoisted;
 }
 
 static void compile_for_in(ASTNode *node) {
+    bool outer_continue_forward = current->continue_forward;
+    current->continue_forward = false;
     int outer_start = current->loop_start;
     int outer_scope_depth = current->loop_scope_depth;
     int *outer_breaks = current->break_jumps;
@@ -3247,21 +3933,20 @@ static void compile_for_in(ASTNode *node) {
     current->break_jumps = outer_breaks;
     current->break_count = outer_break_count;
     current->break_capacity = outer_break_cap;
+    current->continue_forward = outer_continue_forward;
 }
 
 static void compile_return(ASTNode *node) {
     int count = node->as.return_stmt.values.count;
     if (count > UINT8_MAX) {
-        Token token = {TOKEN_RETURN, "return", 6, node->line};
-        error_at(&token,
-                 "A function can return at most 255 values in the current bytecode format.");
+        error_node(node, "A function can return at most 255 values.");
+        mg_diag_hint("Return an array or dict that holds the values instead.");
         return;
     }
     if (count == 0) {
         int reg = alloc_reg();
-        emit(ENCODE_ABC(OP_LOADNIL, reg, 0, 0), node->line);
         emit_scope_exit_cleanup(-1, node->line);
-        emit(ENCODE_ABC(OP_RETURN, reg, 1, 0), node->line);
+        emit(ENCODE_ABC(OP_RETURN, reg, 0, 0), node->line);
     } else {
         int first = compile_node(node->as.return_stmt.values.nodes[0]);
         for (int i = 1; i < count; i++) {
@@ -3313,26 +3998,45 @@ static int enum_member_number(ASTNode *decl, const char *name, int length) {
     return -1;
 }
 
-static void report_unknown_enum_member(ASTNode *decl, Token *member) {
+/* `at` and `length` mark the member in the source: its name, or the
+   quoted key of Color["Name"]. */
+static void report_unknown_enum_member(ASTNode *decl, Token *member, const char *at,
+                                       int length) {
     Token *name = &decl->as.enum_decl.name;
-    int needed = snprintf(NULL, 0, "Enum '%.*s' has no member '%.*s'.",
-                          name->length, name->start, member->length, member->start);
-    char *message = (char *)mg_xmalloc((size_t)needed + 1);
-    snprintf(message, (size_t)needed + 1, "Enum '%.*s' has no member '%.*s'.",
-             name->length, name->start, member->length, member->start);
-    error_at(member, message);
-    free(message);
+    current->had_error = true;
+    mg_diag_error(at, length, member->line,
+                  "Enum '%.*s' has no member '%.*s'.", name->length, name->start,
+                  member->length, member->start);
+    mg_diag_label("not a member of %.*s", name->length, name->start);
+    MgSuggestion suggestion;
+    mg_suggest_begin(&suggestion, member->start, member->length);
+    for (int i = 0; i < decl->as.enum_decl.variant_count; i++) {
+        Token *variant = &decl->as.enum_decl.variants[i];
+        mg_suggest_offer(&suggestion, variant->start, variant->length);
+    }
+    if (suggestion.best) {
+        mg_diag_hint("The closest member is '%.*s'.", suggestion.best_length, suggestion.best);
+    } else {
+        MgNameList names;
+        mg_names_begin(&names);
+        for (int i = 0; i < decl->as.enum_decl.variant_count; i++) {
+            Token *variant = &decl->as.enum_decl.variants[i];
+            mg_names_add(&names, variant->start, variant->length);
+        }
+        char hint[192];
+        if (mg_names_hint(&names, "member", "members", hint, sizeof(hint))) {
+            mg_diag_hint("%s", hint);
+        }
+    }
+    mg_diag_related(name->start, name->length, name->line, "the enum is declared here");
 }
 
 static void report_enum_write(ASTNode *decl, Token *where) {
     Token *name = &decl->as.enum_decl.name;
-    int needed = snprintf(NULL, 0, "Enum '%.*s' is read-only: its members cannot be assigned.",
-                          name->length, name->start);
-    char *message = (char *)mg_xmalloc((size_t)needed + 1);
-    snprintf(message, (size_t)needed + 1, "Enum '%.*s' is read-only: its members cannot be assigned.",
-             name->length, name->start);
-    error_at(where, message);
-    free(message);
+    current->had_error = true;
+    mg_diag_error(where->start, where->length, where->line,
+                  "The members of enum '%.*s' cannot change.", name->length, name->start);
+    mg_diag_hint("For values that change, use a dict, as in 'let colors = &< Red = 0 >'.");
 }
 
 /* If node is a static access to a member of a declared enum, replaces it by
@@ -3341,13 +4045,19 @@ static bool fold_enum_member(ASTNode *node) {
     ASTNode *access = node->type == NODE_TRY ? node->as.try_expr.expr : node;
     ASTNode *object;
     Token member;
+    const char *at;
+    int length;
     if (access->type == NODE_FIELD_GET) {
         object = access->as.field_get.object;
         member = access->as.field_get.name;
+        at = member.start;
+        length = member.length;
     } else if (access->type == NODE_INDEX && access->as.index_expr.index->type == NODE_STRING) {
         ASTNode *key = access->as.index_expr.index;
         object = access->as.index_expr.object;
         member = (Token){TOKEN_STRING, key->as.string.value, key->as.string.length, key->line};
+        at = key->start;
+        length = key->length;
     } else {
         return false;
     }
@@ -3355,7 +4065,7 @@ static bool fold_enum_member(ASTNode *node) {
     if (!decl) return false;
 
     int number = enum_member_number(decl, member.start, member.length);
-    if (number < 0) report_unknown_enum_member(decl, &member);
+    if (number < 0) report_unknown_enum_member(decl, &member, at, length);
     if (node->type == NODE_TRY) {
         ast_free(access);
     } else if (access->type == NODE_FIELD_GET) {
@@ -3472,6 +4182,29 @@ static void resolve_enum_members(ASTNode *node) {
         case NODE_CONST:
             resolve_enum_members(node->as.var_decl.initializer);
             break;
+        case NODE_VALUE_LIST:
+            for (int i = 0; i < node->as.value_list.items.count; i++) {
+                resolve_enum_members(node->as.value_list.items.nodes[i]);
+            }
+            break;
+        case NODE_MULTI_ASSIGN:
+            for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
+                ASTNode *target = node->as.multi_assign.targets.nodes[i];
+                if (target->type == NODE_FIELD_GET) {
+                    ASTNode *decl = enum_named_by(target->as.field_get.object);
+                    if (decl) report_enum_write(decl, &target->as.field_get.name);
+                    resolve_enum_members(target->as.field_get.object);
+                } else if (target->type == NODE_INDEX) {
+                    ASTNode *decl = enum_named_by(target->as.index_expr.object);
+                    if (decl) {
+                        report_enum_write(decl, &target->as.index_expr.object->as.identifier.name);
+                    }
+                    resolve_enum_members(target->as.index_expr.object);
+                    resolve_enum_members(target->as.index_expr.index);
+                }
+            }
+            resolve_enum_members(node->as.multi_assign.values);
+            break;
         case NODE_IF:
             resolve_enum_members(node->as.if_stmt.condition);
             /* An elseif's condition is compiled with this statement. */
@@ -3480,9 +4213,13 @@ static void resolve_enum_members(ASTNode *node) {
                 resolve_enum_members(node->as.if_stmt.else_branch);
             }
             break;
+        case NODE_LOOP:
+            resolve_enum_members(node->as.loop_stmt.condition);
+            break;
         case NODE_FOR_RANGE:
             resolve_enum_members(node->as.for_range.start);
             resolve_enum_members(node->as.for_range.end);
+            resolve_enum_members(node->as.for_range.step);
             break;
         case NODE_FOR_IN:
             resolve_enum_members(node->as.for_in.iterable);
@@ -3514,7 +4251,8 @@ static void compile_block_to_value(ASTNode *block, int result_reg, int line) {
     ASTNode *last = block->as.block.stmts.nodes[count - 1];
     ASTNode *expr = last->type == NODE_EXPRESSION_STMT ? last->as.expr_stmt.expr : NULL;
     /* An assignment is a statement: it runs, and the block's value is null. */
-    if (expr && expr->type != NODE_ASSIGN && expr->type != NODE_FIELD_SET) {
+    if (expr && expr->type != NODE_ASSIGN && expr->type != NODE_FIELD_SET &&
+        expr->type != NODE_MULTI_ASSIGN) {
         resolve_enum_members(expr);
         int value = compile_node(expr);
         if (value != result_reg) {
@@ -3601,7 +4339,8 @@ static void compile_try_catch(ASTNode *node) {
     current->error_jump_capacity = outer_jump_capacity;
 
     begin_scope();
-    add_local(node->as.try_catch.err_name, err_reg, true);
+    Local *caught = add_local(node->as.try_catch.err_name, err_reg, true);
+    if (caught) caught->declared_as = "the caught error";
     compile_block(node->as.try_catch.catch_body);
     end_scope(node->line);
 
@@ -3627,7 +4366,9 @@ static void compile_fn_decl(ASTNode *node) {
         /* Bind the name before the body so the function can call itself.
            Top-level functions are constants. */
         fn_binding_reg = alloc_reg();
-        add_local(node->as.fn_decl.name, fn_binding_reg, current->scope_depth == 0);
+        Local *binding = add_local(node->as.fn_decl.name, fn_binding_reg,
+                                   current->scope_depth == 0);
+        if (binding) binding->declared_as = "a function";
         emit(ENCODE_ABC(OP_LOADNIL, fn_binding_reg, 0, 0), node->line);
     }
 
@@ -3669,7 +4410,8 @@ static void compile_fn_decl(ASTNode *node) {
 static void compile_struct_decl(ASTNode *node) {
     int name_k = identifier_constant(current->vm, &node->as.struct_decl.name);
     int dest = alloc_reg();
-    add_local(node->as.struct_decl.name, dest, true);
+    Local *binding = add_local(node->as.struct_decl.name, dest, true);
+    if (binding) binding->declared_as = "a struct";
 
     /* OP_NEWSTRUCT A Bx: R[A] = new struct named K[Bx] */
     emit(ENCODE_ABx(OP_NEWSTRUCT, dest, name_k), node->line);
@@ -3678,8 +4420,7 @@ static void compile_struct_decl(ASTNode *node) {
        name's constant index in Bx, so any constant index fits. */
     int field_count = node->as.struct_decl.field_count;
     if (field_count > UINT8_MAX) {
-        error_at(&node->as.struct_decl.name,
-                 "Structs support at most 255 fields in the current bytecode format.");
+        error_at(&node->as.struct_decl.name, "A struct can have at most 255 fields.");
         field_count = 0;
     }
     emit(ENCODE_ABC(field_count, 0, 0, 0), node->line);
@@ -3740,7 +4481,7 @@ static bool read_import_file(Token *path, char *resolved_path, int resolved_capa
     char mod_path[1024];
     int mod_len = path->length - 2;
     if (mod_len < 0 || mod_len >= (int)sizeof(mod_path)) {
-        error_at(path, "Module path is too long.");
+        error_at(path, "This module path is longer than 1023 bytes.");
         return false;
     }
 
@@ -3749,36 +4490,80 @@ static bool read_import_file(Token *path, char *resolved_path, int resolved_capa
 
     bool sandboxed = vm_is_sandboxed(current->vm);
     if (sandboxed && mod_len >= 2 && strcmp(mod_path + mod_len - 2, ".h") == 0) {
-        error_at(path, "C header imports are not available in a sandbox.");
+        error_at(path, "A sandboxed script cannot import C headers.");
         return false;
     }
 
-    /* Relative imports look next to the importing file first. */
     ObjString *importer = current->function->source_name;
+    VM *vm = current->vm;
+    if (vm->module_resolver) {
+        free(vm->provided_module_name);
+        free(vm->provided_module_source);
+        vm->provided_module_name = NULL;
+        vm->provided_module_source = NULL;
+        bool found = vm->module_resolver(vm, importer ? importer->chars : "", mod_path,
+                                         vm->module_resolver_userdata);
+        char *name = vm->provided_module_name;
+        char *source = vm->provided_module_source;
+        vm->provided_module_name = NULL;
+        vm->provided_module_source = NULL;
+        if (found) {
+            if (!name || !source) {
+                free(name);
+                free(source);
+                error_at(path, "The host's module resolver found the module but gave no "
+                               "source.");
+                return false;
+            }
+            size_t name_len = strlen(name);
+            if (name_len == 0 || name_len >= (size_t)resolved_capacity) {
+                free(name);
+                free(source);
+                error_at(path, "The host's module resolver gave an empty or too long "
+                               "name.");
+                return false;
+            }
+            memcpy(resolved_path, name, name_len + 1);
+            free(name);
+            *source_out = source;
+            return true;
+        }
+        free(name);
+        free(source);
+    }
+
+    /* Relative imports look next to the importing file first. */
     if (!vm_resolve_module_path(current->vm, importer ? importer->chars : NULL, mod_path,
                                 true, resolved_path, (size_t)resolved_capacity)) {
-        error_at(path, sandboxed
-                 ? "Cannot find module file. In a sandbox, modules are found only in the "
-                   "host's module paths, and a path may not be absolute or contain '..'."
-                 : "Cannot find module file. Relative paths are searched next to the "
-                   "importing file, then in the module paths, then in the working directory.");
+        char message[1200];
+        snprintf(message, sizeof(message), "Cannot find the module \"%s\".", mod_path);
+        error_at(path, message);
+        mg_diag_label("not found");
+        if (sandboxed) {
+            mg_diag_hint("In a sandbox, modules come only from the host's module paths, and a "
+                         "path cannot be absolute or use '..'.");
+        } else {
+            mg_diag_hint("Modules are looked up next to this file, then in the module paths, "
+                         "then in the working directory.");
+        }
         return false;
     }
 
     FILE *f = fopen(resolved_path, "rb");
     if (!f) {
-        error_at(path, "Cannot open module file.");
+        error_at(path, "Cannot open the module file.");
+        mg_diag_label("found at %s", resolved_path);
         return false;
     }
     if (fseek(f, 0L, SEEK_END) != 0) {
         fclose(f);
-        error_at(path, "Cannot read module file.");
+        error_at(path, "Cannot read the module file.");
         return false;
     }
     long sz = ftell(f);
     if (sz < 0) {
         fclose(f);
-        error_at(path, "Cannot read module file.");
+        error_at(path, "Cannot read the module file.");
         return false;
     }
     rewind(f);
@@ -3786,14 +4571,14 @@ static bool read_import_file(Token *path, char *resolved_path, int resolved_capa
     char *source = (char *)malloc((size_t)sz + 1);
     if (!source) {
         fclose(f);
-        error_at(path, "Out of memory reading module file.");
+        error_at(path, "Out of memory reading the module file.");
         return false;
     }
     size_t read = fread(source, 1, (size_t)sz, f);
     fclose(f);
     if (read != (size_t)sz) {
         free(source);
-        error_at(path, "Cannot read module file.");
+        error_at(path, "Cannot read the module file.");
         return false;
     }
     source[sz] = '\0';
@@ -3802,12 +4587,31 @@ static bool read_import_file(Token *path, char *resolved_path, int resolved_capa
     return true;
 }
 
+/* The error for an import whose module did not compile. The module's own
+   errors are reported first; this one points at the import and links the
+   first of them, so an editor showing only this file still says why. */
+static void module_error(Token *path, int errors_before) {
+    current->had_error = true;
+    int errors = mg_diag_count() - errors_before;
+    if (errors <= 0) {
+        mg_diag_error(path->start, path->length, path->line,
+                      "Cannot import %.*s: it does not compile.", path->length,
+                      path->start);
+        return;
+    }
+    mg_diag_error(path->start, path->length, path->line,
+                  "Cannot import %.*s: it has %d error%s.", path->length, path->start,
+                  errors, errors == 1 ? "" : "s");
+    mg_diag_related_from(errors_before);
+}
+
 static int reserve_import_alias(Token *alias, bool *is_global) {
     *is_global = false;
 
     int reg = alloc_reg();
     emit(ENCODE_ABC(OP_LOADNIL, reg, 0, 0), alias->line);
-    add_local(*alias, reg, true);
+    Local *binding = add_local(*alias, reg, true);
+    if (binding) binding->declared_as = "an imported module";
     return reg;
 }
 
@@ -3824,7 +4628,16 @@ static void bind_import_alias(Token *alias, bool is_global, int alias_reg,
 /* ========================================================================
  * compile_stmt / compile_block / compile entry point
  * ======================================================================== */
+static void compile_stmt_body(ASTNode *node);
+
 static void compile_stmt(ASTNode *node) {
+    ASTNode *saved_focus = focus_node;
+    if (node->start) focus_node = node;
+    compile_stmt_body(node);
+    focus_node = saved_focus;
+}
+
+static void compile_stmt_body(ASTNode *node) {
     /* Temporaries a statement allocates are freed when it ends */
     int saved_reg = current->next_reg;
     resolve_enum_members(node);
@@ -3836,6 +4649,8 @@ static void compile_stmt(ASTNode *node) {
                 compile_assign(node->as.expr_stmt.expr);
             } else if (node->as.expr_stmt.expr->type == NODE_FIELD_SET) {
                 compile_field_set(node->as.expr_stmt.expr);
+            } else if (node->as.expr_stmt.expr->type == NODE_MULTI_ASSIGN) {
+                compile_multi_assign(node->as.expr_stmt.expr);
             } else if (node->as.expr_stmt.expr->type == NODE_CALL) {
                 compile_call_with_expected(node->as.expr_stmt.expr, 0);
             } else {
@@ -3889,8 +4704,11 @@ static void compile_stmt(ASTNode *node) {
             break;
         case NODE_BREAK:
             if (current->loop_start == -1) {
-                Token err_tok = {TOKEN_BREAK, "break", 5, node->line};
-                error_at(&err_tok, "'break' outside of loop.");
+                error_node(node, "'break' only works inside a loop.");
+                if (current->enclosing && current->enclosing->loop_start != -1) {
+                    mg_diag_hint("'break' cannot leave a function. Return from it, and break "
+                                 "after the call.");
+                }
             } else {
                 emit_scope_exit_cleanup(current->loop_scope_depth, node->line);
                 int jump = emit_jump(OP_JMP, node->line);
@@ -3899,8 +4717,14 @@ static void compile_stmt(ASTNode *node) {
             break;
         case NODE_CONTINUE:
             if (current->loop_start == -1) {
-                Token err_tok = {TOKEN_CONTINUE, "continue", 8, node->line};
-                error_at(&err_tok, "'continue' outside of loop.");
+                error_node(node, "'continue' only works inside a loop.");
+                if (current->enclosing && current->enclosing->loop_start != -1) {
+                    mg_diag_hint("'continue' cannot leave a function. Return from it "
+                                 "instead.");
+                }
+            } else if (current->continue_forward) {
+                emit_scope_exit_cleanup(current->loop_scope_depth, node->line);
+                add_continue_jump(emit_jump(OP_JMP, node->line));
             } else {
                 emit_scope_exit_cleanup(current->loop_scope_depth, node->line);
                 int loop_offset = current_chunk()->count - current->loop_start + 1;
@@ -4031,31 +4855,30 @@ static void compile_stmt(ASTNode *node) {
                 break;
             }
 
-            /* Parse and compile the module into an ObjFunction */
+            /* Parse and compile the module into an ObjFunction. Its errors
+               point into its own source. */
+            MgDiagSource module_source;
+            int errors_before = mg_diag_count();
+            mg_diag_begin(&module_source, source, resolved_path);
             bool mod_error = false;
             ASTNode *mod_ast = parse(source, &mod_error);
-            if (mod_error) {
-                error_at(path, "Errors in module.");
-                ast_free(mod_ast);
-                free(source);
-                break;
+            ObjFunction *mod_fn = NULL;
+            if (!mod_error && mg_typecheck_ast(mod_ast, false)) {
+                optimize_ast(mod_ast);
+                Compiler *saved_compiler = current;
+                ASTNode *saved_focus = focus_node;
+                current = NULL;
+                focus_node = NULL;
+                mod_fn = compile_with_options(saved_compiler->vm, mod_ast, true,
+                                              resolved_path, (int)strlen(resolved_path));
+                current = saved_compiler;
+                focus_node = saved_focus;
             }
-            if (!mg_typecheck_ast(mod_ast, false)) {
-                error_at(path, "Type errors in module.");
-                ast_free(mod_ast);
-                free(source);
-                break;
-            }
-            optimize_ast(mod_ast);
-            Compiler *saved_compiler = current;
-            current = NULL;
-            ObjFunction *mod_fn = compile_with_options(saved_compiler->vm, mod_ast, true,
-                                                       resolved_path, (int)strlen(resolved_path));
-            current = saved_compiler;
+            mg_diag_end(&module_source);
             ast_free(mod_ast);
             free(source);
             if (!mod_fn) {
-                error_at(path, "Module compilation failed.");
+                module_error(path, errors_before);
                 break;
             }
 
@@ -4078,8 +4901,8 @@ static void compile_stmt(ASTNode *node) {
             /* export <declaration>
                Module chunks keep exports in a hidden register and return it. */
             if (current->module_exports_reg < 0) {
-                Token err_tok = {TOKEN_EXPORT, "export", 6, node->line};
-                error_at(&err_tok, "'export' is only valid inside an imported module.");
+                error_node(node, "'export' only works in a file that another file imports.");
+                mg_diag_hint("Remove it. Nothing imports the main script.");
                 break;
             }
 
@@ -4191,8 +5014,7 @@ static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
     } else {
         /* Implicit return null at the end of the script */
         int nil_reg = alloc_reg();
-        emit(ENCODE_ABC(OP_LOADNIL, nil_reg, 0, 0), 0);
-        emit(ENCODE_ABC(OP_RETURN, nil_reg, 1, 0), 0);
+        emit(ENCODE_ABC(OP_RETURN, nil_reg, 0, 0), 0);
     }
 
     ObjFunction *fn = compiler.function;
@@ -4363,11 +5185,13 @@ static ASTNode *fold_node(ASTNode *node) {
             node->as.if_stmt.else_branch = fold_node(node->as.if_stmt.else_branch);
             break;
         case NODE_LOOP:
+            node->as.loop_stmt.condition = fold_node(node->as.loop_stmt.condition);
             node->as.loop_stmt.body = fold_node(node->as.loop_stmt.body);
             break;
         case NODE_FOR_RANGE:
             node->as.for_range.start = fold_node(node->as.for_range.start);
             node->as.for_range.end = fold_node(node->as.for_range.end);
+            node->as.for_range.step = fold_node(node->as.for_range.step);
             node->as.for_range.body = fold_node(node->as.for_range.body);
             break;
         case NODE_FOR_IN:
@@ -4395,6 +5219,14 @@ static ASTNode *fold_node(ASTNode *node) {
             break;
         case NODE_ASSIGN:
             node->as.assign.value = fold_node(node->as.assign.value);
+            break;
+        case NODE_VALUE_LIST:
+            for (int i = 0; i < node->as.value_list.items.count; i++) {
+                node->as.value_list.items.nodes[i] = fold_node(node->as.value_list.items.nodes[i]);
+            }
+            break;
+        case NODE_MULTI_ASSIGN:
+            node->as.multi_assign.values = fold_node(node->as.multi_assign.values);
             break;
         case NODE_FN_DECL:
             node->as.fn_decl.body = fold_node(node->as.fn_decl.body);
@@ -4495,6 +5327,8 @@ int disassemble_instruction(Chunk *chunk, int offset) {
         case OP_FORLOOP_INC:
         case OP_FORLOOP_NUM:
         case OP_FORLOOP_INC_NUM:
+        case OP_FORPREP_STEP:
+        case OP_FORLOOP_STEP:
         case OP_TESTJMP:
         case OP_TESTERRJMP:
             printf("A=%d sBx=%d -> %04d", GET_AsBx_A(inst), GET_AsBx_sBx(inst),

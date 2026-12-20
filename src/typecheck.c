@@ -91,14 +91,19 @@ static char *copy_cstr(const char *text) {
     return out;
 }
 
-static void checker_error(Checker *checker, int line, const char *format, ...) {
+/* A type error about `at`, which may be NULL. */
+static void checker_error(Checker *checker, ASTNode *at, const char *format, ...) {
     checker->errors++;
-    fprintf(stderr, "[line %d] Error: Type error: ", line);
+    char message[512];
     va_list args;
     va_start(args, format);
-    vfprintf(stderr, format, args);
+    vsnprintf(message, sizeof(message), format, args);
     va_end(args);
-    fprintf(stderr, "\n");
+    if (at) {
+        mg_diag_error(at->start, at->length, at->line, "%s", message);
+    } else {
+        mg_diag_error(NULL, 0, 0, "%s", message);
+    }
 }
 
 static TcType *tc_new(Checker *checker, TcKind kind) {
@@ -161,6 +166,132 @@ static const char *tc_type_name(TcType *type) {
         case TC_STRUCT: return type->name ? type->name : "struct";
     }
     return "unknown";
+}
+
+/* A type as messages write it: "number", "[string]", "&<string, number>",
+   "fn(number): string", or the name of a struct or of a data shape alias. */
+static void tc_type_text(TcType *type, char *out, size_t size) {
+    if (size == 0) return;
+    out[0] = '\0';
+    if (!type) {
+        snprintf(out, size, "unknown");
+        return;
+    }
+    char a[96], b[96];
+    switch (type->kind) {
+        case TC_ARRAY:
+            if (type->element && type->element->kind != TC_UNKNOWN &&
+                type->element->kind != TC_ANY) {
+                tc_type_text(type->element, a, sizeof(a));
+                snprintf(out, size, "[%s]", a);
+            } else {
+                snprintf(out, size, "array");
+            }
+            return;
+        case TC_DICT:
+            if (type->key && type->value && type->value->kind != TC_UNKNOWN &&
+                type->value->kind != TC_ANY) {
+                tc_type_text(type->key, a, sizeof(a));
+                tc_type_text(type->value, b, sizeof(b));
+                snprintf(out, size, "&<%s, %s>", a, b);
+            } else {
+                snprintf(out, size, "dict");
+            }
+            return;
+        case TC_FUNCTION: {
+            size_t used = (size_t)snprintf(out, size, "fn(");
+            for (int i = 0; i < type->param_count && used < size; i++) {
+                tc_type_text(type->params[i], a, sizeof(a));
+                used += (size_t)snprintf(out + used, size - used, "%s%s", i ? ", " : "", a);
+            }
+            if (used < size) {
+                tc_type_text(type->return_type, a, sizeof(a));
+                snprintf(out + used, size - used, "): %s", a);
+            }
+            return;
+        }
+        case TC_SHAPE: {
+            if (type->name) {
+                snprintf(out, size, "%s", type->name);
+                return;
+            }
+            size_t used = (size_t)snprintf(out, size, "&<");
+            for (int i = 0; i < type->field_count && used < size; i++) {
+                tc_type_text(type->fields[i].type, a, sizeof(a));
+                used += (size_t)snprintf(out + used, size - used, "%s%s: %s", i ? ", " : "",
+                                         type->fields[i].name, a);
+            }
+            if (used < size) snprintf(out + used, size - used, ">");
+            return;
+        }
+        default:
+            snprintf(out, size, "%s", tc_type_name(type));
+            return;
+    }
+}
+
+/* A type with an article for sentences: "a number", "an array", "null",
+   or the written form of a composite type. */
+static const char *tc_phrase(TcType *type, char *out, size_t size) {
+    char text[160];
+    tc_type_text(type, text, sizeof(text));
+    TcKind kind = type ? type->kind : TC_UNKNOWN;
+    if (kind == TC_NULL) {
+        snprintf(out, size, "null");
+    } else if (kind == TC_ANY) {
+        snprintf(out, size, "any value");
+    } else if (kind == TC_UNKNOWN) {
+        snprintf(out, size, "an unknown value");
+    } else if (text[0] == '[' || text[0] == '&' || strncmp(text, "fn(", 3) == 0) {
+        snprintf(out, size, "%s", text);
+    } else {
+        bool vowel = strchr("aeiouAEIOU", text[0]) != NULL;
+        snprintf(out, size, "%s %s", vowel ? "an" : "a", text);
+    }
+    return out;
+}
+
+/* Lists the fields of `object`, a struct or a data shape, as a hint. */
+static void hint_field_list(TcType *object) {
+    if (!object || (object->kind != TC_STRUCT && object->kind != TC_SHAPE)) return;
+    MgNameList names;
+    mg_names_begin(&names);
+    for (int i = 0; i < object->field_count; i++) {
+        const char *field = object->fields[i].name;
+        if (field) mg_names_add(&names, field, (int)strlen(field));
+    }
+    char hint[192];
+    if (mg_names_hint(&names, "field", "fields", hint, sizeof(hint))) mg_diag_hint("%s", hint);
+}
+
+/* Suggests the field of `object` closest to `name`, or else lists its
+   fields, as a hint. */
+static void hint_field(TcType *object, const char *name) {
+    if (!object || (object->kind != TC_STRUCT && object->kind != TC_SHAPE)) return;
+    MgSuggestion suggestion;
+    mg_suggest_begin(&suggestion, name, (int)strlen(name));
+    for (int i = 0; i < object->field_count; i++) {
+        mg_suggest_offer(&suggestion, object->fields[i].name, (int)strlen(object->fields[i].name));
+    }
+    if (suggestion.best) {
+        mg_diag_hint("The closest field is '%.*s'.", suggestion.best_length, suggestion.best);
+    } else {
+        hint_field_list(object);
+    }
+}
+
+/* The error for field `name`, which `object`, a struct or a data shape,
+   does not declare. */
+static void field_error(Checker *checker, ASTNode *at, TcType *object, const char *name) {
+    char text[160];
+    tc_type_text(object, text, sizeof(text));
+    checker_error(checker, at, "%s has no field '%s'.", text, name);
+    if (object->kind == TC_STRUCT || object->name) {
+        mg_diag_label("not a field of %s", text);
+    } else {
+        mg_diag_label("not declared");
+    }
+    hint_field(object, name);
 }
 
 static void checker_free(Checker *checker) {
@@ -460,12 +591,34 @@ static TcType *convert_param_type(Checker *checker, Param *param);
 static void check_function_body_with_type(Checker *checker, ASTNode *node,
                                           TcType *fn_type);
 
-static void check_assignable(Checker *checker, int line, TcType *expected, TcType *actual,
+/* Reports a value of type `actual` where `expected` is wanted. `context`
+   says where: "initializer", "return", "argument", "array element",
+   "dict key", "dict value", or the name of a variable or field. */
+static void check_assignable(Checker *checker, ASTNode *at, TcType *expected, TcType *actual,
                              const char *context) {
-    if (!types_compatible(expected, actual)) {
-        checker_error(checker, line, "Expected %s for %s, got %s.",
-                      tc_type_name(expected), context, tc_type_name(actual));
+    if (types_compatible(expected, actual)) return;
+    char want[200], got[200];
+    tc_phrase(expected, want, sizeof(want));
+    tc_phrase(actual, got, sizeof(got));
+    if (strcmp(context, "initializer") == 0) {
+        checker_error(checker, at, "This value is %s, but the variable is declared as %s.",
+                      got, want);
+    } else if (strcmp(context, "return") == 0) {
+        checker_error(checker, at, "This function returns %s, but this value is %s.", want, got);
+    } else if (strcmp(context, "argument") == 0) {
+        checker_error(checker, at, "This argument is %s, but the function expects %s.", got,
+                      want);
+    } else if (strcmp(context, "array element") == 0) {
+        checker_error(checker, at, "This element is %s, but the array holds %s.", got, want);
+    } else if (strcmp(context, "dict key") == 0) {
+        checker_error(checker, at, "This key is %s, but a key of this dict is %s.", got, want);
+    } else if (strcmp(context, "dict value") == 0) {
+        checker_error(checker, at, "This value is %s, but the dict holds %s.", got, want);
+    } else {
+        checker_error(checker, at, "'%s' is declared as %s, but this value is %s.", context,
+                      want, got);
     }
+    mg_diag_label("this is %s", got);
 }
 
 static void check_dict_literal_against_shape(Checker *checker, ASTNode *literal, TcType *shape) {
@@ -473,12 +626,13 @@ static void check_dict_literal_against_shape(Checker *checker, ASTNode *literal,
     for (int i = 0; i < shape->field_count; i++) {
         ASTNode *value = dict_literal_find_key(literal, shape->fields[i].name);
         if (!value) {
-            checker_error(checker, literal->line,
-                          "Missing required field '%s' for data shape.", shape->fields[i].name);
+            checker_error(checker, literal,
+                          "This dict is missing the field '%s'.",
+                          shape->fields[i].name);
             continue;
         }
         TcType *actual = check_expr(checker, value);
-        check_assignable(checker, value->line, shape->fields[i].type, actual, shape->fields[i].name);
+        check_assignable(checker, value, shape->fields[i].type, actual, shape->fields[i].name);
     }
 }
 
@@ -491,7 +645,7 @@ static void check_literal_against_expected(Checker *checker, ASTNode *literal, T
     if (expected->kind == TC_ARRAY && literal->type == NODE_ARRAY_LITERAL) {
         for (int i = 0; i < literal->as.array_literal.items.count; i++) {
             TcType *actual = check_expr(checker, literal->as.array_literal.items.nodes[i]);
-            check_assignable(checker, literal->as.array_literal.items.nodes[i]->line,
+            check_assignable(checker, literal->as.array_literal.items.nodes[i],
                              expected->element, actual, "array element");
         }
         return;
@@ -502,8 +656,8 @@ static void check_literal_against_expected(Checker *checker, ASTNode *literal, T
             ASTNode *value = literal->as.dict_literal.entries.pairs[i].value;
             TcType *actual_key = check_expr(checker, key);
             TcType *actual = check_expr(checker, value);
-            check_assignable(checker, key->line, expected->key, actual_key, "dict key");
-            check_assignable(checker, value->line, expected->value, actual, "dict value");
+            check_assignable(checker, key, expected->key, actual_key, "dict key");
+            check_assignable(checker, value, expected->value, actual, "dict value");
         }
     }
 }
@@ -535,6 +689,43 @@ static TcType *function_type_from_decl(Checker *checker, ASTNode *node) {
     return tc_function(checker, params, param_count, return_type, false);
 }
 
+/* The type of field `name` of a value of type object, as in object.name. */
+static TcType *check_field_access(Checker *checker, ASTNode *at, TcType *object,
+                                  const char *name) {
+    if (object->kind == TC_ANY) return tc_any(checker);
+    if (object->kind == TC_SHAPE || object->kind == TC_STRUCT) {
+        TcField *field = find_field(object, name);
+        if (field) return field->type;
+        field_error(checker, at, object, name);
+        return tc_unknown(checker);
+    }
+    if (object->kind == TC_DICT) return object->value ? object->value : tc_unknown(checker);
+    char what[200];
+    checker_error(checker, at, "Cannot read a field of %s.",
+                  tc_phrase(object, what, sizeof(what)));
+    mg_diag_hint("Only structs and dicts have fields.");
+    return tc_unknown(checker);
+}
+
+/* The field that object[key] reads or sets for a data shape `object`, as in
+   player["name"], or NULL when the key is known only when the code runs.
+   Reports a key that is not a field of the shape. */
+static TcField *shape_index_field(Checker *checker, ASTNode *at, TcType *object, ASTNode *key,
+                                  TcType *key_type) {
+    if (!type_is_string(key_type)) {
+        char text[160], what[200];
+        tc_type_text(object, text, sizeof(text));
+        checker_error(checker, at, "The fields of %s have string names, but this key is %s.",
+                      text, tc_phrase(key_type, what, sizeof(what)));
+        hint_field_list(object);
+        return NULL;
+    }
+    if (key->type != NODE_STRING) return NULL;
+    TcField *field = find_field(object, key->as.string.value);
+    if (!field) field_error(checker, at, object, key->as.string.value);
+    return field;
+}
+
 static TcType *check_expr(Checker *checker, ASTNode *node) {
     if (!node) return tc_null(checker);
     switch (node->type) {
@@ -553,7 +744,7 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                 ? find_symbol_ns(checker, name, node->as.identifier.is_global)
                 : NULL;
             if (!sym) {
-                checker_error(checker, node->line, "Unknown symbol '%s'.", name ? name : "");
+                checker_error(checker, node, "Undefined variable '%s'.", name ? name : "");
                 free(name);
                 return tc_unknown(checker);
             }
@@ -572,12 +763,15 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
         }
         case NODE_DICT_LITERAL: {
             TcType *type = tc_new(checker, TC_DICT);
-            type->key = tc_string(checker);
+            TcType *key = NULL;
             TcType *value = NULL;
             for (int i = 0; i < node->as.dict_literal.entries.count; i++) {
+                key = join_element_type(checker, key,
+                                        check_expr(checker, node->as.dict_literal.entries.pairs[i].key));
                 value = join_element_type(checker, value,
                                           check_expr(checker, node->as.dict_literal.entries.pairs[i].value));
             }
+            type->key = key ? key : tc_string(checker);
             type->value = value ? value : tc_unknown(checker);
             return type;
         }
@@ -592,25 +786,25 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                     TcField *field = find_field(out, key->as.string.value);
                     if (field) {
                         TcType *actual = check_expr(checker, node->as.struct_literal.fields.pairs[i].value);
-                        check_assignable(checker, node->as.struct_literal.fields.pairs[i].value->line,
+                        check_assignable(checker, node->as.struct_literal.fields.pairs[i].value,
                                          field->type, actual, field->name);
                     } else {
-                        checker_error(checker, key->line, "Unknown field '%s' on %s.",
-                                      key->as.string.value, tc_type_name(out));
+                        field_error(checker, key, out, key->as.string.value);
                     }
                 }
                 free(name);
                 return out;
             }
-            checker_error(checker, node->line, "Unknown struct '%s'.", name ? name : "");
+            checker_error(checker, node, "There is no struct named '%s'.", name ? name : "");
             free(name);
             return tc_unknown(checker);
         }
         case NODE_UNARY: {
             TcType *operand = check_expr(checker, node->as.unary.operand);
             if (node->as.unary.op == TOKEN_MINUS && !type_is_numeric(operand)) {
-                checker_error(checker, node->line, "Unary '-' requires number, got %s.",
-                              tc_type_name(operand));
+                char what[200];
+                checker_error(checker, node, "'-' needs a number, but this is %s.",
+                              tc_phrase(operand, what, sizeof(what)));
             }
             return node->as.unary.op == TOKEN_BANG ? tc_bool(checker) : tc_number(checker);
         }
@@ -622,9 +816,16 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                     if (type_is_numeric(left) && type_is_numeric(right)) return tc_number(checker);
                     if (type_is_string(left) && type_is_string(right)) return tc_string(checker);
                     if (left->kind != TC_ANY && right->kind != TC_ANY) {
-                        checker_error(checker, node->line,
-                                      "Operator '+' requires two numbers or two strings, got %s and %s.",
-                                      tc_type_name(left), tc_type_name(right));
+                        char a[200], b[200];
+                        checker_error(checker, node,
+                                      "'+' needs two numbers or two strings, but these are "
+                                      "%s and %s.", tc_phrase(left, a, sizeof(a)),
+                                      tc_phrase(right, b, sizeof(b)));
+                        if ((type_is_string(left) && type_is_numeric(right)) ||
+                            (type_is_numeric(left) && type_is_string(right))) {
+                            mg_diag_hint("Turn the number into text first: "
+                                         "tostring(n) + \" items\".");
+                        }
                     }
                     return tc_any(checker);
                 case TOKEN_MINUS:
@@ -632,9 +833,10 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                 case TOKEN_SLASH:
                 case TOKEN_PERCENT:
                     if (!type_is_numeric(left) || !type_is_numeric(right)) {
-                        checker_error(checker, node->line,
-                                      "Arithmetic requires numbers, got %s and %s.",
-                                      tc_type_name(left), tc_type_name(right));
+                        char a[200], b[200];
+                        checker_error(checker, node, "'%.*s' needs two numbers, but these are "
+                                      "%s and %s.", node->length, node->start ? node->start : "",
+                                      tc_phrase(left, a, sizeof(a)), tc_phrase(right, b, sizeof(b)));
                     }
                     return tc_number(checker);
                 case TOKEN_LESS:
@@ -642,9 +844,10 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                 case TOKEN_GREATER:
                 case TOKEN_GREATER_EQUAL:
                     if (!type_is_numeric(left) || !type_is_numeric(right)) {
-                        checker_error(checker, node->line,
-                                      "Numeric comparison requires numbers, got %s and %s.",
-                                      tc_type_name(left), tc_type_name(right));
+                        char a[200], b[200];
+                        checker_error(checker, node, "'%.*s' compares two numbers, but these are "
+                                      "%s and %s.", node->length, node->start ? node->start : "",
+                                      tc_phrase(left, a, sizeof(a)), tc_phrase(right, b, sizeof(b)));
                     }
                     return tc_bool(checker);
                 case TOKEN_EQUAL_EQUAL:
@@ -653,9 +856,10 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                 case TOKEN_DOT_DOT:
                 case TOKEN_DOT_DOT_EQUAL:
                     if (!type_is_numeric(left) || !type_is_numeric(right)) {
-                        checker_error(checker, node->line,
-                                      "Range bounds must be numbers, got %s and %s.",
-                                      tc_type_name(left), tc_type_name(right));
+                        char a[200], b[200];
+                        checker_error(checker, node, "A range needs a number at each end, but "
+                                      "these are %s and %s.", tc_phrase(left, a, sizeof(a)),
+                                      tc_phrase(right, b, sizeof(b)));
                     }
                     return tc_any(checker);
                 default:
@@ -679,16 +883,21 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                 return tc_any(checker);
             }
             if (callee->kind != TC_FUNCTION) {
-                checker_error(checker, node->line, "Cannot call %s value.", tc_type_name(callee));
+                char what[200];
+                checker_error(checker, node, "Cannot call %s.",
+                              tc_phrase(callee, what, sizeof(what)));
+                mg_diag_hint("Only functions and structs can be called.");
                 for (int i = 0; i < node->as.call.args.count; i++) check_expr(checker, node->as.call.args.nodes[i]);
                 return tc_unknown(checker);
             }
             if (!callee->variadic && node->as.call.args.count != callee->param_count) {
-                checker_error(checker, node->line, "Wrong call arity: expected %d argument(s), got %d.",
-                              callee->param_count, node->as.call.args.count);
+                checker_error(checker, node, "This call passes %d argument%s, but the function "
+                              "takes %d.", node->as.call.args.count,
+                              node->as.call.args.count == 1 ? "" : "s", callee->param_count);
             } else if (callee->variadic && node->as.call.args.count < callee->param_count) {
-                checker_error(checker, node->line, "Wrong call arity: expected at least %d argument(s), got %d.",
-                              callee->param_count, node->as.call.args.count);
+                checker_error(checker, node, "This call passes %d argument%s, but the function "
+                              "takes at least %d.", node->as.call.args.count,
+                              node->as.call.args.count == 1 ? "" : "s", callee->param_count);
             }
             int limit = node->as.call.args.count < callee->param_count
                 ? node->as.call.args.count
@@ -704,7 +913,7 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
                         callee->params[i]->kind == TC_SHAPE &&
                         argument->type == NODE_DICT_LITERAL;
                     if (!checked_shape_literal) {
-                        check_assignable(checker, argument->line,
+                        check_assignable(checker, argument,
                                          callee->params[i], actual, "argument");
                     }
                 }
@@ -713,62 +922,49 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
         }
         case NODE_INDEX: {
             TcType *object = check_expr(checker, node->as.index_expr.object);
+            if (node->as.index_expr.field_syntax) {
+                return check_field_access(checker, node, object,
+                                          node->as.index_expr.index->as.string.value);
+            }
             TcType *index = check_expr(checker, node->as.index_expr.index);
             if (object->kind == TC_ANY) return tc_any(checker);
             if (object->kind == TC_ARRAY) {
                 if (!type_is_numeric(index)) {
-                    checker_error(checker, node->line, "Array index must be number, got %s.",
-                                  tc_type_name(index));
+                    char what[200];
+                    checker_error(checker, node, "An array index must be a number, but this is %s.",
+                                  tc_phrase(index, what, sizeof(what)));
                 }
                 return object->element ? object->element : tc_unknown(checker);
             }
             if (object->kind == TC_DICT) {
-                check_assignable(checker, node->line, object->key, index, "dict key");
+                check_assignable(checker, node, object->key, index, "dict key");
                 return object->value ? object->value : tc_unknown(checker);
             }
             if (object->kind == TC_SHAPE) {
-                if (!type_is_string(index)) {
-                    checker_error(checker, node->line, "Data shape key must be string, got %s.",
-                                  tc_type_name(index));
-                }
-                if (node->as.index_expr.index->type == NODE_STRING) {
-                    TcField *field = find_field(object, node->as.index_expr.index->as.string.value);
-                    if (field) return field->type;
-                    checker_error(checker, node->line,
-                                  "Unknown field '%s' on data shape.",
-                                  node->as.index_expr.index->as.string.value);
-                }
-                return tc_unknown(checker);
+                TcField *field =
+                    shape_index_field(checker, node, object, node->as.index_expr.index, index);
+                return field ? field->type : tc_unknown(checker);
             }
             if (object->kind == TC_STRING) {
                 if (!type_is_numeric(index)) {
-                    checker_error(checker, node->line, "String index must be number, got %s.",
-                                  tc_type_name(index));
+                    char what[200];
+                    checker_error(checker, node, "A string index must be a number, but this is %s.",
+                                  tc_phrase(index, what, sizeof(what)));
                 }
                 return tc_string(checker);
             }
-            checker_error(checker, node->line, "Cannot index %s value.", tc_type_name(object));
+            char what[200];
+            checker_error(checker, node, "Cannot index %s.", tc_phrase(object, what, sizeof(what)));
+            mg_diag_hint("Only arrays, strings and dicts can be indexed.");
             return tc_unknown(checker);
         }
         case NODE_FIELD_GET: {
             TcType *object = check_expr(checker, node->as.field_get.object);
-            if (object->kind == TC_ANY) return tc_any(checker);
-            if (object->kind == TC_SHAPE || object->kind == TC_STRUCT) {
-                char *field_name = copy_token_text(node->as.field_get.name);
-                TcField *field = field_name ? find_field(object, field_name) : NULL;
-                if (field) {
-                    TcType *field_type = field->type;
-                    free(field_name);
-                    return field_type;
-                }
-                checker_error(checker, node->line, "Unknown field '%s' on %s.",
-                              field_name ? field_name : "", tc_type_name(object));
-                free(field_name);
-                return tc_unknown(checker);
-            }
-            if (object->kind == TC_DICT) return object->value ? object->value : tc_unknown(checker);
-            checker_error(checker, node->line, "Cannot access field on %s value.", tc_type_name(object));
-            return tc_unknown(checker);
+            char *field_name = copy_token_text(node->as.field_get.name);
+            TcType *type = check_field_access(checker, node, object,
+                                              field_name ? field_name : "");
+            free(field_name);
+            return type;
         }
         case NODE_TRY:
             return check_expr(checker, node->as.try_expr.expr);
@@ -785,23 +981,25 @@ static TcType *check_expr(Checker *checker, ASTNode *node) {
     }
 }
 
-static void check_assignment_target(Checker *checker, ASTNode *target, ASTNode *value) {
-    TcType *actual = check_expr(checker, value);
+/* Checks assigning a value of type `actual`, from the expression `value`,
+   to `target`. */
+static void check_assignment_to(Checker *checker, ASTNode *target, TcType *actual,
+                                ASTNode *value) {
     if (target->type == NODE_IDENTIFIER) {
         char *name = copy_token_text(target->as.identifier.name);
         TcSymbol *sym = name
             ? find_symbol_ns(checker, name, target->as.identifier.is_global)
             : NULL;
         if (!sym) {
-            checker_error(checker, target->line, "Unknown symbol '%s'.", name ? name : "");
+            checker_error(checker, target, "Undefined variable '%s'.", name ? name : "");
             free(name);
             return;
         }
         if (sym->is_const) {
-            checker_error(checker, target->line, "Cannot assign to const '%s'.", name);
+            checker_error(checker, target, "Cannot assign to '%s': it is a constant.", name);
         }
         if (sym->annotated) {
-            check_assignable(checker, value->line, sym->type, actual, name);
+            check_assignable(checker, value, sym->type, actual, name);
         } else {
             sym->type = actual;
         }
@@ -813,16 +1011,23 @@ static void check_assignment_target(Checker *checker, ASTNode *target, ASTNode *
         TcType *index = check_expr(checker, target->as.index_expr.index);
         if (object->kind == TC_ARRAY) {
             if (!type_is_numeric(index)) {
-                checker_error(checker, target->line, "Array index must be number, got %s.",
-                              tc_type_name(index));
+                char what[200];
+                checker_error(checker, target, "An array index must be a number, but this is %s.",
+                              tc_phrase(index, what, sizeof(what)));
             }
-            check_assignable(checker, value->line, object->element, actual, "array element");
+            check_assignable(checker, value, object->element, actual, "array element");
         } else if (object->kind == TC_DICT) {
-            check_assignable(checker, target->line, object->key, index, "dict key");
-            check_assignable(checker, value->line, object->value, actual, "dict value");
+            check_assignable(checker, target, object->key, index, "dict key");
+            check_assignable(checker, value, object->value, actual, "dict value");
+        } else if (object->kind == TC_SHAPE) {
+            TcField *field =
+                shape_index_field(checker, target, object, target->as.index_expr.index, index);
+            if (field) check_assignable(checker, value, field->type, actual, field->name);
         } else if (object->kind != TC_ANY) {
-            checker_error(checker, target->line, "Cannot assign through index on %s value.",
-                          tc_type_name(object));
+            char what[200];
+            checker_error(checker, target, "Cannot set an index on %s.",
+                          tc_phrase(object, what, sizeof(what)));
+            mg_diag_hint("Only arrays and dicts can be changed by index.");
         }
         return;
     }
@@ -832,17 +1037,22 @@ static void check_assignment_target(Checker *checker, ASTNode *target, ASTNode *
             char *field_name = copy_token_text(target->as.field_get.name);
             TcField *field = field_name ? find_field(object, field_name) : NULL;
             if (field) {
-                check_assignable(checker, value->line, field->type, actual, field->name);
+                check_assignable(checker, value, field->type, actual, field->name);
             } else {
-                checker_error(checker, target->line, "Unknown field '%s' on %s.",
-                              field_name ? field_name : "", tc_type_name(object));
+                field_error(checker, target, object, field_name ? field_name : "");
             }
             free(field_name);
         } else if (object->kind != TC_ANY && object->kind != TC_DICT) {
-            checker_error(checker, target->line, "Cannot assign field on %s value.",
-                          tc_type_name(object));
+            char what[200];
+            checker_error(checker, target, "Cannot set a field on %s.",
+                          tc_phrase(object, what, sizeof(what)));
+            mg_diag_hint("Only structs and dicts have fields.");
         }
     }
+}
+
+static void check_assignment_target(Checker *checker, ASTNode *target, ASTNode *value) {
+    check_assignment_to(checker, target, check_expr(checker, value), value);
 }
 
 static void check_block(Checker *checker, ASTNode *node) {
@@ -922,6 +1132,29 @@ static void check_stmt(Checker *checker, ASTNode *node) {
         }
         case NODE_LET:
         case NODE_CONST: {
+            if (node->as.var_decl.initializer &&
+                node->as.var_decl.initializer->type == NODE_VALUE_LIST) {
+                /* let a, b = x, y: each name is checked against its own value. */
+                NodeList *items = &node->as.var_decl.initializer->as.value_list.items;
+                for (int i = 0; i < node->as.var_decl.name_count && i < items->count; i++) {
+                    Token name_token = i == 0 ? node->as.var_decl.name
+                                              : node->as.var_decl.extra_names[i - 1];
+                    MgTypeRef *ref = i == 0 ? node->as.var_decl.type_annotation
+                        : (node->as.var_decl.extra_type_annotations
+                               ? node->as.var_decl.extra_type_annotations[i - 1] : NULL);
+                    TcType *actual = check_expr(checker, items->nodes[i]);
+                    TcType *decl_type = ref ? convert_type_ref(checker, ref) : actual;
+                    if (ref) {
+                        check_assignable(checker, items->nodes[i], decl_type, actual,
+                                         "initializer");
+                    }
+                    char *name = copy_token_text(name_token);
+                    add_symbol_ns(checker, name ? name : "", decl_type, ref != NULL,
+                                  node->type == NODE_CONST, node->as.var_decl.is_global);
+                    free(name);
+                }
+                break;
+            }
             TcType *actual = node->as.var_decl.initializer
                 ? check_expr(checker, node->as.var_decl.initializer)
                 : tc_null(checker);
@@ -938,7 +1171,9 @@ static void check_stmt(Checker *checker, ASTNode *node) {
                     (decl_type->kind == TC_ARRAY && node->as.var_decl.initializer &&
                      node->as.var_decl.initializer->type == NODE_ARRAY_LITERAL);
                 if (!checked_container_literal) {
-                    check_assignable(checker, node->line, decl_type, actual, "initializer");
+                    ASTNode *initializer = node->as.var_decl.initializer;
+                    check_assignable(checker, initializer ? initializer : node, decl_type,
+                                     actual, "initializer");
                 }
             }
             char *name = copy_token_text(node->as.var_decl.name);
@@ -961,30 +1196,68 @@ static void check_stmt(Checker *checker, ASTNode *node) {
         case NODE_ASSIGN:
             check_assignment_target(checker, node->as.assign.target, node->as.assign.value);
             break;
+        case NODE_MULTI_ASSIGN: {
+            /* One value per target, or one value (a call's first result)
+               for the first target and unknown types for the rest. */
+            ASTNode *values = node->as.multi_assign.values;
+            NodeList *targets = &node->as.multi_assign.targets;
+            if (values->type == NODE_VALUE_LIST) {
+                for (int i = 0; i < targets->count && i < values->as.value_list.items.count; i++) {
+                    check_assignment_target(checker, targets->nodes[i],
+                                            values->as.value_list.items.nodes[i]);
+                }
+            } else {
+                check_assignment_target(checker, targets->nodes[0], values);
+                for (int i = 1; i < targets->count; i++) {
+                    check_assignment_to(checker, targets->nodes[i], tc_any(checker), values);
+                }
+            }
+            break;
+        }
         case NODE_FIELD_SET: {
             ASTNode fake;
             memset(&fake, 0, sizeof(fake));
             fake.type = NODE_FIELD_GET;
             fake.line = node->line;
+            fake.start = node->start;
+            fake.length = node->length;
             fake.as.field_get.object = node->as.field_set.object;
             fake.as.field_get.name = node->as.field_set.name;
             check_assignment_target(checker, &fake, node->as.field_set.value);
             break;
         }
-        case NODE_EXPRESSION_STMT:
-            check_expr(checker, node->as.expr_stmt.expr);
+        case NODE_EXPRESSION_STMT: {
+            /* Assignments are statements wrapped like expressions. */
+            ASTNode *expr = node->as.expr_stmt.expr;
+            if (expr->type == NODE_ASSIGN || expr->type == NODE_FIELD_SET ||
+                expr->type == NODE_MULTI_ASSIGN) {
+                check_stmt(checker, expr);
+            } else {
+                check_expr(checker, expr);
+            }
             break;
+        }
         case NODE_IF:
             check_expr(checker, node->as.if_stmt.condition);
             check_stmt(checker, node->as.if_stmt.then_branch);
             check_stmt(checker, node->as.if_stmt.else_branch);
             break;
         case NODE_LOOP:
+            if (node->as.loop_stmt.condition) check_expr(checker, node->as.loop_stmt.condition);
             check_stmt(checker, node->as.loop_stmt.body);
             break;
         case NODE_FOR_RANGE:
             check_expr(checker, node->as.for_range.start);
             check_expr(checker, node->as.for_range.end);
+            if (node->as.for_range.step) {
+                TcType *step = check_expr(checker, node->as.for_range.step);
+                if (!type_is_numeric(step) && step->kind != TC_UNKNOWN) {
+                    char what[200];
+                    checker_error(checker, node->as.for_range.step,
+                                  "A range step must be a number, but this is %s.",
+                                  tc_phrase(step, what, sizeof(what)));
+                }
+            }
             begin_scope(checker);
             {
                 char *name = copy_token_text(node->as.for_range.var);
@@ -1013,12 +1286,13 @@ static void check_stmt(Checker *checker, ASTNode *node) {
         case NODE_RETURN:
             if (node->as.return_stmt.values.count == 0) {
                 if (checker->current_return) {
-                    check_assignable(checker, node->line, checker->current_return, tc_null(checker), "return");
+                    check_assignable(checker, node, checker->current_return, tc_null(checker), "return");
                 }
             } else {
                 TcType *actual = check_expr(checker, node->as.return_stmt.values.nodes[0]);
                 if (checker->current_return) {
-                    check_assignable(checker, node->line, checker->current_return, actual, "return");
+                    check_assignable(checker, node->as.return_stmt.values.nodes[0],
+                                     checker->current_return, actual, "return");
                 }
                 for (int i = 1; i < node->as.return_stmt.values.count; i++) {
                     check_expr(checker, node->as.return_stmt.values.nodes[i]);
@@ -1092,7 +1366,7 @@ static void register_builtins_for_checker(Checker *checker) {
     register_builtin_fn(checker, "__ffi_bind", tc_any(checker), 2, false);
 
     const char *modules[] = {
-        "math", "string", "array", "dict", "io", "fs", "path", "os",
+        "math", "bit", "string", "array", "dict", "io", "fs", "path", "os",
         "process", "task", "vm", "coroutine"
     };
     for (size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); i++) {
@@ -1118,7 +1392,10 @@ static void collect_declaration(Checker *checker, ASTNode *node) {
     }
     if (node->type == NODE_TYPE_ALIAS) {
         char *name = copy_token_text(node->as.type_alias.name);
-        add_alias(checker, name ? name : "", convert_type_ref(checker, node->as.type_alias.type));
+        TcType *type = convert_type_ref(checker, node->as.type_alias.type);
+        /* Messages name a data shape by its alias, as they name a struct. */
+        if (type->kind == TC_SHAPE && !type->name && name) type->name = copy_cstr(name);
+        add_alias(checker, name ? name : "", type);
         free(name);
         return;
     }

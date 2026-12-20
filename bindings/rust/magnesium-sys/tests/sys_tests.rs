@@ -191,14 +191,16 @@ fn test_value_bits_roundtrip() {
 #[cfg(mg_layout_probe)]
 extern "C" {
     fn mg_sys_c_opcode_name(op: libc::c_int) -> *const libc::c_char;
+    fn mg_sys_c_enum_name(type_: *const libc::c_char, value: libc::c_int) -> *const libc::c_char;
     fn mg_sys_c_sizeof(name: *const libc::c_char) -> libc::size_t;
 }
 
-/// `EqiTest` -> `EQI_TEST`, the spelling used in the C header.
+/// `EqiTest` -> `EQI_TEST`, the spelling used in the C header. A trailing `_`,
+/// as in `Struct_`, is dropped.
 #[cfg(mg_layout_probe)]
-fn c_opcode_spelling(variant: &str) -> String {
+fn c_spelling(variant: &str) -> String {
     let mut name = String::new();
-    for (i, ch) in variant.chars().enumerate() {
+    for (i, ch) in variant.trim_end_matches('_').chars().enumerate() {
         if ch.is_ascii_uppercase() && i > 0 {
             name.push('_');
         }
@@ -214,15 +216,70 @@ fn test_opcode_mirror_matches_c_header() {
     for op in 0..count {
         // OpCode is repr(C) with contiguous discriminants 0..Count.
         let variant: OpCode = unsafe { std::mem::transmute(op) };
-        let rust_name = c_opcode_spelling(&format!("{:?}", variant));
+        let rust_name = c_spelling(&format!("{:?}", variant));
         let c_name = unsafe { mg_sys_c_opcode_name(op) };
         assert!(!c_name.is_null(), "C has no opcode {} ({})", op, rust_name);
-        let c_name = unsafe { std::ffi::CStr::from_ptr(c_name) }.to_str().unwrap();
+        let c_name = unsafe { std::ffi::CStr::from_ptr(c_name) }
+            .to_str()
+            .unwrap();
         assert_eq!(rust_name, c_name, "opcode {} differs", op);
     }
     assert!(
         unsafe { mg_sys_c_opcode_name(count) }.is_null(),
         "C has more opcodes than OpCode::Count"
+    );
+}
+
+#[cfg(mg_layout_probe)]
+#[test]
+fn test_enum_mirrors_match_c_header() {
+    let mut mismatches = Vec::new();
+    // Each enum with its last variant.
+    macro_rules! check {
+        ($($ty:ident::$last:ident),* $(,)?) => {$(
+            let type_name = std::ffi::CString::new(stringify!($ty)).unwrap();
+            let c_name = |value: libc::c_int| unsafe {
+                let name = mg_sys_c_enum_name(type_name.as_ptr(), value);
+                if name.is_null() {
+                    None
+                } else {
+                    Some(std::ffi::CStr::from_ptr(name).to_str().unwrap())
+                }
+            };
+            let last = $ty::$last as libc::c_int;
+            for value in 0..=last {
+                // The mirrors are repr(C) with contiguous discriminants 0..=last.
+                let variant: $ty = unsafe { std::mem::transmute(value) };
+                let rust_name = c_spelling(&format!("{:?}", variant));
+                if c_name(value) != Some(rust_name.as_str()) {
+                    mismatches.push(format!(
+                        "{} {}: C {:?}, Rust {}",
+                        stringify!($ty), value, c_name(value), rust_name
+                    ));
+                }
+            }
+            if let Some(name) = c_name(last + 1) {
+                mismatches.push(format!(
+                    "{} {}: C {}, not in Rust",
+                    stringify!($ty), last + 1, name
+                ));
+            }
+        )*};
+    }
+    check!(
+        MgTokenType::Count,
+        NodeType::ExternDecl,
+        MgTypeKind::Shape,
+        MgDirectiveKind::Nocheck,
+        ObjType::Coroutine,
+        VMTaskState::Done,
+        CoroutineState::Dead,
+        InterpretResult::Yield,
+    );
+    assert!(
+        mismatches.is_empty(),
+        "Rust mirrors differ from the C enums:\n{}",
+        mismatches.join("\n")
     );
 }
 
@@ -244,11 +301,86 @@ fn test_struct_mirrors_match_c_layout() {
         )*};
     }
     check!(
-        Token, Scanner, MgTypeField, MgTypeRef, Obj, ObjString, ObjArray, DictEntry,
-        ObjDict, TableEntry, Table, Chunk, ObjFunction, ObjUpvalue, ObjClosure,
-        CallFrame, SavedVMContext, ObjNative, ObjFFI, ObjNativeHandle, ObjStruct,
-        ObjInstance, ObjError, ObjVMTask, ObjCoroutine, GlobalICEntry, FieldICEntry,
-        MethodICEntry, DictICEntry, VMRoot, NodeList, KVPair, KVList, Param, ASTNode,
+        Token,
+        Scanner,
+        MgTypeField,
+        MgTypeRef,
+        Obj,
+        ObjString,
+        ObjArray,
+        DictEntry,
+        ObjDict,
+        TableEntry,
+        Table,
+        Chunk,
+        ObjFunction,
+        ObjUpvalue,
+        ObjClosure,
+        CallFrame,
+        SavedVMContext,
+        ObjNative,
+        ObjFFI,
+        ObjNativeHandle,
+        ObjStruct,
+        ObjInstance,
+        ObjError,
+        ObjVMTask,
+        ObjCoroutine,
+        GlobalICEntry,
+        FieldICEntry,
+        MethodICEntry,
+        DictICEntry,
+        VMRoot,
+        NodeList,
+        KVPair,
+        KVList,
+        Param,
+        ASTNode,
+        MgCompileError,
+        MgHookInfo,
+        MgTypeName,
+        MgTypeArray,
+        MgTypeDict,
+        MgTypeFunction,
+        MgTypeShape,
+        ASTNumber,
+        ASTString,
+        ASTBoolean,
+        ASTIdentifier,
+        ASTUnary,
+        ASTBinary,
+        ASTLogical,
+        ASTAssign,
+        ASTCall,
+        ASTIndex,
+        ASTTry,
+        ASTFieldGet,
+        ASTFieldSet,
+        ASTArrayLiteral,
+        ASTDictLiteral,
+        ASTStructLiteral,
+        ASTExprStmt,
+        ASTVarDecl,
+        ASTBlock,
+        ASTIf,
+        ASTLoop,
+        ASTForRange,
+        ASTForIn,
+        ASTReturn,
+        ASTTryBlock,
+        ASTTryCatch,
+        ASTDefer,
+        ASTFnDecl,
+        ASTStructDecl,
+        ASTEnumDecl,
+        ASTImport,
+        ASTExport,
+        ASTDirective,
+        ASTTypeAlias,
+        ASTValueList,
+        ASTMultiAssign,
+        ASTRegister,
+        ASTExternDecl,
     );
     assert!(
         mismatches.is_empty(),
@@ -379,6 +511,24 @@ fn test_scanner() {
 }
 
 #[test]
+fn test_scanner_last_kinds() {
+    unsafe {
+        let source = std::ffi::CString::new("while & $").unwrap();
+        let mut scanner: Scanner = std::mem::zeroed();
+        scanner_init(&mut scanner, source.as_ptr());
+
+        for expected in [
+            MgTokenType::While,
+            MgTokenType::Ampersand,
+            MgTokenType::Error,
+            MgTokenType::Eof,
+        ] {
+            assert_eq!(scan_token(&mut scanner).type_, expected);
+        }
+    }
+}
+
+#[test]
 fn test_parse() {
     unsafe {
         let source = std::ffi::CString::new("let x = 1 + 2").unwrap();
@@ -386,6 +536,81 @@ fn test_parse() {
         let ast = parse(source.as_ptr(), &mut had_error);
         assert!(!had_error);
         assert!(!ast.is_null());
+        ast_free(ast);
+    }
+}
+
+#[test]
+fn test_parsed_nodes_read_back() {
+    const SOURCE: &str = "let a, b = 1, 2
+a, b = b, a
+while a a = b end
+loop break end
+for i in 0..=9 step 3 print(i) end
+fn f(d) return d.name? end
+type Id = number
+extern const limit: number
+";
+    unsafe fn number(node: *mut ASTNode) -> f64 {
+        assert_eq!((*node).type_, NodeType::Number);
+        (*node).as_.number.value
+    }
+    unsafe {
+        let source = std::ffi::CString::new(SOURCE).unwrap();
+        let mut had_error = false;
+        let ast = parse(source.as_ptr(), &mut had_error);
+        assert!(!had_error);
+        assert_eq!((*ast).type_, NodeType::Block);
+        let stmts = (*ast).as_.block.stmts;
+        let stmts = std::slice::from_raw_parts(stmts.nodes, stmts.count as usize);
+        let kinds: Vec<NodeType> = stmts.iter().map(|stmt| (**stmt).type_).collect();
+        assert_eq!(
+            kinds,
+            [
+                NodeType::Let,
+                NodeType::ExpressionStmt,
+                NodeType::Loop,
+                NodeType::Loop,
+                NodeType::ForRange,
+                NodeType::FnDecl,
+                NodeType::TypeAlias,
+                NodeType::ExternDecl,
+            ]
+        );
+
+        let values = (*stmts[0]).as_.var_decl.initializer;
+        assert_eq!((*values).type_, NodeType::ValueList);
+        let items = (*values).as_.value_list.items;
+        assert_eq!(items.count, 2);
+        assert_eq!(number(*items.nodes.add(1)), 2.0);
+
+        let assign = (*stmts[1]).as_.expr_stmt.expr;
+        assert_eq!((*assign).type_, NodeType::MultiAssign);
+        assert_eq!((*assign).as_.multi_assign.targets.count, 2);
+        let values = (*assign).as_.multi_assign.values;
+        assert_eq!((*values).type_, NodeType::ValueList);
+
+        let while_loop = (*stmts[2]).as_.loop_stmt;
+        assert_eq!((*while_loop.condition).type_, NodeType::Identifier);
+        assert_eq!((*while_loop.body).type_, NodeType::Block);
+        let plain_loop = (*stmts[3]).as_.loop_stmt;
+        assert!(plain_loop.condition.is_null());
+        assert_eq!((*plain_loop.body).type_, NodeType::Block);
+
+        let range = (*stmts[4]).as_.for_range;
+        assert_eq!(number(range.start), 0.0);
+        assert_eq!(number(range.end), 9.0);
+        assert_eq!(number(range.step), 3.0);
+        assert!(range.inclusive);
+        assert_eq!((*range.body).type_, NodeType::Block);
+
+        let body = (*(*stmts[5]).as_.fn_decl.body).as_.block.stmts;
+        let returned = (**body.nodes).as_.return_stmt.values;
+        let lookup = (*(*(*returned.nodes)).as_.try_expr.expr).as_.index_expr;
+        assert!(lookup.field_syntax);
+        assert_eq!((*lookup.object).type_, NodeType::Identifier);
+        assert_eq!((*lookup.index).type_, NodeType::String);
+
         ast_free(ast);
     }
 }
@@ -413,5 +638,22 @@ fn test_vm_interpret_named() {
         let name = std::ffi::CString::new("<test>").unwrap();
         let result = vm_interpret_named(vm.as_ptr(), source.as_ptr(), name.as_ptr());
         assert_eq!(result, InterpretResult::Ok);
+    }
+}
+
+#[test]
+fn test_runtime_version_matches_constants() {
+    unsafe {
+        let version = std::ffi::CStr::from_ptr(mg_version()).to_str().unwrap();
+        let expected = format!(
+            "{}.{}.{}",
+            MG_VERSION_MAJOR, MG_VERSION_MINOR, MG_VERSION_PATCH
+        );
+        assert_eq!(version, expected);
+        assert_eq!(
+            mg_version_number(),
+            MG_VERSION_MAJOR * 10000 + MG_VERSION_MINOR * 100 + MG_VERSION_PATCH
+        );
+        assert_eq!(mg_bytecode_format(), 0x0111);
     }
 }

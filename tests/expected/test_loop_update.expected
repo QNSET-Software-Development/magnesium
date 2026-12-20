@@ -1,0 +1,7 @@
+plain:	10	45
+if else:	5
+if last:	11	3
+continue:	14
+else continue:	10	3
+call test:	5
+nested:	3	18

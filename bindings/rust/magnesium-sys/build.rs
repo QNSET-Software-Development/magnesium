@@ -53,20 +53,22 @@ fn build_sources(repo_root: &std::path::Path) {
     let mut build = cc::Build::new();
     build.warnings(false).opt_level(3).include(&src_dir);
 
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
+    // The cc crate reports clang-cl as an MSVC-like compiler, so ask for it by
+    // name: clang-cl has computed goto, cl.exe does not.
     let compiler = build.get_compiler();
-    if compiler.is_like_msvc() && !compiler.is_like_clang() {
+    if compiler.is_like_msvc() && !compiler.is_like_clang_cl() {
         panic!(
             "magnesium-sys: the Magnesium VM needs computed-goto dispatch (labels as values), \
              which cl.exe does not support; its switch-dispatch fallback is an unsupported \
-             work in progress. Build for a GNU target such as x86_64-pc-windows-gnu \
-             with LLVM-MinGW."
+             work in progress. For an MSVC target, build with clang-cl \
+             (CC_x86_64_pc_windows_msvc=clang-cl); or build for a GNU target such as \
+             x86_64-pc-windows-gnu with LLVM-MinGW."
         );
     }
-    if target_env == "msvc" {
-        build.flag("/std:c11").flag("/experimental:c11atomics");
+    if compiler.is_like_msvc() {
+        build.flag("/std:c11").flag("/clang:-ffp-contract=off");
     } else {
         build.flag("-std=c11").flag("-ffp-contract=off");
     }

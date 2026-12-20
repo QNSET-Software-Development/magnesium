@@ -5,7 +5,7 @@ Magnesium exposes its standard library as global functions and named namespaces.
 There is no public `table` namespace. User data is split deliberately:
 
 - arrays use `[]` and `array.*`
-- dicts use `&< >`, `dict<key>`, and `dict.*`
+- dicts use `&< >`, `dict[key]`, and `dict.*`
 - structs use `struct ... end` and dot fields
 
 ## Always Available Globals
@@ -17,6 +17,7 @@ These names are installed by the VM before user code runs. They are available wi
 ## Namespaces
 
 - [math](./std/math.md) - `abs`, `floor`, `ceil`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `pow`, `min`, `max`, `random`, `randomseed`, `round`, `clamp`, `pi`, `huge`
+- [bit](./std/bit.md) - `band`, `bor`, `bxor`, `bnot`, `lshift`, `rshift`, `arshift` on unsigned 32-bit patterns
 - [string](./std/string.md) - `len`, `lower`, `upper`, `sub`, `find`, `trim`, `byte`, `char`, `split`, `contains`, `starts_with`, `ends_with`, `repeat`, `reverse`, `replace`, `at`
 - [array](./std/array.md) - `new`, `len`, `push`, `pop`, `insert`, `remove`, `get`, `at`, `clear`, `contains`, `index_of`, `first`, `last`, `extend`, `slice`
 - [dict](./std/dict.md) - `new`, `has`, `get`, `set`, `delete`, `keys`, `values`, `require`, `len`, `clear`, `clone`, `merge`

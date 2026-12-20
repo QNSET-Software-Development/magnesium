@@ -191,7 +191,7 @@ if [ -z "$FILTER" ] || [[ "$CLI_NUL_TEST" == *"$FILTER"* ]]; then
     esac
 
     if [ "$NUL_EXIT_CODE" -eq 65 ] &&
-            [[ "$NUL_OUTPUT" == *"embedded NUL byte"* ]] &&
+            [[ "$NUL_OUTPUT" == *"contains a NUL byte"* ]] &&
             [[ "$NUL_OUTPUT" != *"before"* ]] &&
             [[ "$NUL_OUTPUT" != *"after"* ]]; then
         echo -e "  ${GREEN}PASS${RESET}  $CLI_NUL_TEST"

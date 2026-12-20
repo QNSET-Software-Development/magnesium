@@ -1,0 +1,6 @@
+error: 'while' is a keyword, so it cannot be a name.
+ --> tests/test_error_keyword_name.mg:2:5
+  |
+2 | let while = 1
+  |     ^^^^^ keyword
+  = hint: Use another name, such as 'while_value'.

@@ -19,3 +19,7 @@ let bad_shape: Named = generic
 
 let shaped: Named = &< name = "Ada" >
 let missing = shaped.missing
+let missing_key = shaped["missing"]
+shaped["missing"] = 1
+let unnamed: &< name: string > = &< name = "Ada" >
+let missing_unnamed = unnamed.missing

@@ -162,7 +162,7 @@ For fallible lookups, postfix `?` removes the repeated error plumbing:
 
 ```magnesium
 fn get_score(scores, name)
-    return scores<name>?
+    return scores[name]?
 end
 
 let scores = &< Ada = 10 >
@@ -182,13 +182,13 @@ push(items, "d")
 print(items[0])
 ```
 
-Dicts map string keys to values:
+Dicts map keys to values:
 
 ```magnesium
 let player = &< name = "Ada", hp = 100 >
-print(player<"name">)    // Ada
+print(player["name"])    // Ada
 print(player.name)       // Ada (the same lookup)
-player<"hp"> = 90
+player.hp = 90
 ```
 
 Structs give named fields a fixed shape:

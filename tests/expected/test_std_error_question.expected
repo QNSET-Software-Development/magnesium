@@ -2,13 +2,13 @@ Magnesium
 null
 null
 KeyError
-Key not found: name
+The dict has no key 'name'.
 b
 null
 IndexError
-Check array.len(items) before reading this index.
+The only index is 0.
 c
 null
 null
 IndexError
-Check string.len(text) before reading this index.
+The only index is 0.

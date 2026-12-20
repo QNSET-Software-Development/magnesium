@@ -132,6 +132,12 @@ for item in [1, 2]
 end
 let config = &< value = 7 >
 total = total + config<"value">?
+for k in 0..4 step 2
+    total = total + k
+end
+let big = total > 100
+if big then total = 0 end
+if total > 100 then total = 0 end
 print(total)
 "@ | Set-Content -LiteralPath $loopSrc -Encoding Ascii
 
@@ -164,6 +170,21 @@ print(total)
             "stdout '$validOutput', stderr '$($validRun.Stderr)'"
     }
 
+    # The loop file loads too: its FORLOOPs jump back, which is allowed.
+    $loopRun = Invoke-CapturedProcess -FilePath $Binary `
+        -Arguments @($loopMgc) -TimeoutSeconds $Timeout
+    $loopOutput = ([string]$loopRun.Stdout).
+        Replace("`r`n", "`n").Replace("`r", "`n").TrimEnd()
+    if (-not $loopRun.Exited) {
+        throw "Loop bytecode execution timed out"
+    }
+    if ($loopRun.ExitCode -ne 0 -or
+            -not [string]::IsNullOrWhiteSpace($loopRun.Stderr) -or
+            $loopOutput -cne "57") {
+        throw "Loop bytecode execution failed: exit $($loopRun.ExitCode), " +
+            "stdout '$loopOutput', stderr '$($loopRun.Stderr)'"
+    }
+
     $pyScript = @'
 # Writes malformed variants of the valid .mgc files, each corrupting one
 # precise field, and lists them as "name<TAB>path" lines in the manifest.
@@ -192,7 +213,14 @@ OP_MOVE = OPCODES["MOVE"]
 # byte 1 and a 16-bit offset in bytes 2-3.
 OFFSET_JUMPS = {OPCODES[name] for name in ("JMP", "LOOP")}
 REGISTER_JUMPS = {OPCODES[name] for name in (
-    "FORLOOP", "FORLOOP_INC", "FORLOOP_NUM", "FORLOOP_INC_NUM", "TESTJMP", "TESTERRJMP")}
+    "FORLOOP", "FORLOOP_INC", "FORLOOP_NUM", "FORLOOP_INC_NUM", "FORPREP_STEP",
+    "FORLOOP_STEP", "TESTJMP", "TESTERRJMP")}
+OP_TESTJMP = OPCODES["TESTJMP"]
+# Fused tests, each followed by a JMP word it takes or skips itself.
+FUSED_TESTS = {OPCODES[name] for name in (
+    "EQI_TEST", "NEQI_TEST", "LTI_TEST", "LEI_TEST", "GTI_TEST", "GEI_TEST",
+    "MODI_EQI_TEST", "MODI_NEQI_TEST", "ADD_GT_TEST", "ADD_GE_TEST", "SUB_GT_TEST",
+    "SUB_GE_TEST", "TESTSET")}
 
 
 def read_i32(buf, offset):
@@ -241,8 +269,8 @@ def skip_value(buf, offset, meta):
 
 def parse_function(buf, offset):
     meta = {"reg_count_offset": offset + 8, "value_offsets": [], "loadk_offsets": [],
-            "offset_jumps": [], "register_jumps": [], "iter_next_offsets": [],
-            "fused_update_offsets": []}
+            "offset_jumps": [], "register_jumps": [], "test_jumps": [], "iter_next_offsets": [],
+            "fused_update_offsets": [], "fused_test_offsets": []}
     offset += 12
     offset = skip_string(buf, offset)
     offset = skip_string(buf, offset)
@@ -253,6 +281,7 @@ def parse_function(buf, offset):
     meta["code_offset"] = code_offset
     offset += code_count * 4  # instructions
     offset += code_count * 4  # line numbers
+    offset += code_count * 4  # columns
     const_count, offset = read_i32(buf, offset)
     if const_count < 0:
         raise ValueError("bad const count")
@@ -268,10 +297,14 @@ def parse_function(buf, offset):
             meta["offset_jumps"].append(inst_offset)
         if op in REGISTER_JUMPS:
             meta["register_jumps"].append(inst_offset)
+        if op == OP_TESTJMP:
+            meta["test_jumps"].append(inst_offset)
         if op == OP_ITER_NEXT:
             meta["iter_next_offsets"].append(inst_offset)
         if op == OP_ADDLOCAL_FIELD_PROP:
             meta["fused_update_offsets"].append(inst_offset)
+        if op in FUSED_TESTS:
+            meta["fused_test_offsets"].append(inst_offset)
     return meta, offset
 
 
@@ -321,6 +354,23 @@ def fused_error_path_length(data, meta):
     struct.pack_into("<H", data, test_offset + 2, 2 + 0x8000)
 
 
+def backward_test_jump(data, meta):
+    # A TESTJMP aimed back at itself lands on an instruction, but TESTJMP,
+    # TESTERRJMP and FORPREP_STEP do not check for interrupts, so only
+    # forward jumps are accepted. A FORLOOP checks, and jumps back.
+    inst_offset = first(meta, "test_jumps", "TESTJMP")
+    struct.pack_into("<H", data, inst_offset + 2, 0x8000 - 1)
+
+
+def backward_fused_test_jump(data, meta):
+    # The JMP word after a fused test, aimed back at the first instruction.
+    # The test takes it without checking for interrupts.
+    test_offset = first(meta, "fused_test_offsets", "fused test")
+    jump_index = (test_offset + 4 - meta["code_offset"]) // 4
+    jump = OPCODES["JMP"] | ((-(jump_index + 1) + 0x7FFFFF) << 8)
+    struct.pack_into("<I", data, test_offset + 4, jump)
+
+
 def iter_next_variable_count(data, meta):
     # ITER_NEXT's C operand says whether the loop names one variable or two.
     data[first(meta, "iter_next_offsets", "ITER_NEXT") + 3] = 2
@@ -356,6 +406,8 @@ add("iter_next_without_exit_jump", loop, iter_next_without_exit_jump)
 add("iter_next_variable_count", loop, iter_next_variable_count)
 add("fused_update_without_error_test", loop, fused_update_without_error_test)
 add("fused_error_path_length", loop, fused_error_path_length)
+add("backward_test_jump", loop, backward_test_jump)
+add("backward_fused_test_jump", loop, backward_fused_test_jump)
 
 with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
     for name, path in variants:
@@ -400,7 +452,7 @@ with manifest_path.open("w", encoding="utf-8", newline="\n") as manifest:
         } elseif ($exitCode -eq 0) {
             Write-Host "  FAIL  $name (accepted malformed bytecode)" -ForegroundColor Red
             $Failed++
-        } elseif ($output -match "Could not load bytecode") {
+        } elseif ($output -match "error: Cannot load ") {
             Write-Host "  PASS  $name" -ForegroundColor Green
             $Passed++
         } else {

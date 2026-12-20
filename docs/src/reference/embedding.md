@@ -48,16 +48,50 @@ Neither definition is needed for static builds or on Unix-like platforms.
 VM *vm = vm_new();
 InterpretResult result = vm_interpret_named(vm, source, "game.mg");
 if (result == INTERPRET_COMPILE_ERROR) {
-    /* the compiler printed its diagnostics */
+    /* the compiler printed its errors; vm_compile_error gives each one */
 } else if (result == INTERPRET_RUNTIME_ERROR) {
     fprintf(stderr, "%s: %s\n", vm_last_error_kind(vm), vm_last_error(vm));
 }
 vm_delete(vm);
 ```
 
-The name passed to `vm_interpret_named` appears in errors and traces, and relative imports in the script are found next to it. `vm_compile_named` and `vm_run_function` split compiling from running, and `vm_save_bytecode` and `vm_load_bytecode` write and read `.mgc` files.
+The name passed to `vm_interpret_named` appears in errors and traces, and relative imports in the script are found next to it. `vm_compile_named` and `vm_run_function` split compiling from running, `vm_save_bytecode` and `vm_load_bytecode` write and read `.mgc` files, and `vm_load_bytecode_from_memory` reads one from a buffer.
 
-After a runtime error, these describe it: `vm_last_error` (the message), `vm_last_error_kind` (such as `RuntimeError`, `DeadlineError` or `MemoryError`), `vm_last_error_trace`, `vm_last_error_file`, `vm_last_error_line` and `vm_last_error_function`. Each run clears the previous error; `vm_clear_error` clears it by hand. Runtime errors are also printed to stderr unless the host sets `vm->suppress_error_output`.
+After an error, these describe it:
+
+- `vm_last_error`: the message.
+- `vm_last_error_kind`: such as `RuntimeError`, `DeadlineError` or `MemoryError`, or `CompileError` after a failed compile.
+- `vm_last_error_hint`: how to fix it, or `""`.
+- `vm_last_error_file`, `vm_last_error_line` and `vm_last_error_column`: where it happened. Columns are 1-based and count bytes; 0 means unknown.
+- `vm_last_error_function`: the function that was running.
+- `vm_last_error_trace`: the calls that led to a runtime error, innermost first, one per line, as in `  at area (shapes.mg:12:9)`.
+
+Each run clears the previous error; `vm_clear_error` clears it by hand. Errors are also printed to stderr unless the host sets `vm->suppress_error_output`, and `vm->color_errors` prints them with ANSI colors, as the CLI does on a console.
+
+### Compile Errors
+
+A failed compile can report several errors, and `vm_last_error` holds only the first. `vm_compile_error_count` gives how many the last failed compile reported (0 after one that worked), and `vm_compile_error` fills an `MgCompileError` with one of them:
+
+```c
+if (!vm_compile_named(vm, source, "game.mg")) {
+    for (int i = 0; i < vm_compile_error_count(vm); i++) {
+        MgCompileError e;
+        if (!vm_compile_error(vm, i, &e)) continue;
+        fprintf(stderr, "%s:%d:%d: %s\n", e.file, e.line, e.column, e.message);
+        if (e.hint[0]) fprintf(stderr, "  hint: %s\n", e.hint);
+    }
+}
+```
+
+Each error has:
+
+- `file`, `line`, `column` and `length`: the code it marks. Lines and columns are 1-based, columns and lengths count bytes, and 0 means unknown.
+- `message`: what is wrong.
+- `label`: a short text for the marked code, such as `never closed`.
+- `hint`: how to fix it.
+- `related_file`, `related_line`, `related_column`, `related_length` and `related_label`: a second place that explains the error, such as where an unclosed bracket opened. `related_line` is 0 when there is none.
+
+A text that is absent is `""`. The texts stay valid until the next compile or `vm_clear_error`. The bindings give the same list as Rust's `Vm::compile_errors`, C++'s `mg::Vm::compile_errors` and C#'s `Vm.CompileErrors`, and the last error's column and hint as `last_error_column` and `last_error_hint` (`LastErrorColumn` and `LastErrorHint` in C#).
 
 Scripts read and print numbers with `.` as the decimal separator even when the host has switched the C locale (for example with `setlocale(LC_ALL, "")` for a user whose locale writes `3,14`): number literals, `print`, `tostring` and `tonumber` do not depend on it.
 
@@ -97,7 +131,7 @@ A native function can fail in two ways:
 ```c
 static Value host_load(VM *vm, int arg_count, Value *args) {
     if (arg_count != 1 || !IS_STRING(args[0])) {
-        vm_runtime_error(vm, "load expected a file name.");
+        vm_runtime_error(vm, "load() needs a file name.");
         return NULL_VAL;
     }
     return mg_error_value(vm, "NotFound", "No such level", "Check the level name.");
@@ -136,6 +170,102 @@ ObjFFI *vm_register_ffi(VM *vm, const char *name, void *c_func, int arity);
 ```
 
 This is a narrow path for numeric C calls. Prefer registered native functions when you need validation, multiple value kinds, handles, structured errors, or stable host behavior.
+
+## Driving Scripts from the Host
+
+### Calling Script Functions
+
+`vm_call` calls a Magnesium function, or a native function, with arguments and returns everything it returned. A script usually hands the host its callbacks as globals or as arguments to a native function:
+
+```c
+/* the script ran:  @on_baked = fn(set) ... return count, summary end */
+Value on_baked;
+vm_get_global_value(vm, "on_baked", &on_baked);
+
+Value args[1] = {set_value};
+Value results[2];
+int count = 0;
+if (vm_call(vm, on_baked, 1, args, results, 2, &count) != INTERPRET_OK) {
+    fprintf(stderr, "%s: %s\n", vm_last_error_kind(vm), vm_last_error(vm));
+}
+```
+
+`count` is the number of values the function returned; only the first `max_results` are written. The results are not rooted, so root any value that must survive later allocation with `vm_root_value`. The call runs under the VM's deadline, cancellation and memory limit, like a script.
+
+`vm_call` also works from inside a native function while a script runs, for example a native that calls a script callback for each item. The call gets its own stack, so the running script is untouched, and host calls can nest up to `MG_MAX_HOST_CALL_DEPTH` (32) deep. When such a call fails, its error stays set on the VM, and the VM stops the script once the native function returns. To carry on instead, call `vm_clear_error`, for example after turning the failure into an error value with `mg_error_value`. The Rust, C++ and C# bindings clear the error for you when a call made inside a callback fails, and hand it to the callback.
+
+### Coroutines
+
+`vm_resume` resumes a coroutine made with `coroutine.create`, as `coroutine.resume` does, so a host can drive one a step at a time, such as once per frame for an interactive tool. It returns `INTERPRET_YIELD` with the yielded values, `INTERPRET_OK` with the returned values once the coroutine has finished, or `INTERPRET_RUNTIME_ERROR`. A finished or running coroutine fails with the kind `StateError`.
+
+### Bytecode from Memory
+
+`vm_load_bytecode_from_memory(vm, data, size)` loads a `.mgc` image from a buffer, for example one read from a package, with the same checks and verifier as `vm_load_bytecode`. When either rejects an image, `vm_last_error` says why, with the kind `BytecodeError`: not a Magnesium bytecode file, a different bytecode format, or an image that is truncated, damaged or fails verification. Source never needs a file: `vm_compile_named` and `vm_interpret_named` take it as a string.
+
+### Versions
+
+`mg_version()` returns the runtime's version as a string such as `"1.3.0"`, and `mg_version_number()` the same as `major * 10000 + minor * 100 + patch`. They describe the library the program runs with, which can differ from the `MG_VERSION_*` and `MG_VERSION_NUMBER` of the header it was compiled against. `mg_bytecode_format()` is the bytecode format the runtime reads and writes. A `.mgc` file loads only in a runtime with the same format, and there is no compatibility promise between formats, so a host that bundles a runtime should compile plugin source with it, or build `.mgc` files with exactly that runtime.
+
+### Module Resolver
+
+A host can supply modules itself, for example from inside a plugin package or from memory, with a resolver. Imports are compiled when the importing code is compiled, and the resolver is asked first for each one:
+
+```c
+static bool resolve(VM *vm, const char *importer, const char *path, void *userdata) {
+    const char *source = find_in_package(userdata, path);
+    if (!source) return false;  /* not ours: search files as usual */
+    char name[256];
+    snprintf(name, sizeof(name), "plugin:%s", path);
+    return vm_provide_module(vm, name, source, strlen(source));
+}
+
+vm_set_module_resolver(vm, resolve, package);
+```
+
+The resolver receives the importing file's name and the import path as written. A module it provides imports others with its canonical name as the importer, so relative imports inside a package can be resolved against it. The canonical name names the module in errors and is its key in the module cache: two imports with the same canonical name are the same module, and its code runs once. A scheme of its own, such as `plugin:`, keeps those names apart from file paths. The resolver also runs in sandbox mode, where the file search stays limited to the module paths. It must not compile or run code in the VM. A resolver that returns true without calling `vm_provide_module` fails the import with a compile error.
+
+`vm_forget_module(vm, name)` drops a module from the cache, so the next import of it runs the module again; `NULL` drops every module. Because a module's code is compiled into the code that imports it, reloading a changed module means compiling the importing code again, then forgetting the module.
+
+### Hooks and Ticks
+
+A VM counts ticks: one for each function call and each loop iteration. The count depends only on the script, its input and the runtime version, never on the machine or its load, so it measures work the same way everywhere. `vm_ticks(vm)` returns the count so far.
+
+`vm_set_hook(vm, hook, interval, userdata)` makes the VM call `hook` every `interval` ticks with an `MgHookInfo`: the tick count, the running function (named as in error traces), its file and line, and the call depth. Uses include:
+
+- a deterministic budget: stop the script once it has done a given amount of work, at the same point on every machine;
+- a sampling profiler: count where the hook finds the script to see which functions take the time;
+- watching a script, for example to show progress.
+
+Hooks run at calls and loop iterations, not on every line. While the hook runs it is not called again, and it may read values and use `vm_call`. It returns false to stop the script: with the error it raised with `vm_raise_error(vm, kind, message)`, or else a `HookError`.
+
+```c
+static bool budget(VM *vm, const MgHookInfo *info, void *userdata) {
+    if (info->ticks < *(uint64_t *)userdata) return true;
+    vm_raise_error(vm, "BudgetError", "The plugin used up its tick budget.");
+    return false;
+}
+
+uint64_t limit = 5000000;
+vm_set_hook(vm, budget, 100000, &limit);
+```
+
+When no hook is set, counting ticks costs nothing extra: the VM already stops at the same places to check deadlines and cancellation.
+
+### Peak Memory
+
+`vm_peak_bytes_allocated(vm)` returns the most memory the VM has had allocated at once, as `vm_bytes_allocated` counts it. `vm_reset_peak_bytes_allocated(vm)` sets the peak to the current amount, for example to measure one plugin call; one VM per plugin gives per-plugin figures.
+
+| Feature | C API | Rust | C++ | C# |
+| --- | --- | --- | --- | --- |
+| Call a function | `vm_call` | `Vm::call`, `NativeContext::call` | `Vm::call` | `Call` |
+| Resume a coroutine | `vm_resume` | `Vm::resume`, `NativeContext::resume` | `Vm::resume` | `Resume` |
+| Bytecode from memory | `vm_load_bytecode_from_memory` | `load_bytecode_from_memory` | `load_bytecode_from_memory` | `LoadBytecodeFromMemory` |
+| Versions | `mg_version`, `mg_version_number`, `mg_bytecode_format` | `version`, `version_number`, `bytecode_format` | `mg::version`, `mg::version_number`, `mg::bytecode_format` | `Vm.Version`, `Vm.VersionNumber`, `Vm.BytecodeFormat` |
+| Module resolver | `vm_set_module_resolver`, `vm_provide_module`, `vm_forget_module` | `set_module_resolver`, `clear_module_resolver`, `forget_module`, `forget_all_modules` | `set_module_resolver`, `clear_module_resolver`, `forget_module`, `forget_all_modules` | `SetModuleResolver`, `ClearModuleResolver`, `ForgetModule`, `ForgetAllModules` |
+| Hooks and ticks | `vm_set_hook`, `vm_ticks`, `vm_raise_error` | `set_hook`, `clear_hook`, `ticks` | `set_hook`, `clear_hook`, `ticks`, `raise_error` | `SetHook`, `ClearHook`, `Ticks`, `RaiseError` |
+| Peak memory | `vm_peak_bytes_allocated`, `vm_reset_peak_bytes_allocated` | `peak_bytes_allocated`, `reset_peak_bytes_allocated` | `peak_bytes_allocated`, `reset_peak_bytes_allocated` | `PeakBytesAllocated`, `ResetPeakBytesAllocated` |
+
+In the bindings, a resolver or hook is a closure. A Rust resolver returns `Option<(name, source)>` and a hook returns `HookResult::Continue` or `HookResult::Stop { kind, message }`; C++ and C# hooks return `bool` and call `raise_error` / `RaiseError` to name the error. A resolver that panics or throws fails the import, and a hook that does stops the script with a `HookError`.
 
 ## Limits for Untrusted Scripts
 
@@ -203,7 +333,7 @@ Printing, reading stdin, clocks, `process.platform`, coroutines and `task.run` s
 
 ### Module Paths
 
-An import is found by trying, in order:
+A [module resolver](#module-resolver), when the host sets one, is asked first. Otherwise an import is found by trying, in order:
 
 1. the importing file's directory (for the main script, the directory in the name given to `vm_interpret_named`);
 2. each directory added with `vm_add_module_path`, in the order added;
@@ -234,6 +364,20 @@ The Rust bindings are split into two crates:
 - `magnesium-sys`: raw `repr(C)` bindings to the C API.
 - `magnesium`: safer wrappers for VM lifecycle, interpretation, compilation, globals, native functions, numeric FFI, native handles, arrays, dicts, strings, errors, and static checking.
 
+The crates are not published to crates.io. A project depends on them through the repository, pinned to a release tag:
+
+```toml
+[dependencies]
+magnesium = { git = "https://github.com/QNSET-Software-Development/magnesium", tag = "v1.3.0" }
+```
+
+By default (`vendored`), `magnesium-sys` compiles the C sources from the repository's `src/` directory with the `cc` crate. The `system` feature links a library installed with `make install` through pkg-config instead, and setting `MAGNESIUM_REPO_ROOT` builds from another checkout.
+
+On Windows the crates build for either target:
+
+- `x86_64-pc-windows-gnu` with LLVM-MinGW. Linking tests and examples needs `libgcc.a` and `libgcc_eh.a`; see the note in the README.
+- `x86_64-pc-windows-msvc` with clang-cl, set with `CC_x86_64_pc_windows_msvc=clang-cl` and run from an environment with the Visual Studio build tools. MSVC's own `cl.exe` is rejected: it has no computed goto, which the VM's dispatch loop needs.
+
 Use the safe wrapper by default:
 
 ```rust
@@ -257,6 +401,8 @@ vm.try_set_global_string("title", "Magnesium")?;
 let arr = vm.new_array_value()?;
 let dict = vm.new_dict_value()?;
 ```
+
+Dict keys can be any value but null and NaN, as in scripts. In C, `dict_get`, `dict_set` and `dict_delete` take a string key, and `dict_get_value`, `dict_set_value` and `dict_delete_value` take any key; `dict_key_is_valid` says whether a value can be a key, and `dict_set_value` stores nothing for one that cannot. The Rust `MgDict` and C++ `mg::MgDict` wrappers have the same pairs: `get`/`set`/`delete` for string keys and `get_value`/`set_value`/`delete_value` (`del_value` in C++) with `is_valid_key` for any key. Numbers are keys by value, so a host that sets `1.0` and a script that reads `d[1]` reach the same entry.
 
 Static checking can be run directly by the host:
 
@@ -465,7 +611,7 @@ extern fn log(message: string): null
 Prefer data values over object-heavy host surfaces:
 
 - arrays for ordered homogeneous or mixed sequences
-- dicts for dynamic string-keyed data
+- dicts for dynamic keyed data, by name, id or any other key
 - structs for Magnesium-owned fixed records
 - native handles for host-owned resources
 

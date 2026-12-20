@@ -1,2 +1,6 @@
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-[line 1] in tests/test_error_type.mg()
+error[RuntimeError]: Arithmetic needs numbers, but got a string ("x").
+ --> tests/test_error_type.mg:1:9
+  |
+1 | print(1 + "x")
+  |         ^
+  = hint: To join text, turn the other value into a string with tostring(x).

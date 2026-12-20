@@ -1,0 +1,10 @@
+call test:	4
+not test:	4
+bool test:	5
+and test:	3
+or test:	6
+elseif test:	4	3
+dict test:	8	4
+inclusive range:	5
+inside a function:	4
+plain counter:	10

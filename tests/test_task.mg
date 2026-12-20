@@ -11,7 +11,7 @@ fn background_work()
 end
 
 task.run(background_work)
-print("Main thread: Task spawned! Doing my own work...")
+print("Main thread: Task spawned, main thread keeps working...")
 
 // task.run() queues cooperative work that runs after the current script returns.
 for i in 0..100000

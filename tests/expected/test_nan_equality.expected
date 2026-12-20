@@ -1,0 +1,4 @@
+n == n:	false	n != n:	true
+n == 0 / 0:	false
+in arrays:	false	null
+other values:	true	true	true	true

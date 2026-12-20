@@ -5,7 +5,9 @@ null	KeyError
 caught	KeyError	1	5
 1	null
 2
-error[KeyError]: Key not found: missing
-  at tests/test_question_fused.mg:40 in script
-  hint: Check dict.has(dict, key) or provide a default value.
-[line 40] in tests/test_question_fused.mg()
+error[KeyError]: The dict has no key 'missing'.
+  --> tests/test_question_fused.mg:40:22
+   |
+40 | total += d<"missing">?
+   |                      ^
+   = hint: Check with dict.has() first, or use dict.get() with a default.

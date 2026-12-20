@@ -5,7 +5,7 @@ use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 
-use crate::error::{HostError, InterpretResult};
+use crate::error::{CompileError, HostError, InterpretResult, RelatedPlace};
 use crate::value::Value;
 
 static FATAL_ERROR_HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -89,6 +89,16 @@ impl FunctionHandle {
     pub fn as_raw(&self) -> *mut sys::ObjFunction {
         self.raw.as_ptr()
     }
+
+    /// Roots a function the VM just compiled or loaded. `raw` is not null.
+    pub(crate) fn from_loaded(owner: Rc<VmInner>, raw: *mut sys::ObjFunction) -> Self {
+        let raw = NonNull::new(raw).expect("loaded function is null");
+        let value = sys::SIGN_BIT | sys::QNAN | raw.as_ptr() as u64;
+        FunctionHandle {
+            raw,
+            root: RootHandle::new(owner, value),
+        }
+    }
 }
 
 impl std::fmt::Debug for FunctionHandle {
@@ -146,6 +156,10 @@ impl<'vm> BorrowedVm<'vm> {
 pub(crate) struct VmInner {
     raw: NonNull<sys::VM>,
     cancel: Arc<CancelTarget>,
+    /// The module resolver and hook the C side calls back into. They are
+    /// dropped after the VM is deleted, so the VM never calls a freed one.
+    pub(crate) resolver: std::cell::RefCell<Option<Box<crate::host::ResolverFn>>>,
+    pub(crate) hook: std::cell::RefCell<Option<Box<crate::host::HookFn>>>,
     _not_send_sync: PhantomData<Rc<()>>,
 }
 
@@ -228,7 +242,11 @@ impl Vm {
         Self {
             inner: Rc::new(VmInner {
                 raw: NonNull::new(raw).expect("vm_new returned null"),
-                cancel: Arc::new(CancelTarget { vm: Mutex::new(raw) }),
+                cancel: Arc::new(CancelTarget {
+                    vm: Mutex::new(raw),
+                }),
+                resolver: std::cell::RefCell::new(None),
+                hook: std::cell::RefCell::new(None),
                 _not_send_sync: PhantomData,
             }),
             resources: Vec::new(),
@@ -464,7 +482,9 @@ impl Vm {
 
     /// A handle that stops this VM's running script from another thread.
     pub fn cancel_handle(&self) -> CancelHandle {
-        CancelHandle { target: Arc::clone(&self.inner.cancel) }
+        CancelHandle {
+            target: Arc::clone(&self.inner.cancel),
+        }
     }
 
     /// Asks the running script to stop with a `CancelledError`, as
@@ -852,6 +872,53 @@ impl Vm {
 
     pub fn last_error_line(&self) -> libc::c_int {
         unsafe { sys::vm_last_error_line(self.inner.raw()) }
+    }
+
+    /// The 1-based byte column of the last error, or 0 when unknown.
+    pub fn last_error_column(&self) -> libc::c_int {
+        unsafe { sys::vm_last_error_column(self.inner.raw()) }
+    }
+
+    /// How to fix the last error, or "" when there is no hint.
+    pub fn last_error_hint(&self) -> String {
+        c_string(unsafe { sys::vm_last_error_hint(self.inner.raw()) })
+    }
+
+    /// Every error of the last compile that failed, in the order reported; empty
+    /// after a compile that worked.
+    pub fn compile_errors(&self) -> Vec<CompileError> {
+        let raw = self.inner.raw();
+        let count = unsafe { sys::vm_compile_error_count(raw) };
+        let mut errors = Vec::with_capacity(count.max(0) as usize);
+        for index in 0..count {
+            let mut error = std::mem::MaybeUninit::<sys::MgCompileError>::uninit();
+            if !unsafe { sys::vm_compile_error(raw, index, error.as_mut_ptr()) } {
+                continue;
+            }
+            let error = unsafe { error.assume_init() };
+            let related = if error.related_line > 0 {
+                Some(RelatedPlace {
+                    file: c_string(error.related_file),
+                    line: error.related_line,
+                    column: error.related_column,
+                    length: error.related_length,
+                    label: c_string(error.related_label),
+                })
+            } else {
+                None
+            };
+            errors.push(CompileError {
+                file: c_string(error.file),
+                line: error.line,
+                column: error.column,
+                length: error.length,
+                message: c_string(error.message),
+                label: c_string(error.label),
+                hint: c_string(error.hint),
+                related,
+            });
+        }
+        errors
     }
 
     pub fn clear_error(&mut self) {

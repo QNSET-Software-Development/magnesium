@@ -384,6 +384,126 @@ class Program
             Assert(threw);
         });
 
+        // Host API
+        Run("versions", () => {
+            Assert(Vm.Version == "1.3.0");
+            Assert(Vm.VersionNumber == 10300);
+            Assert(Vm.BytecodeFormat == 0x0111);
+        });
+        Run("host_call", () => {
+            using var vm = new Vm();
+            Assert(vm.Interpret("@pair = fn(a, b) return a + b, a * b end\n@broken = fn() return 1 + \"x\" end\n").IsOk);
+            var result = vm.Call(vm.GetGlobal("pair")!.Value, new[] { Value.AutoVal(2), Value.AutoVal(3) }, out var values);
+            Assert(result.IsOk);
+            Assert(values.Length == 2 && values[0].AsNumeric == 5 && values[1].AsNumeric == 6);
+            var failed = vm.Call(vm.GetGlobal("broken")!.Value, Array.Empty<Value>(), out _);
+            Assert(failed.IsErr && failed.Error!.RuntimeErrorMessage!.Contains("Arithmetic needs numbers"));
+        });
+        Run("compile_errors", () => {
+            using var vm = new Vm();
+            Assert(vm.Compile("let total = 0\nprint(totl)\n") == null);
+            var errors = vm.CompileErrors;
+            Assert(errors.Count == 1);
+            Assert(errors[0].Line == 2 && errors[0].Column == 7 && errors[0].Length == 4);
+            Assert(errors[0].Message == "Undefined variable 'totl'.");
+            Assert(errors[0].Hint == "The closest name is 'total'." && errors[0].RelatedLine == 0);
+            Assert(vm.LastErrorColumn == 7);
+            Assert(vm.Compile("let items = [1, 2\nprint(items)\n") == null);
+            errors = vm.CompileErrors;
+            Assert(errors.Count == 1 && errors[0].RelatedLine == 1 && errors[0].RelatedColumn == 13);
+            Assert(errors[0].RelatedLabel == "the array starts here");
+            vm.Interpret("let x = \"a\" + 1");
+            Assert(vm.LastErrorHint.Contains("tostring"));
+            Assert(vm.Compile("let fine = 1\n") != null && vm.CompileErrors.Count == 0);
+        });
+        Run("host_call_from_native", () => {
+            using var vm = new Vm();
+            vm.RegisterNativeFn("apply", 2, ctx => {
+                var result = ctx.Vm.Call(ctx.ExpectArg(0), new[] { ctx.ExpectArg(1) }, out var values);
+                if (result.IsErr) return ctx.Error("CallbackError", result.Error!.Message);
+                return Value.AutoVal(values[0].AsNumeric * 10);
+            });
+            Assert(vm.Interpret("@ok = apply(fn(v) return v + 1 end, 4)\n" +
+                                "let value, err = apply(fn(v) return v + \"x\" end, 1)\n" +
+                                "@kind = err.kind\n").IsOk);
+            Assert(vm.GetGlobal("ok")!.Value.AsNumeric == 50);
+            Assert(vm.CopyString(vm.GetGlobal("kind")!.Value) == "CallbackError");
+        });
+        Run("host_resume", () => {
+            using var vm = new Vm();
+            Assert(vm.Interpret("@co = coroutine.create(fn() coroutine.yield(1, 2) return 3 end)").IsOk);
+            var co = vm.GetGlobal("co")!.Value;
+            Assert(vm.Resume(co, out var values, out bool finished).IsOk);
+            Assert(!finished && values.Length == 2 && values[1].AsNumeric == 2);
+            Assert(vm.Resume(co, out values, out finished).IsOk);
+            Assert(finished && values.Length == 1 && values[0].AsNumeric == 3);
+            var dead = vm.Resume(co, out _, out _);
+            Assert(dead.IsErr && dead.Error!.RuntimeErrorKind == "StateError");
+        });
+        Run("module_resolver", () => {
+            using var vm = new Vm();
+            vm.Sandboxed = true;
+            string source = "export fn twice(n) return n * 2 end";
+            vm.SetModuleResolver((importer, path) => {
+                if (path == "util") return ("plugin:util", source);
+                if (path == "throws") throw new InvalidOperationException("resolver failure");
+                return null;
+            });
+            const string plugin = "import \"util\" as u\n@result = u.twice(21)\n";
+            Assert(vm.InterpretNamed(plugin, "plugin:main").IsOk);
+            Assert(vm.GetGlobal("result")!.Value.AsNumeric == 42);
+            source = "export fn twice(n) return n * 3 end";
+            Assert(vm.ForgetModule("plugin:util"));
+            Assert(vm.InterpretNamed(plugin, "plugin:main").IsOk);
+            Assert(vm.GetGlobal("result")!.Value.AsNumeric == 63);
+            Assert(vm.ForgetAllModules());
+            Assert(vm.InterpretNamed("import \"throws\"\n", "plugin:main").IsErr);
+            vm.ClearModuleResolver();
+            Assert(vm.InterpretNamed(plugin, "plugin:main").IsErr);
+        });
+        Run("hook_budget_and_ticks", () => {
+            using var vm = new Vm();
+            int calls = 0;
+            vm.SetHook(5000, info => {
+                calls++;
+                if (info.Ticks >= 5000)
+                {
+                    vm.RaiseError("BudgetError", "The tick budget is used up.");
+                    return false;
+                }
+                return true;
+            });
+            var stopped = vm.Interpret("let i = 0\nloop\n    i += 1\nend\n");
+            Assert(stopped.IsErr && stopped.Error!.RuntimeErrorKind == "BudgetError");
+            Assert(calls == 1 && vm.Ticks >= 5000);
+            vm.SetHook(1, _ => throw new InvalidOperationException("hook failure"));
+            var hookFailed = vm.Interpret("for i in 0..10\n    let x = i\nend\n");
+            Assert(hookFailed.IsErr && hookFailed.Error!.RuntimeErrorKind == "HookError");
+            vm.ClearHook();
+            Assert(vm.Interpret("for i in 0..10\n    let x = i\nend\n").IsOk);
+        });
+        Run("bytecode_from_memory_and_peak_memory", () => {
+            using var loader = new Vm();
+            using var writer = new Vm();
+            var fn = Native.vm_compile_named(writer.RawPtr, "@answer = 6 * 7\n", "memory.mg");
+            Assert(fn != IntPtr.Zero);
+            string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"mg_cs_memory_{Environment.ProcessId}.mgc");
+            Assert(writer.SaveBytecode(fn, path));
+            var fromFile = loader.LoadBytecode(path);
+            Assert(fromFile.HasValue);
+            byte[] bytes = System.IO.File.ReadAllBytes(path);
+            System.IO.File.Delete(path);
+            var loaded = loader.LoadBytecodeFromMemory(bytes);
+            Assert(loaded.HasValue && loader.RunFunction(loaded.Value).IsOk);
+            Assert(loader.GetGlobal("answer")!.Value.AsNumeric == 42);
+            Assert(!loader.LoadBytecodeFromMemory(bytes[..^1]).HasValue);
+            Assert(loader.LastErrorMessage.Contains("truncated"));
+            loader.ResetPeakBytesAllocated();
+            long before = loader.PeakBytesAllocated;
+            Assert(loader.Interpret("let rows = []\nfor i in 0..1000\n    push(rows, [i, i, i, i])\nend\n").IsOk);
+            Assert(loader.PeakBytesAllocated > before);
+        });
+
         Console.WriteLine();
         int total = PassCount + FailCount;
         Console.WriteLine($"Results: {total} tests | {PassCount} passed | {FailCount} failed");

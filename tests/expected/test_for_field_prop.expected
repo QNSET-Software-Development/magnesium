@@ -1,7 +1,7 @@
 35
 35
 null
-error[KeyError]: Key not found: missing
+error[KeyError]: The dict has no key 'missing'.
   at tests/test_for_field_prop.mg:23 in missing_sum
-  hint: Check dict.has(dict, key) or provide a default value.
+  hint: Check with dict.has() first, or use dict.get() with a default.
 0

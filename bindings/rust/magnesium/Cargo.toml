@@ -1,6 +1,6 @@
 [package]
 name = "magnesium"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Safe Rust wrapper for the Magnesium language VM"
 # Distributed by `mt install rust` with the sibling `magnesium-sys` crate.

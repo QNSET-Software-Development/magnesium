@@ -1,1 +1,6 @@
-[line 5] Error at '..': A range can only follow 'in' in a for loop, as in 'for i in 0..10'.
+error: A range can only be used in a for loop.
+ --> tests/test_error_range_outside_for.mg:5:13
+  |
+5 | let span = 1..3
+  |             ^^
+  = hint: To make an array of numbers, push them in a loop: 'for i in 0..10 push(list, i) end'.

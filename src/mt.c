@@ -40,7 +40,7 @@
 
 /* mt is released with Magnesium and reports the same version. */
 #define MT_VERSION MG_VERSION_STRING
-#define REPO_URL "https://github.com/EmeraldStudiosG/magnesium-showcase.git"
+#define REPO_URL "https://github.com/QNSET-Software-Development/magnesium.git"
 #define DEFAULT_BRANCH "main"
 
 static char *g_prefix = NULL;
@@ -652,7 +652,7 @@ static void do_install_core(void) {
     const char *path_env = getenv("PATH");
     if (!path_env || !strstr(path_env, bin_dir)) {
 #ifdef _WIN32
-        info("add %s to your PATH", bin_dir);
+        info("add %s to PATH", bin_dir);
 #else
         info("add to PATH: export PATH=\"%s:$PATH\"", bin_dir);
 #endif
@@ -748,7 +748,7 @@ static void do_install_binding(const char *binding) {
         info("");
         info("to use in a C# project:");
         info("  dotnet add reference %s/share/magnesium/bindings/csharp/Magnesium/Magnesium.csproj", pfx);
-        info("ensure %s/lib/ is on your platform's shared-library search path", pfx);
+        info("add %s/lib/ to the shared-library search path", pfx);
     }
 
     free(pfx);

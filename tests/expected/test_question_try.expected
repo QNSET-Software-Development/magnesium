@@ -1,21 +1,22 @@
 Ada
 null
 null
-error[KeyError]: Key not found: age
+error[KeyError]: The dict has no key 'age'.
   at tests/test_question_try.mg:8 in pick_age
-  hint: Check dict.has(dict, key) or provide a default value.
+  hint: Check with dict.has() first, or use dict.get() with a default.
 null
-error[TypeError]: Dictionary key must be a string
+error[KeyError]: The dict has no key 1.
   at tests/test_question_try.mg:12 in pick_bad_key
+  hint: Check with dict.has() first, or use dict.get() with a default.
 20
 null
 null
-error[IndexError]: Index out of range: 9
+error[IndexError]: Index 9 is out of range for an array of 3 items.
   at tests/test_question_try.mg:20 in tenth
-  hint: Check the array length before reading this index.
+  hint: Indexes go from 0 to 2.
 g
 null
 null
-error[IndexError]: Index out of range: 9
+error[IndexError]: Index 9 is out of range for a string of 2 characters.
   at tests/test_question_try.mg:24 in char_at
-  hint: Check the string length before reading this index.
+  hint: Indexes go from 0 to 1.

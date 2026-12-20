@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="https://github.com/EmeraldStudiosG/magnesium-showcase.git"
+REPO_URL="https://github.com/QNSET-Software-Development/magnesium.git"
 BRANCH="${MAGNESIUM_BRANCH:-main}"
 PREFIX="${MAGNESIUM_PREFIX:-$HOME/.magnesium}"
 
@@ -76,7 +76,7 @@ echo ""
 
 BIN_DIR="$PREFIX/bin"
 if ! echo "$PATH" | grep -q "$BIN_DIR"; then
-    echo "NOTE: $BIN_DIR is not in your PATH. Add it with:"
+    echo "NOTE: $BIN_DIR is not on PATH. Add it with:"
     echo "  echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.bashrc && source ~/.bashrc"
 fi
 

@@ -1,3 +1,6 @@
 &< Red = 0, Green = 1, Blue = 2 >
-dict.set cannot change an enum: enums are read-only.
-[line 7] in tests/test_error_enum_runtime_write.mg()
+error[RuntimeError]: dict.set() cannot change an enum.
+ --> tests/test_error_enum_runtime_write.mg:7:6
+  |
+7 | dict.set(Color, "Red", 7)
+  |      ^^^

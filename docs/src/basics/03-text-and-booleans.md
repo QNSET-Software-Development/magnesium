@@ -114,7 +114,7 @@ print(enemy)  // null
 
 ```magnesium
 let player = &< name = "Ada" >
-print(player<"level">)     // null
+print(player["level"])     // null
 ```
 
 Later, the error-handling chapter shows how to use `?` when a missing lookup should become an error.

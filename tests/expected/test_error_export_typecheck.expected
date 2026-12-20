@@ -1,2 +1,12 @@
-[line 4] Error: Type error: Expected number for return, got string.
-[line 1] Error at '"tests/modules/typed_export_bad.mg"': Type errors in module.
+error: This function returns a number, but this value is a string.
+ --> tests/modules/typed_export_bad.mg:4:12
+  |
+4 |     return "not a number"
+  |            ^^^^^^^^^^^^^^ this is a string
+
+error: Cannot import "tests/modules/typed_export_bad.mg": it has 1 error.
+ --> tests/test_error_export_typecheck.mg:1:8
+  |
+1 | import "tests/modules/typed_export_bad.mg" as typed_export_bad
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = note: tests/modules/typed_export_bad.mg:4:12: This function returns a number, but this value is a string.

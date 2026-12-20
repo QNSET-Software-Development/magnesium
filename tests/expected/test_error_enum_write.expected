@@ -1,7 +1,48 @@
-[line 5] Error at 'Red': Enum 'Color' is read-only: its members cannot be assigned.
-[line 6] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
-[line 7] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
-[line 8] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
-[line 9] Error at 'Red': Enum 'Color' is read-only: its members cannot be assigned.
-[line 10] Error at 'Color': Enum 'Color' is read-only: its members cannot be assigned.
-[line 13] Error at 'Blue': Enum 'Color' is read-only: its members cannot be assigned.
+error: The members of enum 'Color' cannot change.
+ --> tests/test_error_enum_write.mg:5:7
+  |
+5 | Color.Red = 7
+  |       ^^^
+  = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.
+
+error: The members of enum 'Color' cannot change.
+ --> tests/test_error_enum_write.mg:6:1
+  |
+6 | Color["Green"] = 8
+  | ^^^^^
+  = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.
+
+error: The members of enum 'Color' cannot change.
+ --> tests/test_error_enum_write.mg:7:1
+  |
+7 | Color<"Blue"> = 9
+  | ^^^^^
+  = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.
+
+error: The members of enum 'Color' cannot change.
+ --> tests/test_error_enum_write.mg:8:1
+  |
+8 | Color[name] = 10
+  | ^^^^^
+  = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.
+
+error: The members of enum 'Color' cannot change.
+ --> tests/test_error_enum_write.mg:9:7
+  |
+9 | Color.Red += 1
+  |       ^^^
+  = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.
+
+error: The members of enum 'Color' cannot change.
+  --> tests/test_error_enum_write.mg:10:1
+   |
+10 | Color<"Green"> -= 1
+   | ^^^^^
+   = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.
+
+error: The members of enum 'Color' cannot change.
+  --> tests/test_error_enum_write.mg:13:11
+   |
+13 |     Color.Blue = 0
+   |           ^^^^
+   = hint: For values that change, use a dict, as in 'let colors = &< Red = 0 >'.

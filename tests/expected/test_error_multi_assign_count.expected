@@ -1,0 +1,6 @@
+error: This gives 3 values to 2 variables.
+ --> tests/test_error_multi_assign_count.mg:4:8
+  |
+4 | a, b = 1, 2, 3
+  |        ^^^^^^^ 3 values
+  = hint: Remove the extra value, or add a variable for it.

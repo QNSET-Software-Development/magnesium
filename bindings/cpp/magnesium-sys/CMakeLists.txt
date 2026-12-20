@@ -32,7 +32,8 @@ target_include_directories(magnesium-sys PUBLIC
 )
 target_compile_features(magnesium-sys PRIVATE c_std_11)
 if(MSVC)
-    target_compile_options(magnesium-sys PRIVATE /W4 /O2)
+    # Only clang-cl gets here: cl.exe is rejected above.
+    target_compile_options(magnesium-sys PRIVATE /W4 /O2 /clang:-ffp-contract=off)
 else()
     target_compile_options(magnesium-sys PRIVATE -Wall -Wextra -O3 -ffp-contract=off)
 endif()

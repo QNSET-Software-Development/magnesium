@@ -2,7 +2,7 @@
     "name": "magnesium-vscode",
     "displayName": "Magnesium Language Server",
     "description": "Language server with syntax highlighting, diagnostics, completion, hover, and more for the Magnesium programming language.",
-    "version": "3.7.0",
+    "version": "3.8.0",
     "publisher": "temporary",
     "license": "MIT",
     "engines": {
@@ -14,6 +14,12 @@
     "activationEvents": [
         "onLanguage:magnesium"
     ],
+    "capabilities": {
+        "untrustedWorkspaces": {
+            "supported": false,
+            "description": "The language server runs the magnesium executable on the workspace's files."
+        }
+    },
     "main": "./out/extension.js",
     "scripts": {
         "compile": "tsc -p ./",
@@ -55,16 +61,17 @@
                     "magnesium.executablePath": {
                         "type": "string",
                         "default": "magnesium",
-                        "description": "Path to the magnesium executable"
-                    },
-                    "magnesium.autoSwitchTheme": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Switch to the Magnesium Dark theme while a Magnesium file is open in the active editor, and back to your previous theme afterwards."
+                        "scope": "machine",
+                        "description": "Path to the magnesium executable, or a command name found on PATH. It can be set only in user settings, so a workspace cannot choose the program the extension runs."
                     }
                 }
             }
         ],
+        "configurationDefaults": {
+            "[magnesium]": {
+                "editor.semanticHighlighting.enabled": true
+            }
+        },
         "commands": [
             {
                 "command": "magnesium.restartServer",

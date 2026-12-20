@@ -272,14 +272,52 @@ fn test_runtime_errors_preserve_message_for_rust() {
             assert_eq!(err.kind(), "RuntimeError");
             assert!(err
                 .message()
-                .contains("Arithmetic expected numbers, got string."));
+                .contains("Arithmetic needs numbers, but got a string (\"a\")."));
             assert!(vm
                 .last_error_message()
-                .contains("Arithmetic expected numbers, got string."));
+                .contains("Arithmetic needs numbers, but got a string (\"a\")."));
             assert!(vm.last_error_line() > 0);
+            assert_eq!(vm.last_error_column(), 13);
+            assert!(vm.last_error_hint().contains("tostring"));
+            assert!(err.hint().contains("tostring"));
         }
         _ => panic!("expected runtime error"),
     }
+}
+
+#[test]
+fn test_compile_errors_have_places_and_hints() {
+    let mut vm = Vm::new();
+    assert!(vm
+        .compile_named("let total = 0\nprint(totl)\n", "places.mg")
+        .is_none());
+    let errors = vm.compile_errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].file, "places.mg");
+    assert_eq!(
+        (errors[0].line, errors[0].column, errors[0].length),
+        (2, 7, 4)
+    );
+    assert_eq!(errors[0].message, "Undefined variable 'totl'.");
+    assert_eq!(errors[0].hint, "The closest name is 'total'.");
+    assert_eq!(errors[0].related, None);
+    assert_eq!(vm.last_error_message(), "Undefined variable 'totl'.");
+
+    assert!(vm
+        .compile_named("let items = [1, 2\nprint(items)\n", "places.mg")
+        .is_none());
+    let errors = vm.compile_errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].message, "Expected ']' to close the array.");
+    let related = errors[0]
+        .related
+        .as_ref()
+        .expect("the array's opening bracket");
+    assert_eq!((related.line, related.column), (1, 13));
+    assert_eq!(related.label, "the array starts here");
+
+    assert!(vm.compile_named("let fine = 1\n", "fine.mg").is_some());
+    assert!(vm.compile_errors().is_empty());
 }
 
 struct Counter {
@@ -323,7 +361,13 @@ fn test_native_handle_method_and_finalizer() {
     {
         let mut vm = Vm::new();
         let handle = vm
-            .try_new_native_handle("Counter", Counter { value: 41, finalized: &FINALIZED })
+            .try_new_native_handle(
+                "Counter",
+                Counter {
+                    value: 41,
+                    finalized: &FINALIZED,
+                },
+            )
             .expect("native handle");
         assert!(handle.is_native_handle());
 
@@ -348,7 +392,13 @@ fn test_native_handle_closure_method() {
         let mut vm = Vm::new();
 
         let handle = vm
-            .try_new_native_handle("Counter", Counter { value: 0, finalized: &FINALIZED })
+            .try_new_native_handle(
+                "Counter",
+                Counter {
+                    value: 0,
+                    finalized: &FINALIZED,
+                },
+            )
             .expect("native handle");
 
         unsafe {
@@ -386,7 +436,13 @@ fn test_native_handle_closure_method() {
 fn test_native_handle_data_ref_mut() {
     let mut vm = Vm::new();
     let handle = vm
-        .try_new_native_handle("Counter", Counter { value: 10, finalized: &UNCHECKED_FINALIZER })
+        .try_new_native_handle(
+            "Counter",
+            Counter {
+                value: 10,
+                finalized: &UNCHECKED_FINALIZER,
+            },
+        )
         .expect("native handle");
     vm.set_global("ctr", handle);
 
@@ -461,15 +517,22 @@ fn test_native_returns_a_recoverable_error() {
     );
     assert!(result.is_ok());
     let text = |vm: &mut Vm, name: &str| {
-        vm.get_global(name).and_then(|v| v.try_as_string().map(str::to_owned))
+        vm.get_global(name)
+            .and_then(|v| v.try_as_string().map(str::to_owned))
     };
     assert_eq!(text(&mut vm, "kind").as_deref(), Some("NotFound"));
     assert_eq!(text(&mut vm, "message").as_deref(), Some("no such user"));
     assert_eq!(text(&mut vm, "hint").as_deref(), Some("Check the name."));
-    assert_eq!(vm.get_global("found_is_null").and_then(|v| v.try_as_bool()), Some(true));
+    assert_eq!(
+        vm.get_global("found_is_null").and_then(|v| v.try_as_bool()),
+        Some(true)
+    );
     assert_eq!(text(&mut vm, "passed_kind").as_deref(), Some("NotFound"));
     assert_eq!(text(&mut vm, "caught").as_deref(), Some("NotFound"));
-    assert_eq!(vm.get_global("ok").and_then(|v| v.try_as_numeric()), Some(1.0));
+    assert_eq!(
+        vm.get_global("ok").and_then(|v| v.try_as_numeric()),
+        Some(1.0)
+    );
 }
 
 #[test]
@@ -618,7 +681,13 @@ fn test_native_method_capture_does_not_retain_its_own_vm() {
         let mut vm = Vm::new();
         let captured = vm.new_array_value().expect("captured array");
         let handle = vm
-            .try_new_native_handle("Counter", Counter { value: 0, finalized: &UNCHECKED_FINALIZER })
+            .try_new_native_handle(
+                "Counter",
+                Counter {
+                    value: 0,
+                    finalized: &UNCHECKED_FINALIZER,
+                },
+            )
             .expect("native handle");
         let signal = DropSignal(Arc::clone(&closure_dropped));
 
@@ -734,6 +803,29 @@ fn test_vm_aware_collection_wrappers() {
         dict.get(&key).and_then(|value| value.try_as_int()),
         Some(30)
     );
+
+    // Keys of any value: 1.0 and 1 are one key; null is not a key.
+    let one = Value::number_val(1.0);
+    assert!(magnesium::MgDict::set_value(
+        &mut vm,
+        &mut dict,
+        &one,
+        &Value::int_val(40)
+    ));
+    assert_eq!(
+        dict.get_value(&Value::int_val(1))
+            .and_then(|value| value.try_as_int()),
+        Some(40)
+    );
+    assert!(!magnesium::MgDict::is_valid_key(&Value::null()));
+    assert!(!magnesium::MgDict::set_value(
+        &mut vm,
+        &mut dict,
+        &Value::null(),
+        &Value::int_val(1)
+    ));
+    assert!(dict.delete_value(&Value::int_val(1)));
+    assert!(dict.get_value(&one).is_none());
 }
 
 #[test]
@@ -760,7 +852,10 @@ fn test_module_paths_are_searched() {
     );
     assert!(vm.add_module_path(modules.to_str().expect("utf-8 path")));
     assert!(vm.interpret_named(source, "<rust-module-paths>").is_ok());
-    assert_eq!(vm.get_global("squared").map(|value| value.as_number()), Some(16.0));
+    assert_eq!(
+        vm.get_global("squared").map(|value| value.as_number()),
+        Some(16.0)
+    );
 
     vm.clear_module_paths();
     assert!(vm.compile_named(source, "<rust-module-paths>").is_none());
@@ -775,12 +870,18 @@ fn test_sandbox_refuses_file_access() {
     vm.set_sandbox(true);
     assert!(vm.is_sandboxed());
     assert!(vm.interpret_named(source, "<rust-sandbox>").is_ok());
-    assert_eq!(vm.get_global("refused").map(|value| value.as_bool()), Some(true));
+    assert_eq!(
+        vm.get_global("refused").map(|value| value.as_bool()),
+        Some(true)
+    );
 
     vm.set_sandbox(false);
     assert!(!vm.is_sandboxed());
     assert!(vm.interpret_named(source, "<rust-sandbox>").is_ok());
-    assert_eq!(vm.get_global("refused").map(|value| value.as_bool()), Some(false));
+    assert_eq!(
+        vm.get_global("refused").map(|value| value.as_bool()),
+        Some(false)
+    );
 }
 
 #[test]
@@ -801,7 +902,10 @@ fn test_memory_limit_stops_a_growing_script() {
                  for i in 0..200000\n    total = total + len(tostring(i) + \"xy\")\nend\n\
                  let @churned = total\n";
     assert!(vm.interpret(churn).is_ok());
-    assert_eq!(vm.get_global("churned").map(|value| value.as_number()), Some(1488890.0));
+    assert_eq!(
+        vm.get_global("churned").map(|value| value.as_number()),
+        Some(1488890.0)
+    );
     vm.clear_memory_limit();
     assert!(vm.interpret("let x = 1").is_ok());
 }

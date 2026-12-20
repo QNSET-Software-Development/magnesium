@@ -14,15 +14,9 @@
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
-#define dup _dup
-#define dup2 _dup2
-#define close _close
-#define fileno _fileno
-#define STDERR_FILENO 2
-#else
-#include <unistd.h>
 #endif
 #include "magnesium.h"
+#include "lsp.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MG_LSP_UNUSED __attribute__((unused))
@@ -61,7 +55,14 @@ static OpenDoc *add_or_find_doc(const char *uri) {
     return d;
 }
 
+static MgLspSink lsp_sink;
+static void *lsp_sink_userdata;
+
 static void write_response(const char *json) {
+    if (lsp_sink) {
+        lsp_sink(json, lsp_sink_userdata);
+        return;
+    }
     fprintf(stdout, "Content-Length: %zu\r\n\r\n%s", strlen(json), json);
     fflush(stdout);
 }
@@ -178,14 +179,14 @@ static bool json_buffer_append_string(JsonBuffer *buffer, const char *text) {
     return json_buffer_append_bytes(buffer, "\"", 1);
 }
 
-static void write_buffer_response(JsonBuffer *buffer, int id) {
+static void write_buffer_response(JsonBuffer *buffer, const char *id) {
     if (buffer && !buffer->failed && buffer->data) {
         write_response(buffer->data);
         return;
     }
     char error_response[256];
     snprintf(error_response, sizeof(error_response),
-             "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32603,"
+             "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32603,"
              "\"message\":\"Out of memory while building response\"}}", id);
     write_response(error_response);
 }
@@ -495,8 +496,6 @@ static void json_escape(const char *src, char *dst, size_t dst_size) {
     *dst = '\0';
 }
 
-static char compiler_err_buf[MAX_CAPTURE];
-
 static void append_lsp_diagnostic(char *json, size_t json_size, int *offset, bool *first,
                                   int line, int start_char, int end_char, int severity,
                                   const char *message) {
@@ -547,7 +546,7 @@ static bool starts_with_ident_call(const char *expr, const char *name) {
 
 static bool is_builtin_name(const char *name) {
     static const char *builtins[] = {
-        "array", "assert", "coroutine", "dict", "error", "fs", "input", "len",
+        "array", "assert", "bit", "coroutine", "dict", "error", "fs", "input", "len",
         "math", "os", "path", "print", "process", "spawn", "string", "task",
         "tonumber", "tostring", "type", "vm", "io", "__ffi_bind"
     };
@@ -733,9 +732,9 @@ static void MG_LSP_UNUSED append_semantic_diagnostics(OpenDoc *doc, char *json,
                 known[i].type != LSP_TYPE_UNKNOWN &&
                 find_identifier_call(line, known[i].name, &start, &end)) {
                 char message[256];
-                snprintf(message, sizeof(message),
-                         "Cannot call '%s' because it is known to hold a %s.",
-                         known[i].name, lsp_type_name(known[i].type));
+                const char *type = lsp_type_name(known[i].type);
+                snprintf(message, sizeof(message), "Cannot call '%s': it holds %s %s.",
+                         known[i].name, strchr("aeiou", type[0]) ? "an" : "a", type);
                 append_lsp_diagnostic(json, json_size, offset, first, line_no,
                                       start, end, 1, message);
             }
@@ -745,9 +744,10 @@ static void MG_LSP_UNUSED append_semantic_diagnostics(OpenDoc *doc, char *json,
                  known[i].type == LSP_TYPE_DICT) &&
                 find_numeric_comparison(line, known[i].name, &start, &end)) {
                 char message[256];
+                const char *type = lsp_type_name(known[i].type);
                 snprintf(message, sizeof(message),
-                         "Numeric comparison uses '%s', which is known to hold a %s.",
-                         known[i].name, lsp_type_name(known[i].type));
+                         "'%s' holds %s %s, but this comparison needs numbers.", known[i].name,
+                         strchr("aeiou", type[0]) ? "an" : "a", type);
                 append_lsp_diagnostic(json, json_size, offset, first, line_no,
                                       start, end, 1, message);
             }
@@ -757,8 +757,7 @@ static void MG_LSP_UNUSED append_semantic_diagnostics(OpenDoc *doc, char *json,
             if (is_builtin_name(decl_name)) {
                 char message[256];
                 snprintf(message, sizeof(message),
-                         "Local '%s' shadows a builtin; later '%s(...)' calls this local value.",
-                         decl_name, decl_name);
+                         "'%s' hides the built-in function %s().", decl_name, decl_name);
                 append_lsp_diagnostic(json, json_size, offset, first, line_no,
                                       decl_start, decl_start + (int)strlen(decl_name),
                                       2, message);
@@ -788,8 +787,10 @@ static const LspItem keyword_items[] = {
     {"elseif", 14, "keyword", "Adds a conditional branch after an `if` or `elseif` block."},
     {"else", 14, "keyword", "Adds a fallback branch after an `if` or `elseif` block."},
     {"then", 14, "keyword", "Separates the condition from the body in `if`/`elseif` blocks."},
-    {"end", 14, "keyword", "Closes the current block (`if`, `fn`, `for`, `loop`, `struct`, `try`)."},
+    {"end", 14, "keyword", "Closes the current block (`if`, `fn`, `for`, `while`, `loop`, `struct`, `try`)."},
     {"loop", 14, "keyword", "Starts an unconditional loop. Use `break` to exit.\n\n```mg\nloop\n  if done then break end\nend\n```"},
+    {"while", 14, "keyword", "Repeats its body while the condition is true, checking it before each pass. The body starts after the condition, without `then`.\n\n```mg\nlet n = 0\nwhile n < 3\n  print(n)\n  n += 1\nend\n```"},
+    {"step", 14, "keyword", "Sets how far a range loop moves each pass. It can be negative or a fraction; 0 is a runtime error. `step` is a keyword only right after a range in a `for` line.\n\n```mg\nfor i in 0..10 step 2\n  print(i)\nend\nfor x in 1..=0 step -0.25\n  print(x)\nend\n```"},
     {"for", 14, "keyword", "Loops over a range, an array or a dict. Over an array, two variables get the index and the item; over a dict, the key and the value.\n\n```mg\nfor i in 0..10\n  print(i)\nend\n\nfor i, item in items\n  print(i, item)\nend\n```"},
     {"in", 14, "keyword", "Separates the loop variables from the range or collection in a `for` loop. A range such as `0..10` can only appear here."},
     {"break", 14, "keyword", "Exits the nearest enclosing loop immediately."},
@@ -826,6 +827,7 @@ static const LspItem builtin_items[] = {
     {"Err", 3, "fn Err(kind, message, hint?)", "Creates an error value with a kind, a message and an optional hint. Return it as `null, Err(...)` for a recoverable failure; `?` passes it on."},
     {"Error", 3, "fn Error(kind, message, hint?)", "Another name for `Err`."},
     {"math", 9, "module", "Mathematical functions: abs, floor, ceil, sqrt, sin, cos, tan, asin, acos, atan, atan2, pow, min, max, random, randomseed, round, clamp; constants pi and huge."},
+    {"bit", 9, "module", "Bitwise operations on the unsigned 32-bit pattern of whole numbers: band, bor, bxor, bnot, lshift, rshift, arshift."},
     {"string", 9, "module", "String manipulation functions: len, lower, upper, sub, find, trim, byte, char, split, contains, starts_with, ends_with, repeat, reverse, replace, at."},
     {"array", 9, "module", "Array functions: new, len, push, pop, insert, remove, get, at, clear, contains, index_of, first, last, extend, slice."},
     {"dict", 9, "module", "Dictionary functions: new, has, get, set, delete, keys, values, require, len, clear, clone, merge."},
@@ -866,12 +868,22 @@ static const LspItem math_items[] = {
     {"pow", 3, "math.pow(base, exponent)", "Returns `base` raised to `exponent`."},
     {"min", 3, "math.min(...)", "Returns the smallest of one or more numbers."},
     {"max", 3, "math.max(...)", "Returns the largest of one or more numbers."},
-    {"random", 3, "math.random(low?, high?)", "With no arguments, returns a fraction in [0, 1). With `n`, a whole number in [1, n]. With `low, high`, a whole number in [low, high]; an empty range is a runtime error."},
-    {"randomseed", 3, "math.randomseed(seed)", "Seeds the pseudo-random number generator."},
+    {"random", 3, "math.random(low?, high?)", "With no arguments, returns a fraction in [0, 1). With `n`, a whole number in [1, n]. With `low, high`, a whole number in [low, high]; an empty range is a runtime error. Uses xoshiro256** with per-VM state; an unseeded VM starts as if seeded with 0."},
+    {"randomseed", 3, "math.randomseed(seed)", "Seeds this VM's random number generator. The same seed gives the same sequence on every platform."},
     {"round", 3, "math.round(x)", "Returns `x` rounded to the nearest whole number; halves round away from zero."},
     {"clamp", 3, "math.clamp(x, min, max)", "Returns `x` clamped to the range [min, max]. `max < min` is a runtime error."},
     {"pi", 21, "math.pi", "The constant 3.141592653589793."},
     {"huge", 21, "math.huge", "Positive infinity, larger than every other number. `print(math.huge)` shows `inf`."}
+};
+
+static const LspItem bit_items[] = {
+    {"band", 3, "bit.band(a, b, ...)", "Bitwise and of one or more whole numbers, on their lowest 32 bits.\n\n```mg\nprint(bit.band(0xFF, 0x0F))  // 15\n```"},
+    {"bor", 3, "bit.bor(a, b, ...)", "Bitwise or of one or more whole numbers, on their lowest 32 bits.\n\n```mg\nlet flags = bit.bor(READ, WRITE)\n```"},
+    {"bxor", 3, "bit.bxor(a, b, ...)", "Bitwise exclusive or of one or more whole numbers, on their lowest 32 bits."},
+    {"bnot", 3, "bit.bnot(x)", "Every bit of the 32-bit pattern of `x` flipped: `bit.bnot(0)` is 4294967295."},
+    {"lshift", 3, "bit.lshift(x, n)", "`x` shifted left by `n` bits. Bits past bit 31 are lost; a negative `n` shifts right."},
+    {"rshift", 3, "bit.rshift(x, n)", "`x` shifted right by `n` bits, with zeros coming in at the top; a negative `n` shifts left."},
+    {"arshift", 3, "bit.arshift(x, n)", "`x` shifted right by `n` bits, copying its top bit in, as for a signed 32-bit number."}
 };
 
 static const LspItem string_items[] = {
@@ -987,6 +999,9 @@ static const LspItem io_items[] = {
 static bool module_items(const char *module, const LspItem **items, int *count) {
     if (strcmp(module, "math") == 0) {
         *items = math_items; *count = (int)(sizeof(math_items) / sizeof(math_items[0])); return true;
+    }
+    if (strcmp(module, "bit") == 0) {
+        *items = bit_items; *count = (int)(sizeof(bit_items) / sizeof(bit_items[0])); return true;
     }
     if (strcmp(module, "string") == 0) {
         *items = string_items; *count = (int)(sizeof(string_items) / sizeof(string_items[0])); return true;
@@ -1320,7 +1335,7 @@ static bool find_doc_symbol_detail(OpenDoc *doc, const char *needle,
     return false;
 }
 
-static void handle_completion(const char *json, int id) {
+static void handle_completion(const char *json, const char *id) {
     OpenDoc *doc = request_doc(json);
     JsonBuffer response;
     json_buffer_init(&response, MAX_CAPTURE);
@@ -1330,7 +1345,7 @@ static void handle_completion(const char *json, int id) {
     char module[64];
 
     json_buffer_appendf(&response,
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"isIncomplete\":false,\"items\":[", id);
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isIncomplete\":false,\"items\":[", id);
 
     if (doc && module_context_at(doc, line, character, module, sizeof(module))) {
         const LspItem *items = NULL;
@@ -1358,7 +1373,7 @@ static void handle_completion(const char *json, int id) {
     json_buffer_free(&response);
 }
 
-static void handle_hover(const char *json, int id) {
+static void handle_hover(const char *json, const char *id) {
     OpenDoc *doc = request_doc(json);
     int line = extract_int(json, "line");
     int character = extract_int(json, "character");
@@ -1369,7 +1384,7 @@ static void handle_hover(const char *json, int id) {
     json_buffer_init(&response, 4096);
 
     if (!doc || !word_at_position(doc, line, character, word, sizeof(word), &start, &end)) {
-        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", id);
         write_buffer_response(&response, id);
         json_buffer_free(&response);
         return;
@@ -1389,7 +1404,7 @@ static void handle_hover(const char *json, int id) {
         if (find_doc_symbol_detail(doc, word, detail_line, sizeof(detail_line),
                                    &def_line, &def_start, &def_end)) {
             json_buffer_appendf(&response,
-                "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"contents\":{\"kind\":\"markdown\","
+                "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":{\"kind\":\"markdown\","
                 "\"value\":", id);
             JsonBuffer hover_text;
             json_buffer_init(&hover_text, strlen(detail_line) + 64);
@@ -1410,7 +1425,7 @@ static void handle_hover(const char *json, int id) {
             (void)def_end;
             return;
         }
-        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", id);
         write_buffer_response(&response, id);
         json_buffer_free(&response);
         return;
@@ -1423,7 +1438,7 @@ static void handle_hover(const char *json, int id) {
     json_buffer_append(&hover_text, "`\n\n");
     json_buffer_append(&hover_text, item->doc ? item->doc : "");
     json_buffer_appendf(&response,
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"contents\":{\"kind\":\"markdown\","
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":{\"kind\":\"markdown\","
         "\"value\":", id);
     if (!hover_text.failed) json_buffer_append_string(&response, hover_text.data);
     else response.failed = true;
@@ -1436,12 +1451,12 @@ static void handle_hover(const char *json, int id) {
     json_buffer_free(&response);
 }
 
-static void handle_document_symbols(const char *json, int id) {
+static void handle_document_symbols(const char *json, const char *id) {
     OpenDoc *doc = request_doc(json);
     JsonBuffer response;
     json_buffer_init(&response, MAX_CAPTURE);
     bool first = true;
-    json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[", id);
+    json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[", id);
 
     if (doc && doc->text) {
         const char *line_start = doc->text;
@@ -1519,7 +1534,7 @@ static bool find_definition(OpenDoc *doc, const char *needle, int *line_out,
     return false;
 }
 
-static void handle_definition(const char *json, int id) {
+static void handle_definition(const char *json, const char *id) {
     OpenDoc *doc = request_doc(json);
     int line = extract_int(json, "line");
     int character = extract_int(json, "character");
@@ -1533,7 +1548,7 @@ static void handle_definition(const char *json, int id) {
     if (!doc || !uri ||
         !word_at_position(doc, line, character, word, sizeof(word), &start, &end) ||
         !find_definition(doc, word, &def_line, &def_start, &def_end)) {
-        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", id);
         write_buffer_response(&response, id);
         json_buffer_free(&response);
         free(uri);
@@ -1541,7 +1556,7 @@ static void handle_definition(const char *json, int id) {
     }
 
     json_buffer_appendf(&response,
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"uri\":", id);
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"uri\":", id);
     json_buffer_append_string(&response, uri);
     json_buffer_appendf(&response,
         ",\"range\":{\"start\":{\"line\":%d,"
@@ -1562,6 +1577,13 @@ static const char *signature_for_name(const char *name) {
     if (strcmp(name, "input") == 0) return "input(prompt?)";
     if (strcmp(name, "math.pow") == 0) return "math.pow(base, exponent)";
     if (strcmp(name, "math.clamp") == 0) return "math.clamp(value, min, max)";
+    if (strcmp(name, "bit.band") == 0) return "bit.band(a, b, ...)";
+    if (strcmp(name, "bit.bor") == 0) return "bit.bor(a, b, ...)";
+    if (strcmp(name, "bit.bxor") == 0) return "bit.bxor(a, b, ...)";
+    if (strcmp(name, "bit.bnot") == 0) return "bit.bnot(x)";
+    if (strcmp(name, "bit.lshift") == 0) return "bit.lshift(x, n)";
+    if (strcmp(name, "bit.rshift") == 0) return "bit.rshift(x, n)";
+    if (strcmp(name, "bit.arshift") == 0) return "bit.arshift(x, n)";
     if (strcmp(name, "array.push") == 0) return "array.push(array, value)";
     if (strcmp(name, "array.get") == 0) return "array.get(array, index)";
     if (strcmp(name, "dict.get") == 0) return "dict.get(dict, key, default?)";
@@ -1633,7 +1655,7 @@ static bool find_doc_signature(OpenDoc *doc, const char *needle, char *out, size
     return false;
 }
 
-static void handle_signature_help(const char *json, int id) {
+static void handle_signature_help(const char *json, const char *id) {
     OpenDoc *doc = request_doc(json);
     int line = extract_int(json, "line");
     int character = extract_int(json, "character");
@@ -1652,7 +1674,7 @@ static void handle_signature_help(const char *json, int id) {
     }
     if (!sig) {
         json_buffer_appendf(&response,
-            "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"signatures\":[],\"activeSignature\":0,\"activeParameter\":0}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"signatures\":[],\"activeSignature\":0,\"activeParameter\":0}}",
             id);
         write_buffer_response(&response, id);
         json_buffer_free(&response);
@@ -1660,7 +1682,7 @@ static void handle_signature_help(const char *json, int id) {
     }
 
     json_buffer_appendf(&response,
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"signatures\":[{\"label\":", id);
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"signatures\":[{\"label\":", id);
     json_buffer_append_string(&response, sig);
     json_buffer_append(&response, "}],"
         "\"activeSignature\":0,\"activeParameter\":0}}");
@@ -1668,7 +1690,7 @@ static void handle_signature_help(const char *json, int id) {
     json_buffer_free(&response);
 }
 
-static void handle_rename(const char *json, int id) {
+static void handle_rename(const char *json, const char *id) {
     OpenDoc *doc = request_doc(json);
     int line = extract_int(json, "line");
     int character = extract_int(json, "character");
@@ -1681,7 +1703,7 @@ static void handle_rename(const char *json, int id) {
     int start = 0, end = 0;
 
     if (!doc || !uri || !new_name || !word_at_position(doc, line, character, old_name, sizeof(old_name), &start, &end)) {
-        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", id);
         write_buffer_response(&response, id);
         json_buffer_free(&response);
         free(new_name);
@@ -1690,7 +1712,7 @@ static void handle_rename(const char *json, int id) {
     }
 
     json_buffer_appendf(&response,
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"changes\":{", id);
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"changes\":{", id);
     json_buffer_append_string(&response, uri);
     json_buffer_append(&response, ":[");
 
@@ -1737,88 +1759,310 @@ static void handle_rename(const char *json, int id) {
     free(uri);
 }
 
-static bool line_opens_block(const char *trimmed) {
-    if (strncmp(trimmed, "fn ", 3) == 0) return true;
-    if (strncmp(trimmed, "export fn ", 10) == 0) return true;
-    if (strncmp(trimmed, "struct ", 7) == 0) return true;
-    if (strncmp(trimmed, "enum ", 5) == 0) return true;
-    if (strncmp(trimmed, "loop", 4) == 0 && !is_ident_char(trimmed[4])) return true;
-    if (strncmp(trimmed, "for ", 4) == 0) return true;
-    if (strncmp(trimmed, "if ", 3) == 0) return true;
-    if (strncmp(trimmed, "try", 3) == 0 && !is_ident_char(trimmed[3])) return true;
-    if (strncmp(trimmed, "else", 4) == 0 && !is_ident_char(trimmed[4])) return true;
-    if (strncmp(trimmed, "elseif ", 7) == 0) return true;
-    if (strncmp(trimmed, "catch", 5) == 0 && !is_ident_char(trimmed[5])) return true;
-    return false;
+/* Formatting
+ *
+ * The formatter indents each line by the blocks open at its start. It scans
+ * strings and comments the way the lexer does, so keywords inside them do
+ * not count, and a line that starts inside a multi-line string or block
+ * comment is kept as written, since its leading spaces can be part of a
+ * string.
+ *
+ * Blocks are fn, if, for, while, loop, struct and try, each closed by end, and the
+ * brackets ( [ {. else, elseif and catch close one block and open the next.
+ * The blocks opened on one line add one indent level together, so the body
+ * of `call(fn(x)` is indented once and `end)` closes both. A fn in a type
+ * (after ':', on a type or extern line, or inside a function type's
+ * parameters) has no body and opens nothing.
+ *
+ * A dict or shape written over several lines opens with `&<` at the end of
+ * a line and closes with a line that starts with `>`. Elsewhere `>` can be a
+ * comparison, so a `&< ... >` on one line opens nothing. */
+
+typedef enum {
+    FMT_CODE,
+    FMT_STRING,        /* "..." */
+    FMT_INTERP,        /* _"..." */
+    FMT_BLOCK_COMMENT  /* //[[ ... ]] */
+} FmtMode;
+
+typedef struct {
+    int line;              /* the line that opened the block */
+    bool angle;            /* a &< ... > that a leading > closes */
+} FmtOpen;
+
+typedef struct {
+    FmtMode mode;
+    int interp_depth;      /* brace depth of an interpolation in _"..." */
+    bool interp_quote;     /* inside a "..." in an interpolation */
+    FmtOpen *open;         /* the open blocks, innermost last */
+    int open_count;
+    int open_capacity;
+    int type_floor;        /* open_count inside a function type's (), or -1 */
+    bool type_fn_pending;  /* the next ( starts a function type's parameters */
+    char prev;             /* last punctuation, 'w' after a word, 's' after a string */
+    char prev2;
+    bool failed;
+} FmtState;
+
+static void fmt_open(FmtState *st, int line, bool angle) {
+    if (st->open_count == st->open_capacity) {
+        int capacity = st->open_capacity < 16 ? 16 : st->open_capacity * 2;
+        FmtOpen *open = realloc(st->open, sizeof(FmtOpen) * (size_t)capacity);
+        if (!open) {
+            st->failed = true;
+            return;
+        }
+        st->open = open;
+        st->open_capacity = capacity;
+    }
+    st->open[st->open_count++] = (FmtOpen){ line, angle };
 }
 
-static bool line_closes_before(const char *trimmed) {
-    return (strncmp(trimmed, "end", 3) == 0 && !is_ident_char(trimmed[3])) ||
-           (strncmp(trimmed, "else", 4) == 0 && !is_ident_char(trimmed[4])) ||
-           (strncmp(trimmed, "elseif ", 7) == 0) ||
-           (strncmp(trimmed, "catch", 5) == 0 && !is_ident_char(trimmed[5]));
+static void fmt_close(FmtState *st) {
+    if (st->open_count > 0) st->open_count--;
+    if (st->type_floor >= 0 && st->open_count < st->type_floor) st->type_floor = -1;
 }
 
-static bool line_reopens_after(const char *trimmed) {
-    return (strncmp(trimmed, "else", 4) == 0 && !is_ident_char(trimmed[4])) ||
-           (strncmp(trimmed, "elseif ", 7) == 0) ||
-           (strncmp(trimmed, "catch", 5) == 0 && !is_ident_char(trimmed[5]));
+/* The indent level: the number of distinct lines with an open block. */
+static int fmt_indent(const FmtState *st) {
+    int levels = 0;
+    for (int i = 0; i < st->open_count; i++) {
+        if (i == 0 || st->open[i].line != st->open[i - 1].line) levels++;
+    }
+    return levels;
 }
 
-static void handle_formatting(const char *json, int id) {
+/* True when only spaces or a comment follow position i on the line. */
+static bool fmt_rest_is_blank(const char *text, size_t i, size_t length) {
+    while (i < length && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r')) i++;
+    return i == length || (text[i] == '/' && i + 1 < length && text[i + 1] == '/');
+}
+
+static bool fmt_word_is(const char *word, size_t length, const char *keyword) {
+    return strlen(keyword) == length && memcmp(word, keyword, length) == 0;
+}
+
+static void fmt_note(FmtState *st, char kind) {
+    st->prev2 = st->prev;
+    st->prev = kind;
+}
+
+/* Scans one line, without its newline, and updates the open blocks. Returns
+   the line's indent: the open blocks left after its leading closers. */
+static int fmt_scan_line(FmtState *st, const char *text, size_t length, int line_no) {
+    int indent = -1;
+    bool decl_line = false;  /* a type alias or extern declaration */
+    size_t i = 0;
+
+    while (i < length && !st->failed) {
+        char c = text[i];
+
+        if (st->mode == FMT_BLOCK_COMMENT) {
+            if (c == ']' && i + 1 < length && text[i + 1] == ']') {
+                st->mode = FMT_CODE;
+                i += 2;
+            } else {
+                i++;
+            }
+            continue;
+        }
+        if (st->mode == FMT_STRING) {
+            if (c == '\\') {
+                i += 2;
+            } else {
+                if (c == '"') st->mode = FMT_CODE;
+                i++;
+            }
+            continue;
+        }
+        if (st->mode == FMT_INTERP) {
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (st->interp_depth == 0) {
+                if (c == '"') st->mode = FMT_CODE;
+                else if (c == '{') st->interp_depth = 1;
+            } else if (c == '"') {
+                st->interp_quote = !st->interp_quote;
+            } else if (!st->interp_quote && c == '{') {
+                st->interp_depth++;
+            } else if (!st->interp_quote && c == '}') {
+                st->interp_depth--;
+            }
+            i++;
+            continue;
+        }
+
+        if (c == ' ' || c == '\t' || c == '\r') {
+            i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < length && text[i + 1] == '/') {
+            if (i + 3 < length && text[i + 2] == '[' && text[i + 3] == '[') {
+                st->mode = FMT_BLOCK_COMMENT;
+                i += 4;
+                continue;
+            }
+            break; /* a line comment ends the line */
+        }
+
+        bool type_fn_pending = st->type_fn_pending;
+        st->type_fn_pending = false;
+
+        if (c == '"' || (c == '_' && i + 1 < length && text[i + 1] == '"')) {
+            if (indent < 0) indent = fmt_indent(st);
+            if (c == '_') {
+                st->mode = FMT_INTERP;
+                st->interp_depth = 0;
+                st->interp_quote = false;
+                i += 2;
+            } else {
+                st->mode = FMT_STRING;
+                i++;
+            }
+            fmt_note(st, 's');
+            continue;
+        }
+
+        if (is_ident_char(c)) {
+            size_t start = i;
+            while (i < length && is_ident_char(text[i])) i++;
+            const char *word = text + start;
+            size_t word_len = i - start;
+            bool field = st->prev == '.';
+
+            if (!field && fmt_word_is(word, word_len, "end")) {
+                fmt_close(st);
+            } else if (!field && (fmt_word_is(word, word_len, "else") ||
+                                  fmt_word_is(word, word_len, "elseif") ||
+                                  fmt_word_is(word, word_len, "catch"))) {
+                fmt_close(st);
+                if (indent < 0) indent = fmt_indent(st);
+                fmt_open(st, line_no, false);
+            } else {
+                if (indent < 0) indent = fmt_indent(st);
+                if (field) {
+                    /* a field or method name, never a keyword */
+                } else if (fmt_word_is(word, word_len, "if") ||
+                           fmt_word_is(word, word_len, "for") ||
+                           fmt_word_is(word, word_len, "while") ||
+                           fmt_word_is(word, word_len, "loop") ||
+                           fmt_word_is(word, word_len, "struct") ||
+                           fmt_word_is(word, word_len, "try")) {
+                    fmt_open(st, line_no, false);
+                } else if (fmt_word_is(word, word_len, "fn")) {
+                    bool in_type = decl_line || st->prev == ':' ||
+                                   (st->prev == '[' && st->prev2 == ':') ||
+                                   (st->type_floor >= 0 && st->open_count >= st->type_floor);
+                    if (in_type) st->type_fn_pending = true;
+                    else fmt_open(st, line_no, false);
+                } else if (fmt_word_is(word, word_len, "extern")) {
+                    decl_line = true;
+                } else if (fmt_word_is(word, word_len, "type")) {
+                    /* `type Name = ...` declares an alias; `type(x)` is a call. */
+                    size_t j = i;
+                    while (j < length && (text[j] == ' ' || text[j] == '\t')) j++;
+                    if (j < length && (isalpha((unsigned char)text[j]) || text[j] == '_')) {
+                        decl_line = true;
+                    }
+                }
+            }
+            fmt_note(st, 'w');
+            continue;
+        }
+
+        if (c == '&' && i + 1 < length && text[i + 1] == '<' &&
+            fmt_rest_is_blank(text, i + 2, length)) {
+            if (indent < 0) indent = fmt_indent(st);
+            fmt_open(st, line_no, true);
+            fmt_note(st, '<');
+            i += 2;
+            continue;
+        }
+
+        if (c == ')' || c == ']' || c == '}') {
+            fmt_close(st);
+        } else if (c == '>' && indent < 0 && st->open_count > 0 &&
+                   st->open[st->open_count - 1].angle) {
+            fmt_close(st);
+        } else {
+            if (indent < 0) indent = fmt_indent(st);
+            if (c == '(' || c == '[' || c == '{') {
+                fmt_open(st, line_no, false);
+                if (c == '(' && type_fn_pending && st->type_floor < 0) {
+                    st->type_floor = st->open_count;
+                }
+            }
+        }
+        fmt_note(st, c);
+        i++;
+    }
+
+    return indent < 0 ? fmt_indent(st) : indent;
+}
+
+static void handle_formatting(const char *json, const char *id) {
     OpenDoc *doc = request_doc(json);
     JsonBuffer formatted;
     JsonBuffer response;
     json_buffer_init(&formatted, doc && doc->text ? strlen(doc->text) + 256 : 256);
     json_buffer_init(&response, doc && doc->text ? strlen(doc->text) + 512 : 512);
-    int indent = 0;
 
     if (!doc || !doc->text) {
-        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[]}", id);
+        json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[]}", id);
         write_buffer_response(&response, id);
         json_buffer_free(&response);
         json_buffer_free(&formatted);
         return;
     }
 
+    FmtState st = {0};
+    st.mode = FMT_CODE;
+    st.type_floor = -1;
     const char *line_start = doc->text;
+    int line_no = 0;
     while (*line_start && !formatted.failed) {
         const char *line_end = strchr(line_start, '\n');
         size_t len = line_end ? (size_t)(line_end - line_start) : strlen(line_start);
-        char *line = malloc(len + 1);
-        if (!line) {
+        if (len > 0 && line_start[len - 1] == '\r') len--;
+
+        bool starts_in_code = st.mode == FMT_CODE;
+        int indent = fmt_scan_line(&st, line_start, len, line_no);
+        if (st.failed) {
             formatted.failed = true;
             break;
         }
-        memcpy(line, line_start, len);
-        line[len] = '\0';
-        char *trimmed = trim_line(line);
 
-        if (line_closes_before(trimmed) && indent > 0) indent--;
-        if (trimmed[0] != '\0') {
-            for (int i = 0; i < indent; i++) {
-                if (!json_buffer_append(&formatted, "    ")) break;
+        if (!starts_in_code) {
+            /* Inside a multi-line string or block comment: keep it as written. */
+            json_buffer_append_bytes(&formatted, line_start, len);
+        } else {
+            size_t begin = 0;
+            size_t end = len;
+            while (begin < end && (line_start[begin] == ' ' || line_start[begin] == '\t')) begin++;
+            /* Trailing spaces belong to the text when the line ends inside a string. */
+            if (st.mode == FMT_CODE) {
+                while (end > begin && (line_start[end - 1] == ' ' || line_start[end - 1] == '\t')) end--;
             }
-            json_buffer_append(&formatted, trimmed);
+            if (begin < end) {
+                for (int i = 0; i < indent; i++) {
+                    if (!json_buffer_append(&formatted, "    ")) break;
+                }
+                json_buffer_append_bytes(&formatted, line_start + begin, end - begin);
+            }
         }
         json_buffer_append(&formatted, "\n");
-        if (line_reopens_after(trimmed)) {
-            indent++;
-        } else if (line_opens_block(trimmed) &&
-                   !(strncmp(trimmed, "elseif ", 7) == 0) &&
-                   !(strncmp(trimmed, "else", 4) == 0 && !is_ident_char(trimmed[4])) &&
-                   !(strncmp(trimmed, "catch", 5) == 0 && !is_ident_char(trimmed[5]))) {
-            indent++;
-        }
-        free(line);
 
         if (!line_end) break;
         line_start = line_end + 1;
+        line_no++;
     }
+    free(st.open);
 
     int line_count = count_doc_lines(doc);
     json_buffer_appendf(&response,
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
         "\"end\":{\"line\":%d,\"character\":0}},\"newText\":",
         id, line_count);
     if (!formatted.failed) json_buffer_append_string(&response, formatted.data);
@@ -1829,166 +2073,555 @@ static void handle_formatting(const char *json, int id) {
     json_buffer_free(&formatted);
 }
 
-static int semantic_type_for_token(const char *token) {
-    static const char *keywords[] = {
-        "let", "const", "fn", "return", "if", "elseif", "else", "then", "end",
-        "loop", "for", "in", "break", "continue", "struct", "enum", "import",
-        "export", "defer", "try", "catch", "type", "extern", "strict", "nocheck",
-        "and", "or", "not"
-    };
-    for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
-        if (strcmp(token, keywords[i]) == 0) return 0;
-    }
-    if (strcmp(token, "true") == 0 || strcmp(token, "false") == 0) return 8;
-    if (strcmp(token, "null") == 0) return 9;
-    for (size_t i = 0; i < sizeof(builtin_items) / sizeof(builtin_items[0]); i++) {
-        if (strcmp(token, builtin_items[i].label) == 0) {
-            return builtin_items[i].kind == 9 ? 3 : 2;
+/* Semantic tokens
+ *
+ * Only names get semantic tokens, with the standard token types and
+ * modifiers that every color theme styles, light or dark; keywords,
+ * strings, numbers and comments are left to the grammar. The real lexer
+ * reads the document, so strings, comments and interpolation never look
+ * like code. A first pass collects the names the document declares; the
+ * second classifies each name by those and by its neighbours: a name after
+ * '.' is a property (a method when called), a name before '(' is a
+ * function, a name after ':' is a type, and the parameters of each
+ * function are known inside its body. */
+
+enum {
+    ST_NAMESPACE, ST_TYPE, ST_STRUCT, ST_ENUM, ST_ENUM_MEMBER, ST_FUNCTION,
+    ST_METHOD, ST_PARAMETER, ST_VARIABLE, ST_PROPERTY
+};
+#define SM_DECLARATION 1
+#define SM_READONLY 2
+#define SM_DEFAULT_LIBRARY 4
+
+/* The legend handle_initialize announces, in the order of the enum above. */
+#define LSP_SEMANTIC_TOKEN_TYPES \
+    "\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\",\"function\"," \
+    "\"method\",\"parameter\",\"variable\",\"property\""
+#define LSP_SEMANTIC_TOKEN_MODIFIERS "\"declaration\",\"readonly\",\"defaultLibrary\""
+
+typedef struct {
+    const char *start;
+    int length;
+} LspName;
+
+typedef struct {
+    LspName *items;
+    int count;
+    int capacity;
+    bool failed;
+} LspNameSet;
+
+static void name_set_add(LspNameSet *set, const char *start, int length) {
+    if (set->count == set->capacity) {
+        int capacity = set->capacity < 16 ? 16 : set->capacity * 2;
+        LspName *items = realloc(set->items, sizeof(LspName) * (size_t)capacity);
+        if (!items) {
+            set->failed = true;
+            return;
         }
+        set->items = items;
+        set->capacity = capacity;
     }
-    return 1;
+    set->items[set->count++] = (LspName){start, length};
 }
 
-static bool append_semantic_token(char *json, size_t json_size, int *offset,
-                                  int *last_line, int *last_start,
-                                  int line, int start, int length, int token_type) {
-    if (length <= 0) return true;
-    int delta_line = line - *last_line;
-    int delta_start = delta_line == 0 ? start - *last_start : start;
-    int original_offset = *offset;
-    if (*offset > 0 && json[*offset - 1] != '[') {
-        if (!append_json(json, json_size, offset, ",")) return false;
+static bool name_set_has(const LspNameSet *set, const char *start, int length) {
+    for (int i = set->count - 1; i >= 0; i--) {
+        if (set->items[i].length == length && memcmp(set->items[i].start, start, (size_t)length) == 0) {
+            return true;
+        }
     }
-    if (!append_json(json, json_size, offset, "%d,%d,%d,%d,0",
-                     delta_line, delta_start, length, token_type)) {
-        *offset = original_offset;
-        json[*offset] = '\0';
-        return false;
+    return false;
+}
+
+static bool token_text_is(const Token *token, const char *text) {
+    size_t length = strlen(text);
+    return token->type == TOKEN_IDENTIFIER && (size_t)token->length == length &&
+           memcmp(token->start, text, length) == 0;
+}
+
+static bool name_in_list(const Token *token, const char *const *names, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (token_text_is(token, names[i])) return true;
     }
-    *last_line = line;
-    *last_start = start;
+    return false;
+}
+
+static const char *const lsp_std_modules[] = {
+    "math", "bit", "string", "array", "dict", "io", "fs", "path", "os", "process",
+    "task", "vm", "coroutine"
+};
+static const char *const lsp_builtin_functions[] = {
+    "print", "len", "push", "type", "tostring", "tonumber", "assert", "error", "input",
+    "Err", "Error"
+};
+static const char *const lsp_primitive_types[] = {
+    "number", "string", "bool", "any", "unknown"
+};
+
+#define LSP_COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+/* Every token of `text`, without lexical errors. */
+static Token *lsp_tokenize(const char *text, int *count) {
+    Scanner scanner;
+    scanner_init(&scanner, text);
+    Token *tokens = NULL;
+    int capacity = 0;
+    *count = 0;
+    for (;;) {
+        Token token = scan_token(&scanner);
+        if (token.type == TOKEN_EOF) break;
+        if (token.type == TOKEN_ERROR) continue;
+        if (*count == capacity) {
+            capacity = capacity < 256 ? 256 : capacity * 2;
+            Token *grown = realloc(tokens, sizeof(Token) * (size_t)capacity);
+            if (!grown) {
+                free(tokens);
+                *count = 0;
+                return NULL;
+            }
+            tokens = grown;
+        }
+        tokens[(*count)++] = token;
+    }
+    return tokens;
+}
+
+typedef struct {
+    const char *text;
+    Token *tokens;
+    int count;
+    /* What the document declares. */
+    LspNameSet structs, enums, functions, constants, namespaces, types;
+    /* Byte offset of each line's start, for columns. */
+    int *line_starts;
+    int line_count;
+    /* The encoded tokens: five ints each. */
+    int *data;
+    int data_count;
+    int data_capacity;
+    int last_line;
+    int last_start;
+    bool failed;
+} LspSemantic;
+
+static bool token_is(const LspSemantic *s, int i, MgTokenType type) {
+    return i >= 0 && i < s->count && s->tokens[i].type == type;
+}
+
+static void semantic_emit(LspSemantic *s, const Token *token, int type, int modifiers) {
+    int line = token->line - 1;
+    if (line < 0 || line >= s->line_count) return;
+    const char *line_start = s->text + s->line_starts[line];
+    if (token->start < line_start) return;
+    int start = utf16_units_for_bytes(line_start, (size_t)(token->start - line_start));
+    int length = utf16_units_for_bytes(token->start, (size_t)token->length);
+    if (length <= 0) return;
+    if (s->data_count + 5 > s->data_capacity) {
+        int capacity = s->data_capacity < 640 ? 640 : s->data_capacity * 2;
+        int *grown = realloc(s->data, sizeof(int) * (size_t)capacity);
+        if (!grown) {
+            s->failed = true;
+            return;
+        }
+        s->data = grown;
+        s->data_capacity = capacity;
+    }
+    int delta_line = line - s->last_line;
+    if (delta_line < 0 || (delta_line == 0 && start < s->last_start)) return;
+    s->data[s->data_count++] = delta_line;
+    s->data[s->data_count++] = delta_line == 0 ? start - s->last_start : start;
+    s->data[s->data_count++] = length;
+    s->data[s->data_count++] = type;
+    s->data[s->data_count++] = modifiers;
+    s->last_line = line;
+    s->last_start = start;
+}
+
+/* Marks the type that starts at token i, as written after ':' or in
+   `type Name = ...`, and returns the index after it. */
+static int semantic_type(LspSemantic *s, int i, bool emit) {
+    if (i >= s->count) return i;
+    Token *token = &s->tokens[i];
+    if (token->type == TOKEN_IDENTIFIER) {
+        bool primitive = name_in_list(token, lsp_primitive_types, LSP_COUNT(lsp_primitive_types));
+        if (emit) {
+            int type = name_set_has(&s->structs, token->start, token->length) ? ST_STRUCT
+                     : name_set_has(&s->enums, token->start, token->length) ? ST_ENUM
+                     : ST_TYPE;
+            semantic_emit(s, token, type, primitive ? SM_DEFAULT_LIBRARY : 0);
+        }
+        return i + 1;
+    }
+    if (token->type == TOKEN_NULL) return i + 1;
+    if (token->type == TOKEN_LEFT_BRACKET) {
+        i = semantic_type(s, i + 1, emit);
+        return token_is(s, i, TOKEN_RIGHT_BRACKET) ? i + 1 : i;
+    }
+    if (token->type == TOKEN_AMPERSAND && token_is(s, i + 1, TOKEN_LESS)) {
+        i += 2;
+        if (token_is(s, i, TOKEN_IDENTIFIER) && token_is(s, i + 1, TOKEN_COLON)) {
+            /* A data shape: name: type, ... */
+            while (token_is(s, i, TOKEN_IDENTIFIER) && token_is(s, i + 1, TOKEN_COLON)) {
+                if (emit) semantic_emit(s, &s->tokens[i], ST_PROPERTY, SM_DECLARATION);
+                i = semantic_type(s, i + 2, emit);
+                if (!token_is(s, i, TOKEN_COMMA)) break;
+                i++;
+            }
+        } else {
+            i = semantic_type(s, i, emit);
+            if (token_is(s, i, TOKEN_COMMA)) i = semantic_type(s, i + 1, emit);
+        }
+        return token_is(s, i, TOKEN_GREATER) ? i + 1 : i;
+    }
+    if (token->type == TOKEN_FN && token_is(s, i + 1, TOKEN_LEFT_PAREN)) {
+        i += 2;
+        while (i < s->count && !token_is(s, i, TOKEN_RIGHT_PAREN)) {
+            int next = semantic_type(s, i, emit);
+            if (next == i) break;
+            i = next;
+            if (!token_is(s, i, TOKEN_COMMA)) break;
+            i++;
+        }
+        if (token_is(s, i, TOKEN_RIGHT_PAREN)) i++;
+        if (token_is(s, i, TOKEN_COLON)) i = semantic_type(s, i + 1, emit);
+        return i;
+    }
+    return i;
+}
+
+/* Whether the fn at token i declares a function with a body: not a
+   function type, and not `extern fn`, which has none. */
+static bool fn_has_body(const LspSemantic *s, int i) {
+    if (i > 0 && token_text_is(&s->tokens[i - 1], "extern")) return false;
     return true;
 }
 
-static void handle_semantic_tokens(const char *json, int id) {
-    OpenDoc *doc = request_doc(json);
-    size_t source_length = doc && doc->text ? strlen(doc->text) : 0;
-    if (source_length > (SIZE_MAX - 1024) / 24) source_length = (SIZE_MAX - 1024) / 24;
-    size_t response_size = source_length * 24 + 1024;
-    if (response_size < MAX_CAPTURE) response_size = MAX_CAPTURE;
-    char *response = malloc(response_size);
-    if (!response) {
-        char error_response[256];
-        snprintf(error_response, sizeof(error_response),
-                 "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32603,"
-                 "\"message\":\"Out of memory\"}}", id);
-        write_response(error_response);
+/* The parameters of the fn at token i: the indexes of the names right
+   after its '(' or a ',' at the list's own depth. Returns the index of the
+   list's '(' or -1. */
+static int fn_parameter_list(const LspSemantic *s, int i) {
+    int j = i + 1;
+    if (token_is(s, j, TOKEN_IDENTIFIER)) {
+        j++;
+        if (token_is(s, j, TOKEN_DOT) && token_is(s, j + 1, TOKEN_IDENTIFIER)) j += 2;
+    }
+    return token_is(s, j, TOKEN_LEFT_PAREN) ? j : -1;
+}
+
+/* First pass: the names the document declares, by kind. */
+static void semantic_collect(LspSemantic *s) {
+    for (int i = 0; i < s->count; i++) {
+        Token *token = &s->tokens[i];
+        Token *next = i + 1 < s->count ? &s->tokens[i + 1] : NULL;
+        if (!next || next->type != TOKEN_IDENTIFIER) {
+            if (token->type == TOKEN_STRING && i > 0 && s->tokens[i - 1].type == TOKEN_IMPORT &&
+                !(next && next->type == TOKEN_AS)) {
+                /* import "lib/utils" binds utils. */
+                const char *path = token->start + 1;
+                const char *end = token->start + token->length - 1;
+                const char *base = path;
+                for (const char *p = path; p < end; p++) {
+                    if (*p == '/') base = p + 1;
+                }
+                const char *dot = end;
+                for (const char *p = base; p < end; p++) {
+                    if (*p == '.') dot = p;
+                }
+                if (dot > base) name_set_add(&s->namespaces, base, (int)(dot - base));
+            }
+            continue;
+        }
+        switch (token->type) {
+            case TOKEN_FN:
+                if (i + 2 < s->count && s->tokens[i + 2].type == TOKEN_DOT) {
+                    name_set_add(&s->structs, next->start, next->length);
+                } else {
+                    name_set_add(&s->functions, next->start, next->length);
+                }
+                break;
+            case TOKEN_STRUCT: name_set_add(&s->structs, next->start, next->length); break;
+            case TOKEN_ENUM: name_set_add(&s->enums, next->start, next->length); break;
+            case TOKEN_CONST: name_set_add(&s->constants, next->start, next->length); break;
+            case TOKEN_AS: name_set_add(&s->namespaces, next->start, next->length); break;
+            case TOKEN_LET:
+                if (token_is(s, i + 2, TOKEN_EQUAL) && token_is(s, i + 3, TOKEN_FN)) {
+                    name_set_add(&s->functions, next->start, next->length);
+                }
+                break;
+            case TOKEN_IDENTIFIER:
+                if (token_text_is(token, "type") && token_is(s, i + 2, TOKEN_EQUAL)) {
+                    name_set_add(&s->types, next->start, next->length);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+typedef struct {
+    bool is_function;
+    bool is_struct;
+    bool is_method;
+    int param_count;   /* parameters on the stack when the block opened */
+} LspBlock;
+
+/* Second pass: classifies and emits every name in order. */
+static void semantic_classify(LspSemantic *s) {
+    LspBlock *blocks = NULL;
+    int block_count = 0, block_capacity = 0;
+    LspNameSet params = {0};
+    /* 1 for a parameter of a function with a body, 2 for one of extern fn. */
+    unsigned char *is_param = calloc((size_t)(s->count > 0 ? s->count : 1), 1);
+    int enum_brace = -1;   /* the '{' of the enum being declared, or -1 */
+    if (!is_param) {
+        s->failed = true;
         return;
     }
-    int offset = 0;
-    int last_line = 0;
-    int last_start = 0;
-    bool full = !append_json(response, response_size, &offset,
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"data\":[", id);
 
-    if (!full && doc && doc->text) {
-        const char *line_start = doc->text;
-        int line_no = 0;
-        while (*line_start && !full) {
-            const char *line_end = strchr(line_start, '\n');
-            size_t len = line_end ? (size_t)(line_end - line_start) : strlen(line_start);
-            char *line = malloc(len + 1);
-            if (!line) {
-                full = true;
-                break;
+    for (int i = 0; i < s->count && !s->failed; i++) {
+        Token *token = &s->tokens[i];
+        Token *prev = i > 0 ? &s->tokens[i - 1] : NULL;
+        Token *next = i + 1 < s->count ? &s->tokens[i + 1] : NULL;
+
+        if (token->type == TOKEN_COLON) {
+            i = semantic_type(s, i + 1, true) - 1;
+            continue;
+        }
+        if (token->type == TOKEN_LEFT_BRACE && prev && prev->type == TOKEN_IDENTIFIER &&
+            i >= 2 && s->tokens[i - 2].type == TOKEN_ENUM) {
+            enum_brace = i;
+            continue;
+        }
+        if (token->type == TOKEN_RIGHT_BRACE && enum_brace >= 0) {
+            enum_brace = -1;
+            continue;
+        }
+
+        bool opens = token->type == TOKEN_IF || token->type == TOKEN_FOR ||
+                     token->type == TOKEN_WHILE || token->type == TOKEN_LOOP ||
+                     token->type == TOKEN_STRUCT || token->type == TOKEN_TRY ||
+                     (token->type == TOKEN_FN && fn_has_body(s, i));
+        if (token->type == TOKEN_FN) {
+            /* The parameters, which are known in the body. */
+            int open = fn_parameter_list(s, i);
+            if (open >= 0) {
+                int depth = 0;
+                for (int j = open; j < s->count; j++) {
+                    MgTokenType type = s->tokens[j].type;
+                    if (type == TOKEN_LEFT_PAREN) depth++;
+                    else if (type == TOKEN_RIGHT_PAREN && --depth == 0) break;
+                    if (depth == 1 && type == TOKEN_IDENTIFIER &&
+                        (s->tokens[j - 1].type == TOKEN_LEFT_PAREN ||
+                         s->tokens[j - 1].type == TOKEN_COMMA) &&
+                        (token_is(s, j + 1, TOKEN_COLON) || token_is(s, j + 1, TOKEN_COMMA) ||
+                         token_is(s, j + 1, TOKEN_RIGHT_PAREN))) {
+                        is_param[j] = fn_has_body(s, i) ? 1 : 2;
+                    }
+                }
             }
-            memcpy(line, line_start, len);
-            line[len] = '\0';
-
-            for (int i = 0; line[i];) {
-                if (line[i] == '/' && line[i + 1] == '/') {
-                    int start_utf16 = utf16_units_for_bytes(line, (size_t)i);
-                    int length_utf16 = utf16_units_for_bytes(line + i, strlen(line + i));
-                    full = !append_semantic_token(response, response_size, &offset,
-                                                  &last_line, &last_start, line_no,
-                                                  start_utf16, length_utf16, 10);
+        }
+        if (opens) {
+            if (block_count == block_capacity) {
+                block_capacity = block_capacity < 16 ? 16 : block_capacity * 2;
+                LspBlock *grown = realloc(blocks, sizeof(LspBlock) * (size_t)block_capacity);
+                if (!grown) {
+                    s->failed = true;
                     break;
                 }
-                if (line[i] == '"') {
-                    int start = i++;
-                    while (line[i] && line[i] != '"') {
-                        if (line[i] == '\\' && line[i + 1]) i += 2;
-                        else i++;
-                    }
-                    if (line[i] == '"') i++;
-                    int start_utf16 = utf16_units_for_bytes(line, (size_t)start);
-                    int length_utf16 = utf16_units_for_bytes(
-                        line + start, (size_t)(i - start));
-                    full = !append_semantic_token(response, response_size, &offset,
-                                                  &last_line, &last_start, line_no,
-                                                  start_utf16, length_utf16, 7);
-                    if (full) break;
-                    continue;
-                }
-                if (isdigit((unsigned char)line[i])) {
-                    int start = i++;
-                    while (isdigit((unsigned char)line[i]) || line[i] == '.') i++;
-                    int start_utf16 = utf16_units_for_bytes(line, (size_t)start);
-                    full = !append_semantic_token(response, response_size, &offset,
-                                                  &last_line, &last_start, line_no,
-                                                  start_utf16, i - start, 8);
-                    if (full) break;
-                    continue;
-                }
-                if (is_ident_start_char(line[i]) || line[i] == '@') {
-                    int start = i;
-                    if (line[i] == '@') i++;
-                    while (is_ident_char(line[i])) i++;
-                    char token[128];
-                    int token_len = i - start;
-                    int token_start = start;
-                    if (line[token_start] == '@') {
-                        token_start++;
-                        token_len--;
-                    }
-                    if (token_len > 0 && token_len < (int)sizeof(token)) {
-                        memcpy(token, line + token_start, (size_t)token_len);
-                        token[token_len] = '\0';
-                        int start_utf16 = utf16_units_for_bytes(line, (size_t)start);
-                        full = !append_semantic_token(
-                            response, response_size, &offset, &last_line, &last_start,
-                            line_no, start_utf16, i - start,
-                            semantic_type_for_token(token));
-                        if (full) break;
-                    }
-                    continue;
-                }
-                if (strchr("+-*/%=<>!&|?.", line[i])) {
-                    int start_utf16 = utf16_units_for_bytes(line, (size_t)i);
-                    full = !append_semantic_token(response, response_size, &offset,
-                                                  &last_line, &last_start, line_no,
-                                                  start_utf16, 1, 11);
-                    if (full) break;
-                }
-                i++;
+                blocks = grown;
             }
+            bool method = token->type == TOKEN_FN && token_is(s, i + 2, TOKEN_DOT);
+            blocks[block_count++] = (LspBlock){token->type == TOKEN_FN,
+                                               token->type == TOKEN_STRUCT, method,
+                                               params.count};
+            continue;
+        }
+        if (token->type == TOKEN_END) {
+            if (block_count > 0) {
+                block_count--;
+                if (blocks[block_count].is_function) params.count = blocks[block_count].param_count;
+            }
+            continue;
+        }
+        if (token->type != TOKEN_IDENTIFIER) continue;
 
-            free(line);
-            if (!line_end || full) break;
-            line_start = line_end + 1;
-            line_no++;
+        /* Contextual keywords are the grammar's to color. */
+        if ((token_text_is(token, "type") && next && next->type == TOKEN_IDENTIFIER &&
+             token_is(s, i + 2, TOKEN_EQUAL)) ||
+            (token_text_is(token, "extern") && next &&
+             (next->type == TOKEN_FN || next->type == TOKEN_CONST)) ||
+            ((token_text_is(token, "strict") || token_text_is(token, "nocheck")) && prev &&
+             prev->type == TOKEN_BANG)) {
+            continue;
+        }
+        if (token_text_is(token, "step") && prev && prev->type != TOKEN_DOT) {
+            /* `step` after a range on a for line. */
+            bool range = false;
+            bool is_step = false;
+            for (int j = i - 1; j >= 0 && s->tokens[j].line == token->line; j--) {
+                MgTokenType type = s->tokens[j].type;
+                if (type == TOKEN_DOT_DOT || type == TOKEN_DOT_DOT_EQUAL) range = true;
+                if (type == TOKEN_FOR) {
+                    is_step = range;
+                    break;
+                }
+            }
+            if (is_step) continue;
+        }
+
+        if (is_param[i]) {
+            /* The parameters of `extern fn` have no body to be known in. */
+            if (is_param[i] == 1) name_set_add(&params, token->start, token->length);
+            semantic_emit(s, token, ST_PARAMETER, SM_DECLARATION);
+            continue;
+        }
+
+        const char *name = token->start;
+        int length = token->length;
+        bool called = next && next->type == TOKEN_LEFT_PAREN;
+        int type = ST_VARIABLE;
+        int modifiers = 0;
+
+        if (prev && prev->type == TOKEN_DOT) {
+            Token *owner = i >= 2 ? &s->tokens[i - 2] : NULL;
+            bool chained = i >= 3 && s->tokens[i - 3].type == TOKEN_DOT;
+            bool owner_name = owner && owner->type == TOKEN_IDENTIFIER && !chained;
+            if (i >= 3 && s->tokens[i - 3].type == TOKEN_FN) {
+                type = ST_METHOD;
+                modifiers = SM_DECLARATION;
+            } else if (owner_name && name_set_has(&s->enums, owner->start, owner->length)) {
+                type = ST_ENUM_MEMBER;
+                modifiers = SM_READONLY;
+            } else if (owner_name &&
+                       name_in_list(owner, lsp_std_modules, LSP_COUNT(lsp_std_modules)) &&
+                       !name_set_has(&params, owner->start, owner->length)) {
+                type = called ? ST_FUNCTION : ST_PROPERTY;
+                modifiers = SM_DEFAULT_LIBRARY | (called ? 0 : SM_READONLY);
+            } else if (owner_name && name_set_has(&s->namespaces, owner->start, owner->length)) {
+                type = called ? ST_FUNCTION : ST_PROPERTY;
+            } else {
+                type = called ? ST_METHOD : ST_PROPERTY;
+            }
+        } else if (prev && prev->type == TOKEN_FN) {
+            type = next && next->type == TOKEN_DOT ? ST_STRUCT : ST_FUNCTION;
+            modifiers = next && next->type == TOKEN_DOT ? 0 : SM_DECLARATION;
+        } else if (prev && prev->type == TOKEN_STRUCT) {
+            type = ST_STRUCT;
+            modifiers = SM_DECLARATION;
+        } else if (prev && prev->type == TOKEN_ENUM) {
+            type = ST_ENUM;
+            modifiers = SM_DECLARATION;
+        } else if (enum_brace >= 0) {
+            type = ST_ENUM_MEMBER;
+            modifiers = SM_DECLARATION | SM_READONLY;
+        } else if (prev && (prev->type == TOKEN_LET ||
+                            (prev->type == TOKEN_AT && i >= 2 && s->tokens[i - 2].type == TOKEN_LET))) {
+            bool fn_value = token_is(s, i + 1, TOKEN_EQUAL) && token_is(s, i + 2, TOKEN_FN);
+            type = fn_value ? ST_FUNCTION : ST_VARIABLE;
+            modifiers = SM_DECLARATION;
+        } else if (prev && prev->type == TOKEN_COMMA && i >= 2 &&
+                   s->tokens[i - 2].type == TOKEN_IDENTIFIER && i >= 3 &&
+                   (s->tokens[i - 3].type == TOKEN_LET || s->tokens[i - 3].type == TOKEN_FOR)) {
+            modifiers = SM_DECLARATION;
+        } else if (prev && prev->type == TOKEN_CONST) {
+            modifiers = SM_DECLARATION | SM_READONLY;
+        } else if (prev && (prev->type == TOKEN_FOR || prev->type == TOKEN_CATCH)) {
+            modifiers = SM_DECLARATION;
+        } else if (prev && prev->type == TOKEN_AS) {
+            type = ST_NAMESPACE;
+            modifiers = SM_DECLARATION;
+        } else if (prev && token_text_is(prev, "type") && token_is(s, i + 1, TOKEN_EQUAL)) {
+            type = ST_TYPE;
+            modifiers = SM_DECLARATION;
+            semantic_emit(s, token, type, modifiers);
+            i = semantic_type(s, i + 2, true) - 1;
+            continue;
+        } else if (block_count > 0 && blocks[block_count - 1].is_struct &&
+                   prev && prev->line < token->line) {
+            /* A field in a struct declaration. */
+            type = ST_PROPERTY;
+            modifiers = SM_DECLARATION;
+        } else if (prev && prev->type == TOKEN_AT) {
+            type = ST_VARIABLE;
+        } else if (token_text_is(token, "self") && block_count > 0) {
+            type = ST_PARAMETER;
+        } else if (name_set_has(&params, name, length)) {
+            type = ST_PARAMETER;
+        } else if (name_set_has(&s->structs, name, length)) {
+            type = ST_STRUCT;
+        } else if (name_set_has(&s->enums, name, length)) {
+            type = ST_ENUM;
+        } else if (name_set_has(&s->namespaces, name, length)) {
+            type = ST_NAMESPACE;
+        } else if (name_in_list(token, lsp_std_modules, LSP_COUNT(lsp_std_modules)) &&
+                   next && next->type == TOKEN_DOT) {
+            type = ST_NAMESPACE;
+            modifiers = SM_DEFAULT_LIBRARY;
+        } else if (name_set_has(&s->functions, name, length)) {
+            type = ST_FUNCTION;
+        } else if (name_in_list(token, lsp_builtin_functions, LSP_COUNT(lsp_builtin_functions))) {
+            type = ST_FUNCTION;
+            modifiers = SM_DEFAULT_LIBRARY;
+        } else if (name_set_has(&s->constants, name, length)) {
+            modifiers = SM_READONLY;
+        } else if (name_set_has(&s->types, name, length)) {
+            type = ST_TYPE;
+        } else if (called) {
+            type = ST_FUNCTION;
+        }
+        semantic_emit(s, token, type, modifiers);
+    }
+
+    free(blocks);
+    free(params.items);
+    free(is_param);
+}
+
+static void handle_semantic_tokens(const char *json, const char *id) {
+    OpenDoc *doc = request_doc(json);
+    JsonBuffer response;
+    json_buffer_init(&response, 4096);
+    LspSemantic s;
+    memset(&s, 0, sizeof(s));
+
+    if (doc && doc->text) {
+        s.text = doc->text;
+        s.line_count = count_doc_lines(doc);
+        s.line_starts = malloc(sizeof(int) * (size_t)s.line_count);
+        s.tokens = lsp_tokenize(doc->text, &s.count);
+        if (!s.line_starts) {
+            s.failed = true;
+        } else {
+            int line = 0;
+            s.line_starts[0] = 0;
+            for (const char *p = doc->text; *p; p++) {
+                if (*p == '\n' && line + 1 < s.line_count) s.line_starts[++line] = (int)(p - doc->text + 1);
+            }
+            semantic_collect(&s);
+            semantic_classify(&s);
         }
     }
 
-    if (!append_json(response, response_size, &offset, "]}}")) {
-        response[0] = '\0';
-        offset = 0;
-        append_json(response, response_size, &offset,
-                    "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32603,"
-                    "\"message\":\"Semantic token response too large\"}}", id);
+    json_buffer_appendf(&response, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"data\":[", id);
+    if (!s.failed) {
+        for (int i = 0; i < s.data_count; i++) {
+            json_buffer_appendf(&response, i == 0 ? "%d" : ",%d", s.data[i]);
+        }
     }
-    write_response(response);
-    free(response);
+    json_buffer_append(&response, "]}}");
+    write_buffer_response(&response, id);
+    json_buffer_free(&response);
+    free(s.tokens);
+    free(s.line_starts);
+    free(s.data);
+    free(s.structs.items);
+    free(s.enums.items);
+    free(s.functions.items);
+    free(s.constants.items);
+    free(s.namespaces.items);
+    free(s.types.items);
 }
 
 /* Converts a file:// URI to a local path, decoding %XX escapes. Returns
@@ -2023,108 +2656,165 @@ static bool uri_to_path(const char *uri, char *out, size_t out_size) {
     return true;
 }
 
+/* A file:// URI for a local path, for errors that point into another file
+   such as an imported module. */
+static void path_to_uri(const char *path, JsonBuffer *out) {
+    json_buffer_append(out, "file://");
+    if (path[0] != '/') json_buffer_append(out, "/");
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        unsigned char c = *p == '\\' ? '/' : *p;
+        if (isalnum(c) || strchr("/._-~:", c)) {
+            json_buffer_append_bytes(out, (const char *)&c, 1);
+        } else {
+            json_buffer_appendf(out, "%%%02X", (unsigned int)c);
+        }
+    }
+}
+
+/* The UTF-16 range of `length` bytes from byte `column` (1-based) of line
+   `line` (1-based) of the document; the whole line when column is 0. */
+static void diagnostic_range(OpenDoc *doc, int line, int column, int length,
+                             int *start, int *end) {
+    char text[2048];
+    *start = 0;
+    *end = 1;
+    if (line <= 0 || !copy_doc_line(doc, line - 1, text, sizeof(text))) return;
+    size_t text_length = strlen(text);
+    if (column <= 0) {
+        size_t first = 0;
+        while (first < text_length && (text[first] == ' ' || text[first] == '\t')) first++;
+        *start = utf16_units_for_bytes(text, first);
+        *end = utf16_units_for_bytes(text, text_length);
+    } else {
+        size_t from = (size_t)column - 1;
+        if (from > text_length) from = text_length;
+        size_t to = from + (size_t)(length > 0 ? length : 1);
+        if (to > text_length) to = text_length;
+        *start = utf16_units_for_bytes(text, from);
+        *end = utf16_units_for_bytes(text, to);
+    }
+    if (*end <= *start) *end = *start + 1;
+}
+
+static bool same_path(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        char x = *a == '\\' ? '/' : *a;
+        char y = *b == '\\' ? '/' : *b;
+#ifdef _WIN32
+        x = (char)tolower((unsigned char)x);
+        y = (char)tolower((unsigned char)y);
+#endif
+        if (x != y) return false;
+    }
+    return *a == *b;
+}
+
+/* Compiles the document and publishes its errors with exact ranges. An
+   error in an imported module shows at the import, which links to it. */
 static void publish_diagnostics(OpenDoc *doc) {
     if (!doc->text) return;
 
-    FILE *error_stream = tmpfile();
-    if (!error_stream) return;
-    int fd = fileno(error_stream);
-    int old_stderr = dup(STDERR_FILENO);
-    if (fd == -1 || old_stderr == -1 || dup2(fd, STDERR_FILENO) == -1) {
-        if (old_stderr != -1) close(old_stderr);
-        fclose(error_stream);
-        return;
-    }
-
     VM *vm = calloc(1, sizeof(VM));
-    if (!vm) {
-        dup2(old_stderr, STDERR_FILENO);
-        close(old_stderr);
-        fclose(error_stream);
-        return;
-    }
+    if (!vm) return;
     vm_init(vm);
+    vm->suppress_error_output = true;
     /* Compiling under the file's own path lets its imports resolve the way
        they do when the script runs. */
     char path[1024];
-    ObjFunction *func = uri_to_path(doc->uri, path, sizeof(path))
-        ? vm_compile_named(vm, doc->text, path)
-        : vm_compile(vm, doc->text);
+    const char *name = uri_to_path(doc->uri, path, sizeof(path)) ? path : "<script>";
+    vm_compile_named(vm, doc->text, name);
 
-    fflush(stderr);
-    dup2(old_stderr, STDERR_FILENO);
-    close(old_stderr);
+    JsonBuffer json;
+    json_buffer_init(&json, 4096);
+    json_buffer_append(&json, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                              "\"params\":{\"uri\":");
+    json_buffer_append_string(&json, doc->uri);
+    json_buffer_append(&json, ",\"diagnostics\":[");
 
-    rewind(error_stream);
-    size_t n = 0;
-    n = fread(compiler_err_buf, 1, sizeof(compiler_err_buf) - 1, error_stream);
-    fclose(error_stream);
-    compiler_err_buf[n] = '\0';
-
-    char *err_output = compiler_err_buf;
-    char diag_json[MAX_CAPTURE];
-    int offset = 0;
     bool first = true;
+    int count = vm_compile_error_count(vm);
+    for (int i = 0; i < count; i++) {
+        MgCompileError error;
+        if (!vm_compile_error(vm, i, &error)) continue;
+        /* Errors inside an imported module are reported at its import. */
+        if (error.file[0] && !same_path(error.file, name)) continue;
+        int start, end;
+        diagnostic_range(doc, error.line, error.column, error.length, &start, &end);
+        int line = error.line > 0 ? error.line - 1 : 0;
 
-    char escaped_uri[2048];
-    json_escape(doc->uri, escaped_uri, sizeof(escaped_uri));
-    append_json(diag_json, sizeof(diag_json), &offset,
-        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
-        "\"params\":{\"uri\":\"%s\",\"diagnostics\":[", escaped_uri);
-
-    if (!func && err_output[0]) {
-        const char *line_start = err_output;
-        while (*line_start) {
-            int line = 0;
-            const char *msg_pos = strstr(line_start, "Error");
-            if (msg_pos && sscanf(line_start, "[line %d]", &line) == 1) {
-                const char *colon = strchr(msg_pos, ':');
-                if (colon) {
-                    colon++;
-                    while (*colon == ' ') colon++;
-                    char msg_buf[1024];
-                    int i = 0;
-                    while (colon[i] && colon[i] != '\n' && i < 1023) {
-                        msg_buf[i] = colon[i]; i++;
-                    }
-                    msg_buf[i] = '\0';
-                    append_lsp_diagnostic(diag_json, sizeof(diag_json), &offset, &first,
-                                          line - 1, 0, 1000, 1, msg_buf);
-                }
-            }
-            const char *nl = strchr(line_start, '\n');
-            if (!nl) break;
-            line_start = nl + 1;
+        JsonBuffer message;
+        json_buffer_init(&message, 256);
+        json_buffer_append(&message, error.message);
+        if (error.hint[0]) {
+            json_buffer_append(&message, "\nhint: ");
+            json_buffer_append(&message, error.hint);
         }
-    }
 
-    append_json(diag_json, sizeof(diag_json), &offset, "]}}");
+        if (!first) json_buffer_append(&json, ",");
+        first = false;
+        json_buffer_appendf(&json,
+            "{\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+            "\"end\":{\"line\":%d,\"character\":%d}},\"severity\":1,"
+            "\"source\":\"magnesium\",\"message\":", line, start, line, end);
+        json_buffer_append_string(&json, message.failed ? error.message : message.data);
+        json_buffer_free(&message);
+
+        if (error.related_line > 0 && error.related_label[0]) {
+            bool here = same_path(error.related_file, name);
+            int related_start = 0, related_end = 1;
+            if (here) {
+                diagnostic_range(doc, error.related_line, error.related_column,
+                                 error.related_length, &related_start, &related_end);
+            } else if (error.related_column > 0) {
+                related_start = error.related_column - 1;
+                related_end = related_start + (error.related_length > 0 ? error.related_length : 1);
+            }
+            json_buffer_append(&json, ",\"relatedInformation\":[{\"location\":{\"uri\":");
+            if (here) {
+                json_buffer_append_string(&json, doc->uri);
+            } else {
+                JsonBuffer uri;
+                json_buffer_init(&uri, 256);
+                path_to_uri(error.related_file, &uri);
+                json_buffer_append_string(&json, uri.failed ? "" : uri.data);
+                json_buffer_free(&uri);
+            }
+            json_buffer_appendf(&json,
+                ",\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+                "\"end\":{\"line\":%d,\"character\":%d}}},\"message\":",
+                error.related_line - 1, related_start, error.related_line - 1, related_end);
+            json_buffer_append_string(&json, error.related_label);
+            json_buffer_append(&json, "}]");
+        }
+        json_buffer_append(&json, "}");
+    }
+    json_buffer_append(&json, "]}}");
 
     vm_free(vm);
     free(vm);
-    write_response(diag_json);
+    if (!json.failed) write_response(json.data);
+    json_buffer_free(&json);
 }
 
-static void handle_initialize(int id) {
+static void handle_initialize(const char *id) {
     char resp[8192];
     snprintf(resp, sizeof(resp),
-        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{"
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{"
         "\"capabilities\":{"
         "\"textDocumentSync\":{"
         "\"openClose\":true,"
         "\"change\":1,"
         "\"save\":true"
         "},"
-        "\"completionProvider\":{\"resolveProvider\":false,\"triggerCharacters\":[\".\",\"<\",\":\",\"!\",\"\\\"\"]},"
+        "\"completionProvider\":{\"resolveProvider\":false,\"triggerCharacters\":[\".\",\":\",\"!\",\"\\\"\"]},"
         "\"hoverProvider\":true,"
         "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
         "\"documentSymbolProvider\":true,"
         "\"definitionProvider\":true,"
         "\"renameProvider\":true,"
         "\"documentFormattingProvider\":true,"
-        "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":["
-        "\"keyword\",\"variable\",\"function\",\"module\",\"property\",\"struct\",\"enum\","
-        "\"string\",\"number\",\"null\",\"comment\",\"operator\"],\"tokenModifiers\":[]},"
+        "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[" LSP_SEMANTIC_TOKEN_TYPES "],"
+        "\"tokenModifiers\":[" LSP_SEMANTIC_TOKEN_MODIFIERS "]},"
         "\"full\":true}"
         "},\"serverInfo\":{\"name\":\"Magnesium Language Server\","
         "\"version\":\"" MG_VERSION_STRING "\"}}}", id);
@@ -2179,13 +2869,112 @@ static void handle_did_close(const char *json) {
     free(uri);
 }
 
-static void handle_shutdown(int id) {
+static void handle_shutdown(const char *id) {
     char resp[256];
-    snprintf(resp, sizeof(resp), "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":null}", id);
+    snprintf(resp, sizeof(resp), "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":null}", id);
     write_response(resp);
 }
 
-bool mg_lsp_run(void) {
+static void handle_unknown_request(const char *id, const char *method) {
+    JsonBuffer response;
+    json_buffer_init(&response, 256);
+    json_buffer_appendf(&response,
+        "{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":", id);
+    JsonBuffer message;
+    json_buffer_init(&message, 128);
+    json_buffer_append(&message, "Method not found: ");
+    json_buffer_append(&message, method);
+    json_buffer_append_string(&response, message.failed ? "Method not found" : message.data);
+    json_buffer_free(&message);
+    json_buffer_append(&response, "}}");
+    write_buffer_response(&response, id);
+    json_buffer_free(&response);
+}
+
+/* The request id exactly as the client wrote it, a number or a string, so
+   the response can echo it. Returns false for a notification, which has
+   none. */
+static bool extract_id(const char *json, char *out, size_t out_size) {
+    const char *pos = strstr(json, "\"id\"");
+    if (!pos) return false;
+    pos += 4;
+    while (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n') pos++;
+    if (*pos != ':') return false;
+    pos++;
+    while (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n') pos++;
+    const char *end = pos;
+    if (*pos == '"') {
+        end++;
+        while (*end && *end != '"') {
+            if (*end == '\\' && end[1]) end++;
+            end++;
+        }
+        if (*end != '"') return false;
+        end++;
+    } else if (*pos == '-' || isdigit((unsigned char)*pos)) {
+        end++;
+        while (isdigit((unsigned char)*end)) end++;
+    } else {
+        return false;
+    }
+    size_t length = (size_t)(end - pos);
+    if (length == 0 || length >= out_size) return false;
+    memcpy(out, pos, length);
+    out[length] = '\0';
+    return true;
+}
+
+static bool lsp_shutdown_requested = false;
+
+void mg_lsp_set_sink(MgLspSink sink, void *userdata) {
+    lsp_sink = sink;
+    lsp_sink_userdata = userdata;
+}
+
+void mg_lsp_reset(void) {
+    for (int i = 0; i < open_doc_count; i++) free(open_docs[i].text);
+    memset(open_docs, 0, sizeof(open_docs));
+    open_doc_count = 0;
+    lsp_shutdown_requested = false;
+}
+
+int mg_lsp_handle_message(const char *msg) {
+    char id[128];
+    bool has_id = extract_id(msg, id, sizeof(id));
+    if (!has_id) snprintf(id, sizeof(id), "null");
+    char *method = extract_string(msg, "method");
+    /* A response to a request from the server, which never sends one. */
+    if (!method) return -1;
+
+    int exit_code = -1;
+    if (strcmp(method, "initialize") == 0) handle_initialize(id);
+    else if (strcmp(method, "textDocument/didOpen") == 0) handle_did_open(msg);
+    else if (strcmp(method, "textDocument/didChange") == 0) handle_did_change(msg);
+    else if (strcmp(method, "textDocument/didClose") == 0) handle_did_close(msg);
+    else if (strcmp(method, "textDocument/completion") == 0) handle_completion(msg, id);
+    else if (strcmp(method, "textDocument/hover") == 0) handle_hover(msg, id);
+    else if (strcmp(method, "textDocument/signatureHelp") == 0) handle_signature_help(msg, id);
+    else if (strcmp(method, "textDocument/documentSymbol") == 0) handle_document_symbols(msg, id);
+    else if (strcmp(method, "textDocument/definition") == 0) handle_definition(msg, id);
+    else if (strcmp(method, "textDocument/rename") == 0) handle_rename(msg, id);
+    else if (strcmp(method, "textDocument/formatting") == 0) handle_formatting(msg, id);
+    else if (strcmp(method, "textDocument/semanticTokens/full") == 0) handle_semantic_tokens(msg, id);
+    else if (strcmp(method, "shutdown") == 0) {
+        lsp_shutdown_requested = true;
+        handle_shutdown(id);
+    } else if (strcmp(method, "exit") == 0) {
+        /* The spec: exit with 0 after a shutdown request, else 1. */
+        exit_code = lsp_shutdown_requested ? 0 : 1;
+    } else if (has_id) {
+        handle_unknown_request(id, method);
+    }
+    /* Other notifications, such as initialized and $/cancelRequest, need
+       no answer. */
+    free(method);
+    return exit_code;
+}
+
+int mg_lsp_run(void) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -2193,26 +2982,10 @@ bool mg_lsp_run(void) {
     while (true) {
         char *msg = read_message();
         if (!msg) break;
-        int id = extract_int(msg, "id");
-        char *method = extract_string(msg, "method");
-        if (method) {
-            if (strcmp(method, "initialize") == 0) handle_initialize(id);
-            else if (strcmp(method, "textDocument/didOpen") == 0) handle_did_open(msg);
-            else if (strcmp(method, "textDocument/didChange") == 0) handle_did_change(msg);
-            else if (strcmp(method, "textDocument/didClose") == 0) handle_did_close(msg);
-            else if (strcmp(method, "textDocument/completion") == 0) handle_completion(msg, id);
-            else if (strcmp(method, "textDocument/hover") == 0) handle_hover(msg, id);
-            else if (strcmp(method, "textDocument/signatureHelp") == 0) handle_signature_help(msg, id);
-            else if (strcmp(method, "textDocument/documentSymbol") == 0) handle_document_symbols(msg, id);
-            else if (strcmp(method, "textDocument/definition") == 0) handle_definition(msg, id);
-            else if (strcmp(method, "textDocument/rename") == 0) handle_rename(msg, id);
-            else if (strcmp(method, "textDocument/formatting") == 0) handle_formatting(msg, id);
-            else if (strcmp(method, "textDocument/semanticTokens/full") == 0) handle_semantic_tokens(msg, id);
-            else if (strcmp(method, "shutdown") == 0) handle_shutdown(id);
-            else if (strcmp(method, "exit") == 0) { free(method); free(msg); exit(0); }
-            free(method);
-        }
+        int exit_code = mg_lsp_handle_message(msg);
         free(msg);
+        if (exit_code >= 0) return exit_code;
     }
-    return true;
+    /* The client went away without asking the server to exit. */
+    return lsp_shutdown_requested ? 0 : 1;
 }

@@ -13,7 +13,7 @@ fn main() {
 
     vm.register_native_fn("rust_greet", 1, |ctx: NativeContext| {
         let name = ctx.arg_string(0).unwrap_or("world");
-        println!("Hello, {}! You called Rust from Magnesium.", name);
+        println!("Hello, {}! This line comes from Rust.", name);
         Value::null()
     })
     .unwrap();

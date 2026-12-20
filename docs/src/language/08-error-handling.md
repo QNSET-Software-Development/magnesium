@@ -43,7 +43,7 @@ fn require_port(config)
         return null, Err("KeyError", "Key not found: port")
     end
 
-    return config<"port">
+    return config["port"]
 end
 ```
 
@@ -85,7 +85,7 @@ For lookups:
 
 ```magnesium
 fn require_name(player)
-    return player<"name">?
+    return player.name?
 end
 ```
 
@@ -160,16 +160,21 @@ Some errors are not values at all. They stop the program with a message, a trace
 
 - calling `error(message)`, or `assert(condition, message)` with a false condition;
 - operations on the wrong kinds of values, such as `"n" + 1`, calling a number, or setting a field on an array;
-- too many nested calls (`Stack overflow.`);
+- too many nested calls (`Stack overflow: more than 256 calls are running at once.`);
 - a deadline or memory limit set by the host application.
 
 ```text
-Arithmetic expected numbers, got string. To join text, use + with two strings.
-[line 4] in add()
-[line 19] in game.mg()
+error[RuntimeError]: Arithmetic needs numbers, but got a string ("n").
+ --> game.mg:2:17
+  |
+2 |     let sum = a + b
+  |                 ^
+  = hint: To join text, turn the other value into a string with tostring(x).
+  at add (game.mg:2:17)
+  at <script> (game.mg:6:7)
 ```
 
-An operator error names the kind of operation, arithmetic or comparison, and the types that were wrong; the first trace line gives the line it happened on.
+An operator error names the kind of operation, arithmetic or comparison, and the values that were wrong, and marks the operator. The `at` lines list the calls that led there, innermost first, each with its file, line and column.
 
 `try` does not catch these; they are for mistakes in the program, not expected failures. Code running in a coroutine or a `vm.spawn` child is the exception: when it stops, the caller gets an error value from `coroutine.resume` or `vm.join` instead.
 
@@ -181,7 +186,7 @@ Plain lookup still returns `null` for missing keys or indexes. Use plain lookup 
 
 | Expression | Plain result on failure | `?` result on failure |
 | --- | --- | --- |
-| `dict<key>` | `null` | passes on `Err("KeyError", ...)` |
+| `dict[key]` | `null` | passes on `Err("KeyError", ...)` |
 | `array[index]` | `null` | passes on `Err("IndexError", ...)` |
 | `string[index]` | `null` | passes on `Err("IndexError", ...)` |
 | `fallible_call()` | `null` | passes on the call's error |

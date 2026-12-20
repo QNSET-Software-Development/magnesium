@@ -1,0 +1,6 @@
+error: Expected digits after the 'e' in a number.
+ --> tests/test_error_number_literal.mg:2:7
+  |
+2 | print(1e)
+  |       ^^
+  = hint: For example: 1e6 or 2.5e-3.

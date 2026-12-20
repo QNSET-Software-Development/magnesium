@@ -7,7 +7,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,11 +21,39 @@ namespace mg {
 class GcRoot;
 class Vm;
 
+// The version of the runtime this program runs with, such as "1.3.0", the
+// same as major * 10000 + minor * 100 + patch, and the bytecode format it
+// reads and writes. A .mgc file loads only in a runtime with the same format.
+inline std::string version() { return mg_version(); }
+inline int version_number() { return mg_version_number(); }
+inline uint32_t bytecode_format() { return mg_bytecode_format(); }
+
+// Where a script is when the VM calls its hook (see Vm::set_hook).
+struct HookInfo {
+    uint64_t ticks;        // one tick per call and per loop iteration
+    std::string function;  // named as in error traces
+    std::string file;
+    int line;
+    int depth;             // frames on the call stack
+};
+
+// Returns the canonical name and source of a module, or nullopt to let the
+// VM search files as usual (see Vm::set_module_resolver).
+using ModuleResolver = std::function<std::optional<std::pair<std::string, std::string>>(
+    const std::string& importer, const std::string& path)>;
+// Returns false to stop the script (see Vm::set_hook).
+using Hook = std::function<bool(const HookInfo& info, Vm& vm)>;
+
 namespace detail {
 // The VM a CancelHandle reaches; the Vm clears it before freeing the VM.
 struct CancelTarget {
     std::mutex lock;
     ::VM* vm;
+};
+
+struct HookWrap {
+    std::shared_ptr<VmControl> vm_control;
+    Hook fn;
 };
 } // namespace detail
 
@@ -71,7 +102,8 @@ public:
     Vm& operator=(const Vm&) = delete;
     Vm(Vm&& other) noexcept
         : raw_(other.raw_), control_(std::move(other.control_)),
-          cancel_(std::move(other.cancel_)) {
+          cancel_(std::move(other.cancel_)), resolver_(std::move(other.resolver_)),
+          hook_(std::move(other.hook_)) {
         other.raw_ = nullptr;
         if (control_) {
             control_->owner = this;
@@ -85,6 +117,8 @@ public:
             other.raw_ = nullptr;
             control_ = std::move(other.control_);
             cancel_ = std::move(other.cancel_);
+            resolver_ = std::move(other.resolver_);
+            hook_ = std::move(other.hook_);
             if (control_) {
                 control_->owner = this;
                 control_->raw = raw_;
@@ -298,14 +332,198 @@ public:
         return trace ? std::string(trace) : "";
     }
     int32_t last_error_line() const { return vm_last_error_line(raw_); }
+    // The 1-based byte column of the last error, or 0 when unknown.
+    int32_t last_error_column() const { return vm_last_error_column(raw_); }
+    // How to fix the last error, or "" when there is no hint.
+    std::string last_error_hint() const {
+        const char* hint = vm_last_error_hint(raw_);
+        return hint ? std::string(hint) : "";
+    }
+
+    // One error of a failed compile. Lines and columns are 1-based, columns
+    // and lengths count bytes, and 0 means unknown; related_line is 0 when
+    // there is no second place, such as where an unclosed bracket opened.
+    struct CompileError {
+        std::string file;
+        int32_t line = 0;
+        int32_t column = 0;
+        int32_t length = 0;
+        std::string message;
+        std::string label;
+        std::string hint;
+        std::string related_file;
+        int32_t related_line = 0;
+        int32_t related_column = 0;
+        int32_t related_length = 0;
+        std::string related_label;
+    };
+
+    // Every error of the last compile that failed; empty after one that worked.
+    std::vector<CompileError> compile_errors() const {
+        std::vector<CompileError> errors;
+        int32_t count = vm_compile_error_count(raw_);
+        for (int32_t i = 0; i < count; i++) {
+            MgCompileError raw_error;
+            if (!vm_compile_error(raw_, i, &raw_error)) continue;
+            CompileError error;
+            error.file = raw_error.file;
+            error.line = raw_error.line;
+            error.column = raw_error.column;
+            error.length = raw_error.length;
+            error.message = raw_error.message;
+            error.label = raw_error.label;
+            error.hint = raw_error.hint;
+            error.related_file = raw_error.related_file;
+            error.related_line = raw_error.related_line;
+            error.related_column = raw_error.related_column;
+            error.related_length = raw_error.related_length;
+            error.related_label = raw_error.related_label;
+            errors.push_back(std::move(error));
+        }
+        return errors;
+    }
     void clear_error() { if (raw_) vm_clear_error(raw_); }
 
     int32_t frame_count() const { return vm_frame_count(raw_); }
     int32_t stack_top() const { return vm_stack_top(raw_); }
     size_t bytes_allocated() const { return vm_bytes_allocated(raw_); }
 
+    // The most memory the VM has had allocated at once since it was created
+    // or the peak was last reset.
+    size_t peak_bytes_allocated() const { return vm_peak_bytes_allocated(raw_); }
+    void reset_peak_bytes_allocated() { vm_reset_peak_bytes_allocated(raw_); }
+
+    // Calls a Magnesium function, or a native function, with `args`, under
+    // the VM's deadline, cancellation and memory limit; the values it
+    // returned go to `results` when it is not null. It also works from inside
+    // a native function while a script runs: then a failure is returned and
+    // cleared from the VM, so the callback decides what happens next (return
+    // ctx.error(...) for a recoverable error, or throw to stop the script).
+    // The results are not rooted; use GcRoot to keep any across allocation.
+    InterpretResult call(Value callable, const std::vector<Value>& args,
+                         std::vector<Value>* results = nullptr) {
+        std::vector<::Value> raw_args;
+        raw_args.reserve(args.size());
+        for (const auto& arg : args) raw_args.push_back(arg.to_raw());
+        ::Value raw_results[256];
+        int count = 0;
+        bool nested = vm_frame_count(raw_) > 0;
+        auto status = vm_call(raw_, callable.to_raw(), static_cast<int>(raw_args.size()),
+                              raw_args.data(), raw_results, 256, &count);
+        return finish_host_call(status, raw_results, count, results, nested);
+    }
+
+    // Resumes a coroutine (made with coroutine.create) until it yields,
+    // returns or fails. On success the yielded or returned values go to
+    // `results`, and *finished (when not null) says whether it returned.
+    // Errors are handled as in call().
+    InterpretResult resume(Value coroutine, std::vector<Value>* results = nullptr,
+                           bool* finished = nullptr) {
+        ::Value raw_results[256];
+        int count = 0;
+        bool nested = vm_frame_count(raw_) > 0;
+        auto status = vm_resume(raw_, coroutine.to_raw(), raw_results, 256, &count);
+        if (finished) *finished = status == ::InterpretResult::INTERPRET_OK;
+        if (status == ::InterpretResult::INTERPRET_YIELD) status = ::InterpretResult::INTERPRET_OK;
+        return finish_host_call(status, raw_results, count, results, nested);
+    }
+
+    // Loads a .mgc image from memory, with the same checks as
+    // load_bytecode(); on failure last_error_message() says why.
+    std::optional<::ObjFunction*> load_bytecode_from_memory(const void* data, size_t size) {
+        auto* fn = vm_load_bytecode_from_memory(raw_, data, size);
+        return fn ? std::optional<::ObjFunction*>(fn) : std::nullopt;
+    }
+
+    // Asks `resolver` first for every import compiled from now on, in sandbox
+    // mode too. The canonical name it returns is the module's key in the
+    // module cache; a scheme of its own, such as "plugin:tools/brush", keeps
+    // it apart from file paths. A resolver that throws fails the import.
+    void set_module_resolver(ModuleResolver resolver) {
+        auto next = std::make_unique<ModuleResolver>(std::move(resolver));
+        vm_set_module_resolver(raw_, resolver_trampoline, next.get());
+        resolver_ = std::move(next);
+    }
+    void clear_module_resolver() {
+        vm_set_module_resolver(raw_, nullptr, nullptr);
+        resolver_.reset();
+    }
+
+    // Drops a module (or every module) from the cache, so the next import of
+    // it runs the module again. Returns false if it was not cached.
+    bool forget_module(const std::string& canonical_name) {
+        auto cn = cstr(canonical_name);
+        return cn && vm_forget_module(raw_, cn->c_str());
+    }
+    bool forget_all_modules() { return vm_forget_module(raw_, nullptr); }
+
+    // Calls `hook` every `interval` ticks (one tick per call and per loop
+    // iteration), at calls and loop iterations rather than on every line.
+    // Ticks depend only on the script and its input, so a tick budget stops a
+    // script at the same point on every machine. The hook returns false to
+    // stop the script, with the error it raised with raise_error() or else a
+    // HookError; a hook that throws stops it with a HookError.
+    void set_hook(uint32_t interval, Hook hook) {
+        auto next = std::make_unique<detail::HookWrap>(detail::HookWrap{control_, std::move(hook)});
+        vm_set_hook(raw_, hook_trampoline, interval, next.get());
+        hook_ = std::move(next);
+    }
+    void clear_hook() {
+        vm_set_hook(raw_, nullptr, 0, nullptr);
+        hook_.reset();
+    }
+    uint64_t ticks() const { return vm_ticks(raw_); }
+
+    // Raises a runtime error with an error kind; the running script stops
+    // when control returns to it.
+    void raise_error(const std::string& kind, const std::string& message) {
+        vm_raise_error(raw_, kind.c_str(), message.c_str());
+    }
+
 private:
     friend class GcRoot;
+
+    InterpretResult finish_host_call(::InterpretResult status, const ::Value* raw_results,
+                                     int count, std::vector<Value>* results, bool nested) {
+        if (status != ::InterpretResult::INTERPRET_OK) {
+            auto result = InterpretResult::from_raw_with_vm(status, raw_);
+            if (nested) vm_clear_error(raw_);
+            return result;
+        }
+        if (results) {
+            results->clear();
+            int kept = count < 256 ? count : 256;
+            for (int i = 0; i < kept; i++) results->push_back(Value::from_raw(raw_results[i]));
+        }
+        return InterpretResult::ok();
+    }
+
+    static bool resolver_trampoline(::VM* vm, const char* importer, const char* path,
+                                    void* userdata) {
+        auto* resolver = static_cast<ModuleResolver*>(userdata);
+        try {
+            auto module = (*resolver)(importer ? importer : "", path ? path : "");
+            if (!module) return false;
+            vm_provide_module(vm, module->first.c_str(), module->second.data(),
+                              module->second.size());
+            return true;
+        } catch (...) {
+            return true;  // claimed without providing: the import fails
+        }
+    }
+
+    static bool hook_trampoline(::VM* vm, const ::MgHookInfo* info, void* userdata) {
+        auto* wrap = static_cast<detail::HookWrap*>(userdata);
+        if (!wrap->vm_control || !wrap->vm_control->owner) return true;
+        HookInfo copy{info->ticks, info->function ? info->function : "",
+                      info->file ? info->file : "", info->line, info->depth};
+        try {
+            return wrap->fn(copy, *wrap->vm_control->owner);
+        } catch (...) {
+            vm_raise_error(vm, "HookError", "The host's hook threw an exception.");
+            return false;
+        }
+    }
 
     std::optional<std::string> cstr(const std::string& s) {
         if (s.find('\0') != std::string::npos) return std::nullopt;
@@ -330,6 +548,9 @@ private:
     ::VM* raw_;
     std::shared_ptr<VmControl> control_;
     std::shared_ptr<detail::CancelTarget> cancel_;
+    // Destroyed after release() deletes the VM, so it never calls a freed one.
+    std::unique_ptr<ModuleResolver> resolver_;
+    std::unique_ptr<detail::HookWrap> hook_;
 };
 
 // Sets a function the runtime calls with the message when it cannot

@@ -20,13 +20,13 @@ The fastest way to install Magnesium and the VS Code extension:
 **Linux/macOS:**
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/EmeraldStudiosG/magnesium-showcase/main/install.sh)
+bash <(curl -sL https://raw.githubusercontent.com/QNSET-Software-Development/magnesium/main/install.sh)
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/EmeraldStudiosG/magnesium-showcase/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/QNSET-Software-Development/magnesium/main/install.ps1 | iex
 ```
 
 This installs the interpreter, shared library, C header, the `mt` toolchain manager, and the VS Code extension (if VS Code and npm are present).
@@ -38,8 +38,8 @@ Both installers build from the `main` branch; set `MAGNESIUM_BRANCH` to use anot
 Clone the repository, enter it, and build:
 
 ```bash
-git clone https://github.com/EmeraldStudiosG/magnesium-showcase.git
-cd magnesium-showcase
+git clone https://github.com/QNSET-Software-Development/magnesium.git
+cd magnesium
 make
 ```
 

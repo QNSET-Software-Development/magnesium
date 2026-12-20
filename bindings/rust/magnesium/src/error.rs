@@ -42,6 +42,47 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// One compile error, from `Vm::compile_errors`. Lines and columns are
+/// 1-based, columns and lengths count bytes, and 0 means unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileError {
+    pub file: String,
+    pub line: libc::c_int,
+    pub column: libc::c_int,
+    pub length: libc::c_int,
+    pub message: String,
+    /// A short text for the marked code, or "".
+    pub label: String,
+    /// How to fix it, or "".
+    pub hint: String,
+    /// A second place that explains the error, such as where an unclosed
+    /// bracket opened.
+    pub related: Option<RelatedPlace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelatedPlace {
+    pub file: String,
+    pub line: libc::c_int,
+    pub column: libc::c_int,
+    pub length: libc::c_int,
+    pub label: String,
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}: {}",
+            self.file, self.line, self.column, self.message
+        )?;
+        if !self.hint.is_empty() {
+            write!(f, " (hint: {})", self.hint)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum InterpretError {
     CompileError,
@@ -86,11 +127,15 @@ impl MgError {
         let kind = Self::c_str_to_string(sys::vm_last_error_kind(vm));
         MgError {
             raw: std::ptr::null_mut(),
-            kind: if kind.is_empty() { "RuntimeError".to_string() } else { kind },
+            kind: if kind.is_empty() {
+                "RuntimeError".to_string()
+            } else {
+                kind
+            },
             message: Self::c_str_to_string(sys::vm_last_error(vm)),
             file: Self::c_str_to_string(sys::vm_last_error_file(vm)),
             function: Self::c_str_to_string(sys::vm_last_error_function(vm)),
-            hint: String::new(),
+            hint: Self::c_str_to_string(sys::vm_last_error_hint(vm)),
             line: sys::vm_last_error_line(vm),
         }
     }

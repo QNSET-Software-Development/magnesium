@@ -62,6 +62,29 @@ public:
         if (!raw || !key.raw) return false;
         return dict_delete(raw, key.raw);
     }
+
+    // Keys of any value but null and NaN. Two keys are the same key exactly
+    // when Magnesium's == says they are equal, so 1 and 1.0 match.
+    static bool is_valid_key(Value key) { return dict_key_is_valid(key.to_raw()); }
+
+    std::optional<Value> get_value(Value key) const {
+        if (!raw) return std::nullopt;
+        ::Value out;
+        if (dict_get_value(raw, key.to_raw(), &out)) return Value::from_raw(out);
+        return std::nullopt;
+    }
+
+    // Returns false, storing nothing, when the key is not valid.
+    bool set_value(Vm& vm, Value key, Value v) {
+        if (!raw || !dict_key_is_valid(key.to_raw())) return false;
+        dict_set_value(vm.raw_mut(), raw, key.to_raw(), v.to_raw());
+        return true;
+    }
+
+    bool del_value(Value key) {
+        if (!raw) return false;
+        return dict_delete_value(raw, key.to_raw());
+    }
 };
 
 } // namespace mg

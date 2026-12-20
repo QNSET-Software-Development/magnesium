@@ -22,6 +22,23 @@ Output: `0` `1` `2` `3` `4`
 
 Always ensure a loop can exit. Forgetting `break` creates an infinite loop.
 
+## While Loop
+
+Repeat while a condition holds:
+
+```magnesium
+let count = 0
+
+while count < 5
+    print(count)
+    count = count + 1
+end
+```
+
+Output: `0` `1` `2` `3` `4`
+
+`while` checks the condition before every round, so if it is false at the start, the body never runs.
+
 ## For Loop
 
 Count from A to B:
@@ -50,6 +67,20 @@ Output: `1` `2` `3` `4` `5`
 |----------|---------|
 | `..` | Up to but not including |
 | `..=` | Up to and including |
+
+Add `step` to count by something other than 1. A negative step counts down:
+
+```magnesium
+for i in 0..=10 step 5
+    print(i)
+end
+
+for i in 3..=1 step -1
+    print(i)
+end
+```
+
+Output: `0` `5` `10`, then `3` `2` `1`
 
 ## Iterate an Array
 
@@ -128,8 +159,10 @@ Output:
 | Situation | Use |
 |-----------|-----|
 | Repeat until condition | `loop` with `break` |
+| Repeat while a condition holds | `while condition` |
 | Count A to B (exclusive) | `for i in A..B` |
 | Count A to B (inclusive) | `for i in A..=B` |
+| Count by steps, or down | `for i in A..B step S` |
 | Go through a list | `for item in array` |
 | Go through a list with positions | `for i, item in array` |
 | Go through a dict | `for key, value in dict` |
@@ -137,9 +170,9 @@ Output:
 ## Try It
 
 1. Print 1 to 20.
-2. Print even numbers 2 to 100 (hint: `if i % 2 == 0`).
+2. Print even numbers 2 to 100, once with `if i % 2 == 0` and once with `step 2`.
 3. Array of names. Print "Hello, [name]!" for each.
-4. Count down from 10, then print "Liftoff!".
+4. Count down from 10 with `step -1`, then print "Liftoff!".
 5. Multiplication table 1-5 (nested loops).
 
 → [Functions](../language/06-functions.md)

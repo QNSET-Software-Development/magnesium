@@ -86,6 +86,61 @@ impl MgDict {
         }
         unsafe { sys::dict_delete(self.raw.as_ptr(), key.raw()) }
     }
+
+    /// Whether `key` can be a dict key: any value but null and NaN.
+    pub fn is_valid_key(key: &Value) -> bool {
+        unsafe { sys::dict_key_is_valid(key.raw_ref()) }
+    }
+
+    /// Looks up a key of any value. Two keys are the same key exactly when
+    /// Magnesium's `==` says they are equal, so `1` and `1.0` match.
+    pub fn get_value(&self, key: &Value) -> Option<Value> {
+        let root = self.root.as_ref()?;
+        if !key.belongs_to(root.owner()) {
+            return None;
+        }
+        let mut value: sys::Value = 0;
+        let found = unsafe { sys::dict_get_value(self.raw.as_ptr(), key.raw_ref(), &mut value) };
+        if found {
+            Some(Value::from_vm_raw(value, Rc::clone(root.owner())))
+        } else {
+            None
+        }
+    }
+
+    /// Sets a key of any value. Returns whether the key is new; false also
+    /// when the key is not valid (see `is_valid_key`) or belongs to another
+    /// VM, and then nothing is stored.
+    pub fn set_value(vm: &mut Vm, dict: &mut Self, key: &Value, value: &Value) -> bool {
+        let Some(root) = dict.root.as_ref() else {
+            return false;
+        };
+        if !Rc::ptr_eq(root.owner(), &vm.inner)
+            || !key.belongs_to(&vm.inner)
+            || !value.belongs_to(&vm.inner)
+        {
+            return false;
+        }
+        unsafe {
+            sys::dict_set_value(
+                vm.raw_mut(),
+                dict.raw.as_ptr(),
+                key.raw_ref(),
+                value.raw_ref(),
+            )
+        }
+    }
+
+    /// Deletes a key of any value. Returns whether it was there.
+    pub fn delete_value(&mut self, key: &Value) -> bool {
+        let Some(root) = self.root.as_ref() else {
+            return false;
+        };
+        if !key.belongs_to(root.owner()) {
+            return false;
+        }
+        unsafe { sys::dict_delete_value(self.raw.as_ptr(), key.raw_ref()) }
+    }
 }
 
 pub fn new_dict(vm: &mut Vm) -> MgDict {

@@ -1,10 +1,10 @@
 # dict
 
-Dictionary functions. Dicts are dynamic key-value maps where keys are strings. They are not Lua-style tables; arrays and structs are separate runtime types.
+Dictionary functions. Dicts are dynamic key-value maps. A key can be any value but `null` and `nan`, and two keys are the same key exactly when `==` says they are equal (see [Dict Keys](../syntax.md#dict-keys)). They are not Lua-style tables; arrays and structs are separate runtime types.
 
 `dict.require` is the fallible version of `dict.get`. It returns an error object for missing keys and is designed for `?`.
 
-Keys are strings. Passing another value as a key to `dict.has`, `dict.get`, `dict.set` or `dict.delete` is a runtime error. Entries keep the order they were added in.
+`dict.has`, `dict.get`, `dict.delete` and `dict.require` accept any key and find nothing for `null` or `nan`; `dict.set` stops with a runtime error for those two. `dict.keys` returns each key with its own type, so number keys come back as numbers. Entries keep the order they were added in.
 
 An enum is a read-only dict: giving one to `dict.set`, `dict.delete` or `dict.clear`, or as the target of `dict.merge`, is a runtime error. The functions that only read work on enums as on any dict.
 
@@ -15,7 +15,7 @@ Create an empty dict.
 ```magnesium
 let d = dict.new()
 dict.set(d, "name", "Ada")
-print(d<"name">)  // Ada
+print(d["name"])  // Ada
 ```
 
 ## dict.has(d, key)
@@ -45,7 +45,7 @@ Set `key` to `val`. Returns `val`.
 ```magnesium
 let d = dict.new()
 dict.set(d, "x", 10)
-print(d<"x">)  // 10
+print(d["x"])  // 10
 ```
 
 ## dict.delete(d, key)
@@ -104,7 +104,7 @@ Return a shallow copy.
 let original = &<x = 1>
 let copy = dict.clone(original)
 dict.set(copy, "x", 99)
-print(original<"x">)  // 1 (unaffected)
+print(original["x"])  // 1 (unaffected)
 ```
 
 ## dict.merge(target, source)
@@ -115,6 +115,6 @@ Copy all entries from `source` into `target`, overwriting keys `target` already 
 let base = &<x = 1, y = 2>
 let extra = &<y = 20, z = 30>
 dict.merge(base, extra)
-print(base<"y">)  // 20
-print(base<"z">)  // 30
+print(base["y"])  // 20
+print(base["z"])  // 30
 ```

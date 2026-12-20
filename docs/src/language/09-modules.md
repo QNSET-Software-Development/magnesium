@@ -66,7 +66,12 @@ That keeps module names stable if tooling later adds alternate source forms, and
 A path that matches no file is a compile error:
 
 ```text
-[line 1] Error at '"game/playr"': Cannot find module file. Relative paths are searched next to the importing file, then in the module paths, then in the working directory.
+error: Cannot find the module "game/playr".
+ --> main.mg:1:8
+  |
+1 | import "game/playr"
+  |        ^^^^^^^^^^^^ not found
+  = hint: Modules are looked up next to this file, then in the module paths, then in the working directory.
 ```
 
 ## Aliases
@@ -124,7 +129,7 @@ Top-level code runs once on first import:
 let @settings = &< debug = true, version = "1.0" >
 
 export fn get_setting(key)
-    return @settings<key>?
+    return @settings[key]?
 end
 ```
 

@@ -1,0 +1,25 @@
+up:	[0, 3, 6, 9]	[0, 3, 6]	[0]
+up inclusive:	[0, 3, 6, 9]
+down:	[10, 8, 6, 4, 2]
+down inclusive:	[10, 5, 0]
+empty:	0
+single:	1
+tenths:	10	0	0.9
+tenths inclusive:	11	1
+to 0.3:	[0, 0.1, 0.2, 0.3]
+quarters down:	[1, 0.75, 0.5, 0.25, 0]
+from a half:	[0.5, 1.5, 2.5]
+expression step:	[0, 4, 8]
+name:	3
+continue/break step:	[0, 2, 6, 8, 10]
+continue:	25
+continue inclusive:	33
+nested:	99
+with calls:	28
+set plain:	[0, 3, 6, 9]
+set step:	[0, 6, 12, 18]
+set fraction:	[0, 0.25, 1]
+closures:	0	3	6
+lowest:	[-2147483648, -2147483647, -2147483646]
+highest:	2147483646
+highest inclusive:	2

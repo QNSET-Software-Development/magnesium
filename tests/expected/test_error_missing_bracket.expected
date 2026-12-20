@@ -1,0 +1,6 @@
+error: Expected ']' to close the array.
+ --> tests/test_error_missing_bracket.mg:3:22
+  |
+3 | let scores = [1, 2, 3
+  |              - the array starts here
+  |                      ^ expected ']' here

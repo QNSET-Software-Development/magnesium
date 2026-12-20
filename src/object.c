@@ -76,7 +76,7 @@ static double strtod_with_dot(const char *text, size_t length, bool *range_error
         if (text[i] == '.') {
             memcpy(buffer + used, point, point_length);
             used += point_length;
-        } else {
+        } else if (text[i] != '_') {
             buffer[used++] = text[i];
         }
     }
@@ -402,11 +402,12 @@ static void fmt_dict(Formatter *f, ObjDict *dict) {
     bool first = true;
     for (int i = 0; i < dict->entry_count; i++) {
         DictEntry *entry = &dict->entries[i];
-        if (entry->key == NULL || entry->key == TOMBSTONE_KEY) continue;
+        if (entry->key == DICT_DELETED_KEY) continue;
         if (!first) fmt_append(f, ", ", 2);
         first = false;
-        if (is_bare_key(entry->key)) fmt_string(f, entry->key, false);
-        else fmt_quoted(f, entry->key);
+        if (!IS_STRING(entry->key)) format_value_into(f, entry->key, true);
+        else if (is_bare_key(AS_STRING(entry->key))) fmt_string(f, AS_STRING(entry->key), false);
+        else fmt_quoted(f, AS_STRING(entry->key));
         fmt_text(f, " = ");
         format_value_into(f, entry->value, true);
     }
@@ -641,7 +642,7 @@ char string_char_at(ObjString *string, int index) {
 }
 
 bool values_equal(Value a, Value b) {
-    if (a == b) return true;
+    if (a == b) return !IS_NAN_NUMBER(a);
     if (IS_NUMERIC(a) && IS_NUMERIC(b)) return AS_NUMBER(a) == AS_NUMBER(b);
     if (!IS_STRING(a) || !IS_STRING(b)) return false;
 
@@ -1039,16 +1040,59 @@ static bool strings_equal(ObjString *a, ObjString *b) {
     return true;
 }
 
-/* Probe the index table and return the matching entry, or NULL.
-   On return, *indices_slot is always set to the index-table position
-   where the key belongs (empty, tombstone, or matching slot). */
-DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int *indices_slot) {
+/* The form a dict stores `key` in, or false when it cannot be a key: null,
+   which means a missing key, and NaN, which equals nothing. A whole number
+   that fits an int is stored as an int and -0 as 0, so equal numbers are one
+   key whichever way they were made. */
+static bool dict_normalize_key(Value key, Value *out) {
+    if (IS_NULL(key)) return false;
+    if (IS_NUMBER(key)) {
+        double number = AS_DOUBLE(key);
+        if (number != number) return false;
+        if (number >= (double)INT32_MIN && number <= (double)INT32_MAX) {
+            int32_t whole = (int32_t)number;
+            if ((double)whole == number) {
+                *out = INT_VAL(whole);
+                return true;
+            }
+        }
+    }
+    *out = key;
+    return true;
+}
+
+/* A string's own hash, or a mix of the bits of a stored (normalized) key. */
+static uint32_t dict_key_hash(Value key) {
+    if (IS_STRING(key)) return AS_STRING(key)->hash;
+    uint64_t x = (uint64_t)key;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static bool dict_keys_equal(Value a, Value b) {
+    return a == b || (IS_STRING(a) && IS_STRING(b) && strings_equal(AS_STRING(a), AS_STRING(b)));
+}
+
+bool dict_key_is_valid(Value key) {
+    Value normalized;
+    return dict_normalize_key(key, &normalized);
+}
+
+/* Probe the index table for a stored (normalized) key and return the
+   matching entry, or NULL. On return, *indices_slot is always set to the
+   index-table position where the key belongs (empty, tombstone, or
+   matching slot). */
+static DictEntry *dict_find_entry_value(ObjDict *dict, Value key, uint32_t key_hash,
+                                        int *entry_index, int *indices_slot) {
     if (dict->capacity == 0) {
         *entry_index = -1;
         *indices_slot = -1;
         return NULL;
     }
-    uint32_t key_hash = key->hash;
     uint32_t idx = key_hash & (dict->capacity - 1);
     int tombstone_slot = -1;
     for (;;) {
@@ -1061,7 +1105,7 @@ DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int 
             if (tombstone_slot < 0) tombstone_slot = (int)idx;
         } else {
             DictEntry *entry = &dict->entries[slot - 1];
-            if (entry->key == key || (entry->hash == key_hash && strings_equal(entry->key, key))) {
+            if (entry->key == key || (entry->hash == key_hash && dict_keys_equal(entry->key, key))) {
                 *entry_index = slot - 1;
                 *indices_slot = (int)idx;
                 return entry;
@@ -1069,6 +1113,10 @@ DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int 
         }
         idx = (idx + 1) & (dict->capacity - 1);
     }
+}
+
+DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int *indices_slot) {
+    return dict_find_entry_value(dict, OBJ_VAL(key), key->hash, entry_index, indices_slot);
 }
 
 void dict_adjust_capacity(VM *vm, ObjDict *dict, int capacity) {
@@ -1089,7 +1137,7 @@ void dict_adjust_capacity(VM *vm, ObjDict *dict, int capacity) {
     int new_count = 0;
     for (int i = 0; i < dict->entry_count; i++) {
         DictEntry *entry = &dict->entries[i];
-        if (entry->key == NULL || entry->key == TOMBSTONE_KEY) continue;
+        if (entry->key == DICT_DELETED_KEY) continue;
         uint32_t idx = entry->hash & (capacity - 1);
         while (indices[idx] != 0) idx = (idx + 1) & (capacity - 1);
         entries[new_count] = *entry;
@@ -1122,7 +1170,19 @@ bool dict_get(ObjDict *dict, ObjString *key, Value *value) {
     return true;
 }
 
-bool dict_set(VM *vm, ObjDict *dict, ObjString *key, Value value) {
+bool dict_get_value(ObjDict *dict, Value key, Value *value) {
+    Value stored;
+    if (!dict_normalize_key(key, &stored)) return false;
+    int entry_index, indices_slot;
+    DictEntry *entry = dict_find_entry_value(dict, stored, dict_key_hash(stored),
+                                             &entry_index, &indices_slot);
+    if (!entry) return false;
+    *value = entry->value;
+    return true;
+}
+
+/* Sets a stored (normalized) key. Returns whether the key is new. */
+static bool dict_set_entry(VM *vm, ObjDict *dict, Value key, uint32_t key_hash, Value value) {
     if (dict->read_only) return false;
     /* Resize when the active load is too high or the indices table is
        full of active+deleted entries (which would make probing loop). */
@@ -1132,7 +1192,7 @@ bool dict_set(VM *vm, ObjDict *dict, ObjString *key, Value value) {
         dict_adjust_capacity(vm, dict, capacity);
     }
     int entry_index, indices_slot;
-    DictEntry *entry = dict_find_entry(dict, key, &entry_index, &indices_slot);
+    DictEntry *entry = dict_find_entry_value(dict, key, key_hash, &entry_index, &indices_slot);
     bool is_new = (entry == NULL);
     if (is_new) {
         /* Append a new entry. entry_capacity always equals capacity. */
@@ -1142,33 +1202,46 @@ bool dict_set(VM *vm, ObjDict *dict, ObjString *key, Value value) {
         dict->version++;
         entry = &dict->entries[entry_index];
         entry->key = key;
-        entry->hash = key->hash;
+        entry->hash = key_hash;
     }
     entry->value = value;
     /*
      * Cache the dictionary-owned key, not an equal temporary lookup key such
-     * as a rope. Cache pointers are weak and are not traced by GC.
+     * as a rope. Only string keys are cached. Cache pointers are weak and
+     * are not traced by GC.
      */
-    ObjString *stored_key = entry->key;
-    dict->mono_cache_key = stored_key;
-    dict->mono_cache_entry = entry;
-    dict->mono_cache_value = value;
+    Value stored_key = entry->key;
+    if (IS_STRING(stored_key)) {
+        dict->mono_cache_key = AS_STRING(stored_key);
+        dict->mono_cache_entry = entry;
+        dict->mono_cache_value = value;
+    }
     if (((Obj *)dict)->is_old) {
         if (IS_OBJ(value)) gc_write_barrier(vm, (Obj *)dict, value);
-        if (!((Obj *)stored_key)->is_old) {
-            gc_write_barrier(vm, (Obj *)dict, OBJ_VAL(stored_key));
+        if (IS_OBJ(stored_key) && !AS_OBJ(stored_key)->is_old) {
+            gc_write_barrier(vm, (Obj *)dict, stored_key);
         }
     }
     return is_new;
 }
 
-bool dict_delete(ObjDict *dict, ObjString *key) {
+bool dict_set(VM *vm, ObjDict *dict, ObjString *key, Value value) {
+    return dict_set_entry(vm, dict, OBJ_VAL(key), key->hash, value);
+}
+
+bool dict_set_value(VM *vm, ObjDict *dict, Value key, Value value) {
+    Value stored;
+    if (!dict_normalize_key(key, &stored)) return false;
+    return dict_set_entry(vm, dict, stored, dict_key_hash(stored), value);
+}
+
+static bool dict_delete_entry(ObjDict *dict, Value key, uint32_t key_hash) {
     if (dict->read_only || dict->count == 0) return false;
     int entry_index, indices_slot;
-    DictEntry *entry = dict_find_entry(dict, key, &entry_index, &indices_slot);
+    DictEntry *entry = dict_find_entry_value(dict, key, key_hash, &entry_index, &indices_slot);
     if (!entry) return false;
     dict->indices[indices_slot] = TOMBSTONE_IDX;
-    entry->key = TOMBSTONE_KEY;
+    entry->key = DICT_DELETED_KEY;
     entry->hash = 0;
     entry->value = TRUE_VAL;
     dict->count--;
@@ -1177,6 +1250,16 @@ bool dict_delete(ObjDict *dict, ObjString *key) {
     dict->mono_cache_entry = NULL;
     dict->mono_cache_value = NULL_VAL;
     return true;
+}
+
+bool dict_delete(ObjDict *dict, ObjString *key) {
+    return dict_delete_entry(dict, OBJ_VAL(key), key->hash);
+}
+
+bool dict_delete_value(ObjDict *dict, Value key) {
+    Value stored;
+    if (!dict_normalize_key(key, &stored)) return false;
+    return dict_delete_entry(dict, stored, dict_key_hash(stored));
 }
 
 /* ========================================================================

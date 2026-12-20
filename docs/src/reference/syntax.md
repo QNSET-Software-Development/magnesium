@@ -1,6 +1,6 @@
 # Syntax Reference
 
-This page describes the syntax the Magnesium 1.2 compiler accepts.
+This page describes the syntax the Magnesium 1.3 compiler accepts.
 
 ## Comments
 
@@ -36,7 +36,19 @@ const limit = 100
 let a, b = pair()
 ```
 
-`let` creates a mutable binding. `const` creates a binding that cannot be reassigned; assigning to it is a compile error. `let a, b = pair()` binds the values a function returns. Assignment itself has one target, so `a, b = b, a` is not valid.
+`let` creates a mutable binding. `const` creates a binding that cannot be reassigned; assigning to it is a compile error. `let a, b = pair()` binds the values a function returns.
+
+Several names or targets take a list of values, one each, or a single call that returns several values:
+
+```mg
+let x, y = 1, 2
+x, y = y, x            // swaps: every value is computed before any target is assigned
+let value, err = find("key")
+value, err = find("other")
+let first, second = 5  // one value that is not a call: second is null
+```
+
+The number of values must match the number of targets, unless there is one value. Targets are variables, fields (`p.x`) and indexes (`a[i]`), assigned from left to right; a target's own expressions, such as the `i` in `a[i]`, are evaluated when that target is assigned, so `i, a[i] = 1, 9` sets `a[1]`. A compound assignment such as `+=` has one target.
 
 Global declarations use `@`:
 
@@ -109,7 +121,7 @@ Extern declarations emit no bytecode. The host must provide the actual runtime v
 
 | Value | Syntax |
 | --- | --- |
-| Number | `42`, `3.14`, `0.5` |
+| Number | `42`, `3.14`, `6.02e23`, `0xFF`, `1_000_000` |
 | String | `"hello"`, `_"Hello, {name}"` |
 | Bool | `true`, `false` |
 | Null | `null` |
@@ -119,7 +131,16 @@ Extern declarations emit no bytecode. The host must provide the actual runtime v
 | Function literal | `fn(x) return x end` |
 | Error | `Err("Kind", "message")` |
 
-Number literals are decimal digits with an optional fractional part. There are no exponent (`1e3`), hexadecimal (`0x10`) or digit-separator (`1_000`) forms, and a literal cannot start or end with `.`. A negative number is a minus sign applied to a literal. Array and dict literals do not allow a trailing comma.
+A number literal is decimal digits with an optional fractional part and an optional exponent (`1e3`, `2.5e-3`, `1E6`), or hexadecimal digits after `0x` (`0xFF`, `0x1f`). A `_` may stand between two digits to group them: `1_000_000`, `0xFF_FF`, `3.141_592`. A literal cannot start or end with `.`, and a letter cannot follow it directly. A hexadecimal literal must be at most 2^53 (`0x20_0000_0000_0000`), the largest whole number a number holds exactly, and a decimal literal must be below about `1.8e308`. A negative number is a minus sign applied to a literal.
+
+Every list in brackets may end with a comma: array and dict literals, struct literals, call arguments, parameters, enum variants, and the lists in types.
+
+```mg
+let colors = [
+    "red",
+    "green",
+]
+```
 
 ### Strings and Escapes
 
@@ -160,6 +181,7 @@ and  or  not  !                // logical
 - `+` adds two numbers or joins two strings. A number and a string do not mix: `"n" + 1` is a runtime error, so convert with `tostring` or use an interpolated string.
 - `%` is truncated modulo: the result has the sign of the dividend. `-7 % 3` is `-1`, and `7 % -3` is `1` (Lua and Python give `2` and `-2`).
 - Division by zero is not an error: `1 / 0` is `inf`, `-1 / 0` is `-inf`, `0 / 0` is `nan`, and `x % 0` is `nan`.
+- `nan` equals nothing, not even itself: `nan == nan` is `false` and `nan != nan` is `true`, as in IEEE 754 floating point. `array.contains` and `array.index_of` never find it.
 - Only `false` and `null` are false in a condition. `0`, `""` and `[]` are true.
 - There are no bitwise operators, no exponent operator and no integer division operator. `//` always starts a comment.
 
@@ -176,6 +198,14 @@ end
 ```
 
 ```mg,fragment
+while count < 10
+    count += 1
+end
+```
+
+`while` checks its condition before every iteration and stops when it is false or `null`.
+
+```mg,fragment
 loop
     if done then
         break
@@ -183,7 +213,7 @@ loop
 end
 ```
 
-`break` leaves the innermost loop and `continue` starts its next iteration.
+`loop` runs until a `break`. `break` leaves the innermost loop and `continue` starts its next iteration; in a `while` loop, that checks the condition again.
 
 ### Range Loops
 
@@ -198,6 +228,26 @@ end
 ```
 
 `0..10` counts from 0 up to 9, and `0..=10` includes 10. A range can only follow `in` in a `for` loop; anywhere else it is a compile error. A range loop has exactly one variable.
+
+```mg
+for i in 0..10 step 2
+    print(i)        // 0, 2, 4, 6, 8
+end
+
+for i in 10..=0 step -5
+    print(i)        // 10, 5, 0
+end
+
+for x in 0..=1 step 0.25
+    print(x)        // 0, 0.25, 0.5, 0.75, 1
+end
+```
+
+`step` sets how much the variable changes each time. It can be negative, to count down, or a fraction. A range that goes the other way from its step runs no times, and a step of `0` or `nan` is a runtime error. `step` is a keyword only on the line of the range; anywhere else it is an ordinary name.
+
+With a fractional step, each value is worked out from its position, as the start plus a whole number of steps, so rounding does not add up: `0..1 step 0.1` runs 10 times and `0..=1 step 0.1` runs 11 times, ending at exactly `1`.
+
+The body can set the loop variable, and the loop counts on from the value it was given. Setting it to anything but a number is a runtime error.
 
 ### Collection Loops
 
@@ -220,6 +270,16 @@ end
 ```
 
 Over an array, one variable gets each item, and two variables get the zero-based index and the item. Over a dict, one variable gets each key, and two get the key and the value, in insertion order. Looping over anything else is a runtime error.
+
+In every kind of loop, each iteration has its own variables, the loop's and the body's: a closure made in the body keeps the values of the iteration that made it.
+
+```mg
+let getters = []
+for i in 0..3
+    push(getters, fn() return i end)
+end
+print(getters[0](), getters[2]())   // 0 2
+```
 
 ## Functions
 
@@ -264,7 +324,45 @@ Indexes are zero-based whole numbers. Reading past the end gives `null`; `arr[i]
 
 ## Dicts
 
-Dict literals use `&< ... >`, and a lookup puts the key in angle brackets:
+Dict literals use `&< ... >`. A lookup puts the key in brackets, or names it after a dot:
+
+```mg
+let d = &< a = 1, b = 2 >
+let key = "b"
+d["a"]
+d[key]
+d.a
+d["a"]?
+d.a?
+d["c"] = 3
+d.c = 3
+```
+
+`d["a"]` and `d.a` look up the same key. A missing key reads as `null`; `d[key]?` and `d.a?` fail with a `KeyError` instead.
+
+### Dict Keys
+
+A key can be any value except `null` and `nan`. Two keys are the same key exactly when `==` says they are equal:
+
+- numbers by value: `1`, `1.0` and `1e0` are one key, and so are `0` and `-0`;
+- strings by their contents;
+- `true` and `false` by value;
+- arrays, dicts, structs, functions and other objects by identity, so two arrays with the same items are two different keys.
+
+`1`, `"1"` and `true` are three different keys. A dict literal names a key with a name, a string, a number (a negative one too), `true` or `false`; any other key is set with `d[key] = value`:
+
+```mg
+let names = &< 1 = "one", 2 = "two", true = "yes" >
+let p = Point { x = 1, y = 2 }
+let seen = &< >
+seen[p] = true
+```
+
+Storing a `null` or `nan` key is a runtime error, and looking one up finds nothing. Keys keep the order they were added in, and `for key, value in d` gives each key with its own type.
+
+### Angle-Bracket Lookup
+
+`d<key>` is the same lookup as `d[key]`:
 
 ```mg
 let d = &< a = 1, b = 2 >
@@ -274,8 +372,6 @@ d<key>
 d<("a")>
 d<"a">?
 d<"c"> = 3
-d["a"]
-d.a
 ```
 
 `expr<KEY>` is a dict lookup when `KEY` is one operand followed directly by `>`. An operand is:
@@ -284,9 +380,7 @@ d.a
 - optionally followed by any chain of `.name`, `[...]`, `(...)` or another `<operand>`;
 - or any expression in parentheses.
 
-Otherwise `<` means less-than. A key that is an expression needs parentheses: `d<(prefix + "name")>`. Without them, as in `d<prefix + "name">`, the compiler reports an error. A chain like `a < b > c` reads as the lookup `a<b>`; write `a < b and b > c` for two comparisons.
-
-`d["a"]` and `d.a` look up the same key. `&<` only starts a dict literal. A missing key reads as `null`; `d<key>?` fails with a `KeyError` instead. Dict keys are strings.
+Otherwise `<` means less-than. A key that is an expression needs parentheses: `d<(prefix + "name")>`. Without them, as in `d<prefix + "name">`, the compiler reports an error. A chain like `a < b > c` reads as the lookup `a<b>`; write `a < b and b > c` for two comparisons. `&<` only starts a dict literal.
 
 ## Structs
 
@@ -332,19 +426,22 @@ An import gives the module's export dict. Without `as`, the name is the file nam
 
 ```mg
 fn get_value(dict, key)
-    return dict<key>?
+    return dict[key]?
 end
 ```
 
 `?` works on:
 
 ```mg,fragment
+dict[key]?
+dict.key?
 dict<key>?
-dict["key"]?
 array[index]?
 string[index]?
 fallible_call()?
 ```
+
+`dict.key?` is the same lookup as `dict["key"]?`. On a struct, `p.field?` fails with a `FieldError` when the struct has no such field.
 
 On success it gives the value. On failure:
 
@@ -386,11 +483,11 @@ enum Status { Ok, Error, Pending }
 let s = Status.Ok
 ```
 
-An enum is a read-only dict of numbers counting from 0: `Status.Ok` is `0` and `Status<"Pending">` is `2`.
+An enum is a read-only dict of numbers counting from 0: `Status.Ok` is `0` and `Status["Pending"]` is `2`.
 
-- A variant named by a constant (`Status.Ok`, `Status<"Ok">` or `Status["Ok"]`, with or without `?`) compiles to its number. Naming a variant the enum does not have is a compile error.
+- A variant named by a constant (`Status.Ok`, `Status["Ok"]` or `Status<"Ok">`, with or without `?`) compiles to its number. Naming a variant the enum does not have is a compile error.
 - Assigning to an enum, as in `Status.Ok = 5` or `Status[name] = 5`, is a compile error. A write through another variable, or through `dict.set`, `dict.delete`, `dict.clear` or `dict.merge`, is a runtime error.
-- A key known only at run time (`Status<name>`) is an ordinary lookup: `null` when the enum does not have it.
+- A key known only at run time (`Status[name]`) is an ordinary lookup: `null` when the enum does not have it.
 - Variants are plain numbers, so variants of two enums compare by number.
 - If a variant is listed twice, the last one's number counts.
 
@@ -404,7 +501,7 @@ An enum is a read-only dict of numbers counting from 0: `Status.Ok` is `0` and `
 | Arguments in a call | 255 (254 for a method call) |
 | Values a function returns | 255 |
 | Fields in a struct | 255 |
-| Nested calls | 255 (then "Stack overflow.") |
+| Nested calls | 255, then a stack overflow error |
 | Instructions an `if`, loop or error check can jump over | 32,767 |
 | String length | 2,147,483,647 bytes |
 
