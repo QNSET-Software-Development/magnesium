@@ -53,7 +53,7 @@ New programmers should read the tutorial in order:
 | [Variables and Math](basics/02-variables-and-math.md) | Numbers, locals, globals, and operators. |
 | [Text and Booleans](basics/03-text-and-booleans.md) | Strings, interpolation, `true`, `false`, and `null`. |
 | [Making Decisions](basics/04-making-decisions.md) | `if`, `elseif`, `else`, and conditions. |
-| [Loops](basics/05-doing-things-over-and-over.md) | `loop`, `for`, `break`, and `continue`. |
+| [Loops](basics/05-doing-things-over-and-over.md) | `loop`, `while`, `for`, `break`, and `continue`. |
 | [Functions](language/06-functions.md) | Parameters, returns, closures, methods, and `defer`. |
 | [Collections](language/07-collections.md) | Arrays, dicts, structs, enums, and iteration. |
 | [Error Handling](language/08-error-handling.md) | Multi-return errors and the `?` operator. |
@@ -63,4 +63,4 @@ After that, use the [Practical Guide](practical/input-output.md) for common patt
 
 ## Current Status
 
-This book describes Magnesium 1.2. The docs describe the current implementation unless a section clearly says it is a design note, and the [Changelog](CHANGELOG.md) lists what changed between releases. Examples prefer code that is easy to test, easy to benchmark, and explicit about failure.
+This book describes Magnesium 1.3. The docs describe the current implementation unless a section clearly says it is a design note, and the [Changelog](CHANGELOG.md) lists what changed between releases. Examples prefer code that is easy to test, easy to benchmark, and explicit about failure.
