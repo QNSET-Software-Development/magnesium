@@ -1,0 +1,9 @@
+100	0
+&< k0 = 0, k1 = 2, k2 = 4, k3 = 6, k4 = 8 >
+&< k0 = 0, k1 = 2, k2 = 4, k3 = 6 >
+A key was added to a dict while a for loop was going through it.
+A key was added to a dict while a for loop was going through it.
+A key was added to a dict while a for loop was going through it.
+A key was added to a dict while a for loop was going through it.
+10	10
+A key was added to a dict while a for loop was going through it.

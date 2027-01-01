@@ -304,6 +304,69 @@ if [ -z "$FILTER" ] || [[ "$CLI_CHURN_TEST" == *"$FILTER"* ]]; then
     fi
 fi
 
+# The commands that work on scripts instead of running one, on files of their own.
+COMMAND_DIR=""
+
+# test_command NAME EXIT_CODE OUTPUT INPUT ARGUMENT...
+test_command() {
+    local name="$1" expected_exit="$2" expected_output="$3" input="$4"
+    shift 4
+    if [ -n "$FILTER" ] && [[ "$name" != *"$FILTER"* ]]; then
+        return
+    fi
+    local output exit_code
+    set +e
+    output=$(cd "$COMMAND_DIR" && printf '%s' "$input" | timeout "$TIMEOUT" "$BINARY" "$@" 2>&1)
+    exit_code=$?
+    set -e
+    if [ "$exit_code" -eq "$expected_exit" ] && [ "$output" = "$expected_output" ]; then
+        echo -e "  ${GREEN}PASS${RESET}  $name"
+        PASSED=$((PASSED + 1))
+    else
+        echo -e "  ${RED}FAIL${RESET}  $name"
+        FAILED=$((FAILED + 1))
+        ERRORS="$ERRORS\n  - $name: expected exit $expected_exit and another output"
+        if [ "$VERBOSE" -eq 1 ]; then
+            echo "    exit code: $exit_code"
+            printf '%s\n' "$output" | sed 's/^/    | /'
+        fi
+    fi
+}
+
+COMMAND_DIR=$(mktemp -d "${TMPDIR:-/tmp}/magnesium-test.XXXXXX")
+trap 'case "$COMMAND_DIR" in */magnesium-test.??????) rm -rf -- "$COMMAND_DIR" ;; esac' EXIT
+mkdir -p "$COMMAND_DIR/more/expected"
+printf 'assert(true)\n' > "$COMMAND_DIR/test_ok.mg"
+printf 'if true then\nprint(1)\nend\n' > "$COMMAND_DIR/more/test_wrong.mg"
+printf '2\n' > "$COMMAND_DIR/more/expected/test_wrong.expected"
+
+test_command "test_cli_test" 1 "FAIL  more/test_wrong.mg: printed something else
+    Line 1 differs.
+      expected: 2
+      printed:  1
+1 passed, 1 failed" "" test
+test_command "test_cli_test_one" 0 "ok    test_ok.mg
+1 passed" "" test -v test_ok.mg
+test_command "test_cli_fmt_check" 1 "Not formatted: more/test_wrong.mg" "" fmt --check .
+test_command "test_cli_fmt" 0 "Formatted more/test_wrong.mg" "" fmt .
+test_command "test_cli_fmt_done" 0 "" "" fmt --check .
+test_command "test_cli_fmt_stdin" 0 "loop
+    f()
+end" "loop
+f()
+end
+" fmt -
+test_command "test_cli_repl" 0 "42
+\"ab\"" "let x = 2
+fn f(n)
+  return n * x
+end
+f(21)
+\"ab\"
+exit
+1
+" repl
+
 # Summary
 echo "------------------------------------------------"
 TOTAL=$((PASSED + FAILED + SKIPPED))

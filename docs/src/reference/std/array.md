@@ -122,3 +122,28 @@ print(array.slice(items, 1, 3))   // [20, 30]
 print(array.slice(items, 2))      // [30, 40, 50]
 print(array.slice(items, -2))     // [40, 50]
 ```
+
+## array.sort(arr, before?)
+
+Sort `arr` in place and return it. Without a function, the items must be all numbers or all strings: numbers go from low to high, with `nan` last, and strings are ordered byte by byte, as `<` orders them.
+
+```magnesium
+print(array.sort([3, 1, 2]))             // [1, 2, 3]
+print(array.sort(["pear", "fig", "kiwi"]))  // ["fig", "kiwi", "pear"]
+```
+
+`before(a, b)` is called with two items and returns `true` when `a` goes before `b`. It must return `true` or `false`. Items for which neither goes first keep their order.
+
+```magnesium
+struct Player
+    name
+    score
+end
+let players = [Player("Ada", 30), Player("Bo", 50), Player("Cy", 30)]
+array.sort(players, fn(a, b) return a.score > b.score end)
+for player in players
+    print(player.name)   // Bo, Ada, Cy
+end
+```
+
+The function must not change the length of the array.

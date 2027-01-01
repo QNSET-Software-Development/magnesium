@@ -20,6 +20,12 @@ let serverTask: Promise<void> = Promise.resolve();
 let statusItem: vscode.StatusBarItem;
 
 const RESTART_COMMAND = 'magnesium.restartServer';
+const RUN_COMMAND = 'magnesium.run';
+const TEST_COMMAND = 'magnesium.runTests';
+const REPL_COMMAND = 'magnesium.startRepl';
+
+/* The extension's ID before version 3.9.0. Both cannot run at once. */
+const OLD_EXTENSION = 'temporary.magnesium-vscode';
 
 function isMgDoc(document: vscode.TextDocument | undefined): boolean {
     return !!document && document.languageId === 'magnesium';
@@ -97,6 +103,91 @@ async function showStartError(message: string): Promise<void> {
     }
 }
 
+function executableSetting(): string {
+    const config = vscode.workspace.getConfiguration('magnesium');
+    return config.get<string>('executablePath', 'magnesium').trim() || 'magnesium';
+}
+
+/* The magnesium executable, or undefined after showing that it cannot be found.
+   A relative path with a directory part depends on the working directory, so
+   only absolute paths and bare names are checked here. */
+function interpreter(): string | undefined {
+    const command = executableSetting();
+    const relativePath = !path.isAbsolute(command) && /[\\/]/.test(command);
+    if (relativePath || findExecutable(command)) return command;
+    void showStartError(`Cannot find the Magnesium interpreter "${command}". Install Magnesium (mt install), or set magnesium.executablePath in the user settings to the magnesium executable.`);
+    return undefined;
+}
+
+function folderOf(document: vscode.TextDocument | undefined): vscode.WorkspaceFolder | undefined {
+    const folder = document && vscode.workspace.getWorkspaceFolder(document.uri);
+    return folder ?? vscode.workspace.workspaceFolders?.[0];
+}
+
+/* Runs the interpreter in the terminal panel. A task starts a program without a
+   shell, so a path needs no quotes. */
+async function runInterpreter(name: string, args: string[], cwd: string,
+                              folder: vscode.WorkspaceFolder | undefined): Promise<void> {
+    const command = interpreter();
+    if (!command) return;
+    const task = new vscode.Task(
+        { type: 'process' },
+        folder ?? vscode.TaskScope.Global,
+        name,
+        'magnesium',
+        new vscode.ProcessExecution(command, args, { cwd }),
+    );
+    task.presentationOptions = {
+        reveal: vscode.TaskRevealKind.Always,
+        panel: vscode.TaskPanelKind.Dedicated,
+        focus: true,
+        clear: true,
+    };
+    await vscode.tasks.executeTask(task);
+}
+
+async function runFile(uri?: vscode.Uri): Promise<void> {
+    const document = uri
+        ? await vscode.workspace.openTextDocument(uri)
+        : vscode.window.activeTextEditor?.document;
+    if (!document || !isMgDoc(document)) {
+        void vscode.window.showErrorMessage('Open a Magnesium file to run it.');
+        return;
+    }
+    /* A new file gets a name first, and nothing runs when that is cancelled. */
+    if (document.isUntitled || document.isDirty) {
+        if (!await document.save()) return;
+    }
+    const saved = document.isUntitled ? vscode.window.activeTextEditor?.document : document;
+    if (!saved || saved.isUntitled || saved.uri.scheme !== 'file') return;
+    const folder = vscode.workspace.getWorkspaceFolder(saved.uri);
+    const cwd = folder?.uri.fsPath ?? path.dirname(saved.uri.fsPath);
+    await runInterpreter(path.basename(saved.uri.fsPath), [saved.uri.fsPath], cwd, folder);
+}
+
+async function runTests(): Promise<void> {
+    const document = vscode.window.activeTextEditor?.document;
+    const folder = folderOf(document);
+    if (!folder) {
+        void vscode.window.showErrorMessage('Open a folder to run the tests in it.');
+        return;
+    }
+    await vscode.workspace.saveAll(false);
+    await runInterpreter('Tests', ['test'], folder.uri.fsPath, folder);
+}
+
+function startRepl(): void {
+    const command = interpreter();
+    if (!command) return;
+    const terminal = vscode.window.createTerminal({
+        name: 'Magnesium',
+        shellPath: command,
+        shellArgs: ['repl'],
+        cwd: folderOf(vscode.window.activeTextEditor?.document)?.uri,
+    });
+    terminal.show();
+}
+
 async function stopLanguageServer(): Promise<void> {
     const oldClient = client;
     client = undefined;
@@ -113,16 +204,9 @@ async function stopLanguageServer(): Promise<void> {
 async function startLanguageServer(): Promise<void> {
     await stopLanguageServer();
 
-    const config = vscode.workspace.getConfiguration('magnesium');
-    const command = config.get<string>('executablePath', 'magnesium').trim() || 'magnesium';
-
-    /* A relative path with a directory part depends on the server's working
-       directory, so only absolute paths and bare names are checked here. */
-    const relativePath = !path.isAbsolute(command) && /[\\/]/.test(command);
-    if (!relativePath && !findExecutable(command)) {
-        const problem = `Cannot find the Magnesium interpreter "${command}".`;
-        setServerState('stopped', problem);
-        void showStartError(`${problem} Install Magnesium (mt install), or set magnesium.executablePath in the user settings to the magnesium executable.`);
+    const command = interpreter();
+    if (!command) {
+        setServerState('stopped', `Cannot find the Magnesium interpreter "${executableSetting()}".`);
         return;
     }
 
@@ -171,12 +255,31 @@ function restartLanguageServer(): Promise<void> {
     return serverTask;
 }
 
+/* Whether the extension is still installed under its old ID too. */
+function hasOldExtension(): boolean {
+    if (!vscode.extensions.getExtension(OLD_EXTENSION)) return false;
+    void vscode.window.showWarningMessage(
+        'An older Magnesium extension is installed. Uninstall it and reload the window to use this one.',
+        'Uninstall',
+    ).then(async choice => {
+        if (choice !== 'Uninstall') return;
+        await vscode.commands.executeCommand('workbench.extensions.uninstallExtension', OLD_EXTENSION);
+        await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    });
+    return true;
+}
+
 export async function activate(context: vscode.ExtensionContext) {
+    if (hasOldExtension()) return;
+
     statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
     context.subscriptions.push(statusItem);
 
     context.subscriptions.push(
         vscode.commands.registerCommand(RESTART_COMMAND, () => restartLanguageServer()),
+        vscode.commands.registerCommand(RUN_COMMAND, runFile),
+        vscode.commands.registerCommand(TEST_COMMAND, runTests),
+        vscode.commands.registerCommand(REPL_COMMAND, startRepl),
     );
 
     context.subscriptions.push(

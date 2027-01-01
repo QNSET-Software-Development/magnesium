@@ -32,6 +32,16 @@ push(scores, 10)
 push(scores, 20)
 ```
 
+Sort in place, from low to high or with a function that says which item goes first:
+```magnesium
+let points = [30, 10, 20]
+array.sort(points)
+print(points)         // [10, 20, 30]
+
+array.sort(points, fn(a, b) return a > b end)
+print(points)         // [30, 20, 10]
+```
+
 ### Array Lookup
 
 Plain array lookup returns `null` if the index is out of range, negative included:

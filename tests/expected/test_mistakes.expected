@@ -1,0 +1,40 @@
+all fields:	Point { x = 1, y = 2 }
+fewer values:	Point { x = 1, y = null }
+too many: Point has 2 fields, but this call passes 3 values.
+no fields: Empty has 0 fields, but this call passes 1 value.
+a struct in a variable: Point has 2 fields, but this call passes 3 values.
+a struct in a dict: Point has 2 fields, but this call passes 3 values.
+20	20	null	null	null
+b	null
+null	IndexError	An array index must be a whole number, but got 1.5.
+null	IndexError	A string index must be a whole number, but got 0.5.
+null	An array index must be a whole number, but got 0.5.
+null	A string index must be a whole number, but got 2.5.
+set at 0.5: An array index must be a whole number of 0 or more, but got a number (0.5).
+set past the end: An array index must be a whole number of 0 or more, but got a number (7.5).
+string.sub: string.sub() needs a whole number for the end, but got a number (2.5).
+string.repeat: string.repeat() needs a whole number for the count, but got a number (2.5).
+string.char: string.char() needs whole numbers from 0 to 255, but got a number (65.5).
+array.slice: array.slice() needs a whole number for the start, but got a number (0.5).
+array.insert: array.insert() needs a whole number for the index, but got a number (1.5).
+[10, 20, 30]	hel
+a fraction: math.random() needs whole numbers for its bounds, but got a number (2.5).
+nan: math.random() needs whole numbers for its bounds, but got a number (nan).
+infinity: math.random() needs whole numbers for its bounds, but got a number (inf).
+too far apart: math.random() got bounds that are too far apart.
+len: len() needs a string, array or dict, but got a number (5).
+len of null: len() needs a string, array or dict, but got null.
+string.len: string.len() needs a string, but got an array (2 items).
+array.len: array.len() needs an array, but got a string ("ab").
+dict.len: dict.len() needs a dict, but got an array (1 item).
+two results: array.len() needs an array, but got a number (5).
+len in a sum: len() needs a string, array or dict, but got a number (5).
+len as a value: len() needs a string, array or dict, but got a number (5).
+push: push() needs an array, but got a number (5).
+push for its value: push() needs an array, but got null.
+push as a value: push() needs an array, but got a string ("ab").
+array.push: array.push() needs an array, but got a dict (1 key).
+task.run: task.run() needs a function, but got a number (5).
+task.run of a built-in: task.run() needs a function made with 'fn', but got the function print.
+3	2	1	2	1	1
+null	coroutine.create() needs a function made with 'fn', but got the function print.

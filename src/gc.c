@@ -1,25 +1,29 @@
 /* ========================================================================
  * Generational mark-and-sweep collector with tri-color marking. Objects
  * never move. allocate_object (object.c) runs a minor collection when the
- * young generation passes 8 MiB and a major one when the heap passes
- * vm->next_gc.
+ * young generation passes vm->nursery_limit and a major one when the heap
+ * passes vm->next_gc.
+ *
+ * The young objects are listed in vm->young. The others are found by going
+ * through the slabs, whose free slots have size class 0, and the list of
+ * large objects.
  *
  * Minor collection: marks from all roots and from the remembered set but
- * does not trace into old objects. Reachable young objects are promoted to
- * the old generation. Young objects allocated since the previous minor
- * collection are kept once, since native code may still hold them in C
- * locals; other unreachable young objects are freed.
+ * does not trace into old objects. Young objects that were reached move to
+ * the old generation. The others are freed, except those that C code may
+ * still hold in its variables (see protect_unrooted), which stay young.
  *
- * Major collection: moves every young object to the old generation, marks
- * from the roots (again keeping the newest allocations), sweeps the whole
- * heap and sets next_gc to GC_HEAP_GROW_FACTOR times what survived.
+ * Major collection: marks from the roots, again with the objects C code may
+ * hold, sweeps the whole heap and sets both limits from what survived.
+ * Everything left is old.
  *
  * Both kinds clear the inline caches, so no cache entry can match a new
  * object that reuses a freed object's memory.
  *
  * Write barrier: when an old object stores a reference to a young one,
  * gc_write_barrier adds the old object to vm->remembered_set, so a minor
- * collection finds the young object through it.
+ * collection finds the young object through it. For a large array or dict,
+ * gc_write_barrier_slot adds only the slot, to vm->remembered_slots.
  * ======================================================================== */
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,16 +60,27 @@ static void clear_dead_stack(Value *stack, int top, int *size, int capacity) {
 /* ========================================================================
  * Mark Phase
  * ======================================================================== */
-void gc_mark_object(VM *vm, Obj *object) {
+/* Inlined where a loop marks many values. */
+static MG_ALWAYS_INLINE void mark_object(VM *vm, Obj *object) {
     if (!object) return;
     if (vm->minor_gc_active && object->is_old) return;
     if (object->is_marked) return;
     object->is_marked = true;
+    /* Text refers to nothing, and there is a lot of it. */
+    if (object->type == OBJ_STRING && !((ObjString *)object)->is_rope) return;
     push_gray(vm, object);
 }
 
+static MG_ALWAYS_INLINE void mark_value(VM *vm, Value value) {
+    if (IS_OBJ(value)) mark_object(vm, AS_OBJ(value));
+}
+
+void gc_mark_object(VM *vm, Obj *object) {
+    mark_object(vm, object);
+}
+
 void gc_mark_value(VM *vm, Value value) {
-    if (IS_OBJ(value)) gc_mark_object(vm, AS_OBJ(value));
+    mark_value(vm, value);
 }
 
 static void mark_table(VM *vm, Table *table) {
@@ -87,11 +102,11 @@ static void int_str_cache_remove_unmarked(VM *vm, bool minor) {
     for (int i = 0; i < vm->int_str_cache_used_count; i++) {
         uint32_t index = vm->int_str_cache_used[i];
         Obj *string = (Obj *)vm->int_str_cache[index];
-        bool collectable = !minor || (!string->is_old && string->gc_age != 0);
-        if (collectable && !string->is_marked) {
-            vm->int_str_cache[index] = NULL;
-        } else {
+        /* A minor collection leaves the old and the protected ones alone. */
+        if (string->is_marked || (minor && (string->is_old || string->gc_age != 0))) {
             vm->int_str_cache_used[kept++] = index;
+        } else {
+            vm->int_str_cache[index] = NULL;
         }
     }
     vm->int_str_cache_used_count = kept;
@@ -167,6 +182,21 @@ static void mark_roots(VM *vm) {
     }
 }
 
+/* The array or dict may have become smaller since. */
+static void mark_remembered_slot(VM *vm, const RememberedSlot *remembered) {
+    int slot = remembered->slot;
+    if (remembered->object->type == OBJ_ARRAY) {
+        ObjArray *array = (ObjArray *)remembered->object;
+        if (slot < array->count) gc_mark_value(vm, array->items[slot]);
+    } else {
+        ObjDict *dict = (ObjDict *)remembered->object;
+        if (slot < dict->entry_count && dict->entries[slot].key != DICT_DELETED_KEY) {
+            gc_mark_value(vm, dict->entries[slot].key);
+            gc_mark_value(vm, dict->entries[slot].value);
+        }
+    }
+}
+
 static void mark_roots_minor(VM *vm) {
     for (VMRoot *root = vm->host_roots; root; root = root->next) {
         gc_mark_value(vm, root->value);
@@ -237,22 +267,51 @@ static void mark_roots_minor(VM *vm) {
     for (int i = 0; i < vm->remembered_count; i++) {
         blacken_object(vm, vm->remembered_set[i]);
     }
-}
-
-static void protect_newborn_young(VM *vm) {
-    for (Obj *object = vm->young_objects; object; object = object->next) {
-        if (object->gc_age == 0) {
-            blacken_object(vm, object);
-        }
+    for (int i = 0; i < vm->remembered_slot_count; i++) {
+        mark_remembered_slot(vm, &vm->remembered_slots[i]);
     }
 }
 
-static void mark_newborn_young(VM *vm) {
-    for (Obj *object = vm->young_objects; object; object = object->next) {
-        if (object->gc_age == 0) {
+/* What a single instruction may have made and not stored yet, at most. */
+#define UNSTORED_OBJECTS 256
+
+static void protect_range(VM *vm, int from, int to) {
+    for (int i = from < 0 ? 0 : from; i < to; i++) {
+        Obj *object = vm->young[i];
+        if (vm->minor_gc_active) {
+            /* It stays, as a young object, and so does all it refers to. */
+            object->gc_age = 1;
+            blacken_object(vm, object);
+        } else {
             gc_mark_object(vm, object);
         }
     }
+}
+
+/* Keeps the new objects that C code may hold in variables, where the
+   collector cannot see them: what a host made since the last collection, or
+   the running native function since it was called. An object is kept like
+   this once: C code that needs one for longer has to root it. The script's
+   own values are all in registers, except for those the current instruction
+   is still working with. */
+static void protect_unrooted(VM *vm) {
+    int count = vm->young_count;
+    if (vm->frame_count == 0) {
+        protect_range(vm, vm->host_from, count);
+        return;
+    }
+    int from = vm->calling_native ? vm->native_from : count - UNSTORED_OBJECTS;
+    if (from < vm->host_to) from = vm->host_to;
+    protect_range(vm, vm->host_from, vm->host_to);
+    protect_range(vm, from, count);
+}
+
+/* After a collection, all that C code may hold has had its one chance. */
+static void restart_young(VM *vm, int kept) {
+    vm->young_count = kept;
+    vm->host_from = kept;
+    vm->host_to = kept;
+    vm->native_from = kept;
 }
 
 static void blacken_object(VM *vm, Obj *object) {
@@ -312,7 +371,7 @@ static void blacken_object(VM *vm, Obj *object) {
         case OBJ_ARRAY: {
             ObjArray *array = (ObjArray *)object;
             for (int i = 0; i < array->count; i++) {
-                gc_mark_value(vm, array->items[i]);
+                mark_value(vm, array->items[i]);
             }
             break;
         }
@@ -321,8 +380,8 @@ static void blacken_object(VM *vm, Obj *object) {
             ObjDict *dict = (ObjDict *)object;
             for (int i = 0; i < dict->entry_count; i++) {
                 if (dict->entries[i].key != DICT_DELETED_KEY) {
-                    gc_mark_value(vm, dict->entries[i].key);
-                    gc_mark_value(vm, dict->entries[i].value);
+                    mark_value(vm, dict->entries[i].key);
+                    mark_value(vm, dict->entries[i].value);
                 }
             }
             break;
@@ -343,7 +402,7 @@ static void blacken_object(VM *vm, Obj *object) {
             ObjInstance *inst = (ObjInstance *)object;
             gc_mark_object(vm, (Obj *)inst->klass);
             for (int i = 0; i < inst->klass->field_count; i++) {
-                gc_mark_value(vm, inst->fields[i]);
+                mark_value(vm, inst->fields[i]);
             }
             break;
         }
@@ -395,8 +454,10 @@ static void trace_references(VM *vm) {
 /* ========================================================================
  * Sweep Phase
  * ======================================================================== */
-static size_t free_object(VM *vm, Obj *object) {
-    size_t freed = 0;
+/* Frees what an object owns, and returns the bytes that gives back, with the
+   object's own memory. */
+static size_t release_object(VM *vm, Obj *object) {
+    size_t freed = object_size(object);
     switch (object->type) {
         case OBJ_STRING: {
             ObjString *string = (ObjString *)object;
@@ -434,16 +495,18 @@ static size_t free_object(VM *vm, Obj *object) {
         }
         case OBJ_ARRAY: {
             ObjArray *array = (ObjArray *)object;
-            freed += sizeof(Value) * (size_t)array->capacity;
-            free(array->items);
+            if (!array_is_inline(array)) {
+                freed += sizeof(Value) * (size_t)array->capacity;
+                free(array->items);
+            }
             break;
         }
         case OBJ_DICT: {
             ObjDict *dict = (ObjDict *)object;
-            freed += sizeof(DictEntry) * (size_t)dict->entry_capacity;
-            free(dict->entries);
-            freed += sizeof(int32_t) * (size_t)dict->capacity;
-            free(dict->indices);
+            if (!dict_is_inline(dict)) {
+                freed += dict_block_size(dict);
+                free(dict->entries);
+            }
             break;
         }
         case OBJ_STRUCT: {
@@ -474,49 +537,91 @@ static size_t free_object(VM *vm, Obj *object) {
         }
     }
 
-    freed += object->alloc_size;
-    if (object->size_class != 0) {
-        /* Return small object to its slab free list instead of freeing. */
-        uint8_t class_idx = object->size_class - 1;
-        object->next = vm->slab_free_lists[class_idx];
-        vm->slab_free_lists[class_idx] = object;
-    } else {
-        free(object);
-    }
     return freed;
 }
 
-#define FREE_LIST_MAX 256
+static void free_large(VM *vm, LargeObject *large) {
+    if (large->previous) large->previous->next = large->next;
+    else vm->large_objects = large->next;
+    if (large->next) large->next->previous = large->previous;
+    free(large);
+}
 
+static void free_object(VM *vm, Obj *object) {
+    vm->bytes_allocated -= release_object(vm, object);
+    if (object->size_class != 0) {
+        FreeSlot *slot = (FreeSlot *)object;
+        FreeSlot **list = &vm->slab_free_lists[object->size_class - 1];
+        object->size_class = 0;
+        slot->next = *list;
+        *list = slot;
+    } else {
+        free_large(vm, (LargeObject *)object - 1);
+    }
+}
+
+/* Slabs without an object that are kept for later: 1 MiB, or as many as are in
+   use. */
+#define SPARE_SLABS 16
+
+/* Frees every object that was not marked, and builds the free lists again in
+   the order of memory, so that new objects lie close together. */
 static void sweep(VM *vm) {
-    Obj *previous = NULL;
-    Obj *object = vm->old_objects;
-    while (object) {
+    FreeSlot **ends[SLAB_CLASS_COUNT];
+    for (int i = 0; i < SLAB_CLASS_COUNT; i++) ends[i] = &vm->slab_free_lists[i];
+    int used = 0;
+    int spare = 0;
+    Slab **link = &vm->slab_blocks;
+    while (*link) {
+        Slab *slab = *link;
+        size_t slot_size = slab_slot_size(slab->class_index);
+        uint8_t *end = slab->memory + SLAB_SIZE / slot_size * slot_size;
+        FreeSlot **list = ends[slab->class_index];
+        bool empty = true;
+        for (uint8_t *at = slab->memory; at < end; at += slot_size) {
+            Obj *object = (Obj *)at;
+            if (object->size_class != 0) {
+                if (object->is_marked) {
+                    object->is_marked = false;
+                    object->is_old = true;
+                    object->gc_age = 0;
+                    empty = false;
+                    continue;
+                }
+                vm->bytes_allocated -= release_object(vm, object);
+                object->size_class = 0;
+            }
+            *list = (FreeSlot *)object;
+            list = &((FreeSlot *)object)->next;
+        }
+        if (!empty) {
+            used++;
+        } else if (spare >= SPARE_SLABS && spare >= used) {
+            /* The list goes on from before this slab. */
+            *link = slab->next;
+            free(slab->memory);
+            free(slab);
+            continue;
+        } else {
+            spare++;
+        }
+        ends[slab->class_index] = list;
+        link = &slab->next;
+    }
+    for (int i = 0; i < SLAB_CLASS_COUNT; i++) *ends[i] = NULL;
+
+    LargeObject *large = vm->large_objects;
+    while (large) {
+        LargeObject *next = large->next;
+        Obj *object = (Obj *)(large + 1);
         if (object->is_marked) {
             object->is_marked = false;
-            previous = object;
-            object = object->next;
+            object->is_old = true;
+            object->gc_age = 0;
         } else {
-            Obj *unreached = object;
-            object = object->next;
-            if (previous) {
-                previous->next = object;
-            } else {
-                vm->old_objects = object;
-            }
-            if (unreached->type == OBJ_CLOSURE && vm->closure_free_list_count < FREE_LIST_MAX) {
-                unreached->next = (Obj *)vm->closure_free_list;
-                vm->closure_free_list = (ObjClosure *)unreached;
-                vm->closure_free_list_count++;
-            } else if (unreached->type == OBJ_UPVALUE && vm->upvalue_free_list_count < FREE_LIST_MAX) {
-                ObjUpvalue *uv = (ObjUpvalue *)unreached;
-                uv->next = vm->upvalue_free_list;
-                vm->upvalue_free_list = uv;
-                vm->upvalue_free_list_count++;
-            } else {
-                vm->bytes_allocated -= free_object(vm, unreached);
-            }
+            free_object(vm, object);
         }
+        large = next;
     }
 }
 
@@ -537,7 +642,28 @@ void remembered_set_add(VM *vm, Obj *old_obj) {
     vm->remembered_set[vm->remembered_count++] = old_obj;
 }
 
+/* A loop can store into the same slots for as long as it makes no objects, so
+   the list has a limit. Past it, objects are remembered as a whole. */
+#define MAX_REMEMBERED_SLOTS (1 << 18)
+
+void remembered_slot_add(VM *vm, Obj *old_obj, int slot) {
+    if (old_obj->gc_age != 0) return;
+    if (vm->remembered_slot_count == vm->remembered_slot_capacity) {
+        if (vm->remembered_slot_count >= MAX_REMEMBERED_SLOTS) {
+            remembered_set_add(vm, old_obj);
+            return;
+        }
+        vm->remembered_slot_capacity = vm->remembered_slot_capacity < 256
+            ? 256 : vm->remembered_slot_capacity * 2;
+        vm->remembered_slots = (RememberedSlot *)mg_xrealloc(
+            vm->remembered_slots,
+            sizeof(RememberedSlot) * (size_t)vm->remembered_slot_capacity);
+    }
+    vm->remembered_slots[vm->remembered_slot_count++] = (RememberedSlot){old_obj, slot};
+}
+
 static void remembered_set_clear(VM *vm) {
+    vm->remembered_slot_count = 0;
     for (int i = 0; i < vm->remembered_count; i++) {
         vm->remembered_set[i]->gc_age = 0;
     }
@@ -550,10 +676,8 @@ static void remembered_set_clear(VM *vm) {
 /* The caches are weak: they must not hold an address past a collection, which
    can free the object and give its memory to another. */
 static void clear_caches(VM *vm) {
-    memset(vm->global_ic, 0, sizeof(vm->global_ic));
     memset(vm->field_ic, 0, sizeof(vm->field_ic));
     memset(vm->method_ic, 0, sizeof(vm->method_ic));
-    memset(vm->dict_ic, 0, sizeof(vm->dict_ic));
     if (vm->upvalue_cache) {
         memset(vm->upvalue_cache, 0, sizeof(ObjUpvalue *) * (size_t)vm->upvalue_cache_capacity);
     }
@@ -569,92 +693,70 @@ void gc_minor_collect(VM *vm) {
 
     clear_caches(vm);
 
-    protect_newborn_young(vm);
+    protect_unrooted(vm);
     trace_references(vm);
     mark_roots_minor(vm);
     trace_references(vm);
     int_str_cache_remove_unmarked(vm, true);
 
-    Obj *previous = NULL;
-    Obj *object = vm->young_objects;
-    size_t remaining_young_bytes = 0;
-    while (object) {
+    int kept = 0;
+    size_t kept_bytes = 0;
+    for (int i = 0; i < vm->young_count; i++) {
+        Obj *object = vm->young[i];
         if (object->is_marked) {
             object->is_marked = false;
-            Obj *next = object->next;
-            if (previous) {
-                previous->next = next;
-            } else {
-                vm->young_objects = next;
-            }
             object->is_old = true;
             object->gc_age = 0;
-            object->next = vm->old_objects;
-            vm->old_objects = object;
-            object = next;
-        } else if (object->gc_age == 0) {
-            object->gc_age = 1;
-            remaining_young_bytes += object->alloc_size;
-            previous = object;
-            object = object->next;
+        } else if (object->gc_age != 0) {
+            object->gc_age = 0;
+            kept_bytes += object_size(object);
+            vm->young[kept++] = object;
         } else {
-            Obj *unreached = object;
-            object = object->next;
-            if (previous) {
-                previous->next = object;
-            } else {
-                vm->young_objects = object;
-            }
-            if (unreached->type == OBJ_CLOSURE && vm->closure_free_list_count < FREE_LIST_MAX) {
-                unreached->next = (Obj *)vm->closure_free_list;
-                vm->closure_free_list = (ObjClosure *)unreached;
-                vm->closure_free_list_count++;
-            } else if (unreached->type == OBJ_UPVALUE && vm->upvalue_free_list_count < FREE_LIST_MAX) {
-                ObjUpvalue *uv = (ObjUpvalue *)unreached;
-                uv->next = vm->upvalue_free_list;
-                vm->upvalue_free_list = uv;
-                vm->upvalue_free_list_count++;
-            } else {
-                vm->bytes_allocated -= free_object(vm, unreached);
-            }
+            free_object(vm, object);
         }
     }
-
-    vm->young_bytes = remaining_young_bytes;
+    restart_young(vm, kept);
+    vm->young_bytes = kept_bytes;
 
     remembered_set_clear(vm);
-    vm->strings_interned_since_minor = 0;
     vm->minor_gc_active = false;
 }
 
 /* ========================================================================
  * Public API: Major Collection
  * ======================================================================== */
+size_t gc_nursery_limit(const VM *vm) {
+    size_t limit = vm->bytes_allocated / 4;
+    if (limit < GC_NURSERY_MIN_BYTES) limit = GC_NURSERY_MIN_BYTES;
+    return limit < vm->nursery_max ? limit : vm->nursery_max;
+}
+
 void gc_major_collect(VM *vm) {
     vm->minor_gc_active = false;
     if (vm->bytes_allocated > vm->peak_bytes_allocated) {
         vm->peak_bytes_allocated = vm->bytes_allocated;
     }
     clear_caches(vm);
+    size_t before = vm->bytes_allocated;
 
-    mark_newborn_young(vm);
-
-    while (vm->young_objects) {
-        Obj *obj = vm->young_objects;
-        vm->young_objects = obj->next;
-        obj->next = vm->old_objects;
-        vm->old_objects = obj;
-        obj->is_old = true;
-        obj->gc_age = 0;
-    }
-    vm->young_bytes = 0;
-
+    protect_unrooted(vm);
     mark_roots(vm);
     trace_references(vm);
     int_str_cache_remove_unmarked(vm, false);
     remembered_set_clear(vm);
     sweep(vm);
-    vm->next_gc = vm->bytes_allocated * GC_HEAP_GROW_FACTOR;
+    restart_young(vm, 0);
+    vm->young_bytes = 0;
+
+    size_t growth = vm->bytes_allocated * (GC_HEAP_GROW_FACTOR - 1);
+    if (before - vm->bytes_allocated < before / 8) {
+        /* Nearly all of it was still in use, so the program is building
+           something. The next one waits longer. */
+        growth += growth < GC_MAX_EXTRA_GROWTH_BYTES ? growth : GC_MAX_EXTRA_GROWTH_BYTES;
+    }
+    if (growth < GC_MIN_GROWTH_BYTES) growth = GC_MIN_GROWTH_BYTES;
+    vm->next_gc = vm->bytes_allocated + growth;
+    vm->nursery_limit = gc_nursery_limit(vm);
 }
 
 /* ========================================================================
@@ -685,49 +787,24 @@ bool gc_memory_limit_reached(VM *vm, size_t incoming) {
 
 /* Free ALL objects (called at VM shutdown) */
 void gc_free_all(VM *vm) {
-    Obj *obj = vm->young_objects;
-    while (obj) {
-        Obj *next = obj->next;
-        free_object(vm, obj);
-        obj = next;
-    }
-    vm->young_objects = NULL;
-
-    obj = vm->old_objects;
-    while (obj) {
-        Obj *next = obj->next;
-        free_object(vm, obj);
-        obj = next;
-    }
-    vm->old_objects = NULL;
-
-    /* Closure/upvalue free-list objects are either slab-allocated (handled
-       when the slabs are freed below) or, rarely, malloc-allocated for very
-       large closure sizes. Free any malloc-allocated ones individually. */
-    while (vm->closure_free_list) {
-        ObjClosure *next = (ObjClosure *)vm->closure_free_list->obj.next;
-        if (vm->closure_free_list->obj.size_class == 0) {
-            free(vm->closure_free_list);
+    while (vm->large_objects) free_object(vm, (Obj *)(vm->large_objects + 1));
+    for (Slab *slab = vm->slab_blocks; slab; slab = slab->next) {
+        size_t slot_size = slab_slot_size(slab->class_index);
+        uint8_t *end = slab->memory + SLAB_SIZE / slot_size * slot_size;
+        for (uint8_t *at = slab->memory; at < end; at += slot_size) {
+            if (((Obj *)at)->size_class != 0) release_object(vm, (Obj *)at);
         }
-        vm->closure_free_list = next;
     }
-    while (vm->upvalue_free_list) {
-        ObjUpvalue *next = vm->upvalue_free_list->next;
-        if (vm->upvalue_free_list->obj.size_class == 0) {
-            free(vm->upvalue_free_list);
-        }
-        vm->upvalue_free_list = next;
-    }
-
-    /* Free every backing slab block. Individual slab chunks are already
-       accounted for through the free lists or live object lists above. */
-    Slab *slab = vm->slab_blocks;
-    while (slab) {
+    for (Slab *slab = vm->slab_blocks; slab;) {
         Slab *next = slab->next;
         free(slab->memory);
         free(slab);
         slab = next;
     }
+    free(vm->young);
+    vm->young = NULL;
+    vm->young_count = 0;
+    vm->young_capacity = 0;
     vm->slab_blocks = NULL;
     for (int i = 0; i < SLAB_CLASS_COUNT; i++) {
         vm->slab_free_lists[i] = NULL;
@@ -737,4 +814,8 @@ void gc_free_all(VM *vm) {
     vm->remembered_set = NULL;
     vm->remembered_count = 0;
     vm->remembered_capacity = 0;
+    free(vm->remembered_slots);
+    vm->remembered_slots = NULL;
+    vm->remembered_slot_count = 0;
+    vm->remembered_slot_capacity = 0;
 }

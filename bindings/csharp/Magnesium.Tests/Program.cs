@@ -386,9 +386,9 @@ class Program
 
         // Host API
         Run("versions", () => {
-            Assert(Vm.Version == "1.3.1");
-            Assert(Vm.VersionNumber == 10301);
-            Assert(Vm.BytecodeFormat == 0x0112);
+            Assert(Vm.Version == "1.3.2");
+            Assert(Vm.VersionNumber == 10302);
+            Assert(Vm.BytecodeFormat == 0x0113);
         });
         Run("host_call", () => {
             using var vm = new Vm();

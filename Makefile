@@ -47,6 +47,7 @@ else
 endif
 
 SRC = src/main.c \
+      src/commands.c \
       src/lexer.c \
       src/parser.c \
       src/compiler.c \

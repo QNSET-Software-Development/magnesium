@@ -118,6 +118,8 @@ end
 
 With one loop variable, you get just the keys. Keys come out in the order they were added.
 
+The loop can change values and delete keys, but adding a key to the dict it goes through stops the program with an error. To add some, loop over `dict.keys(scores)`.
+
 Dict iteration is useful for dynamic data. If your data has a fixed shape, prefer a struct and direct fields.
 
 A `for ... in` loop only works on arrays and dicts. Looping over a string, a number or `null` stops the program with an error.

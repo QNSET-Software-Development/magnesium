@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "magnesium.h"
 #include "lsp.h"
@@ -13,10 +14,10 @@
 #include <windows.h>
 #else
 #include <pthread.h>
-#include <time.h>
 #endif
 
-#define TEST_NURSERY_LIMIT GC_NURSERY_BYTES
+/* The limit of a VM with a small heap. */
+#define TEST_NURSERY_LIMIT GC_NURSERY_MIN_BYTES
 
 static void arm_minor_after_parent_alloc(VM *vm, size_t parent_size) {
     assert(vm != NULL);
@@ -112,6 +113,12 @@ static void test_gc_barriers_and_host_roots(void) {
     vm_delete(vm);
 }
 
+/* The text key that a dict noted as used last, or before that. */
+static ObjString *recent_key(ObjDict *dict, int which) {
+    Value key = dict->entries[dict->recent[which]].key;
+    return IS_STRING(key) ? AS_STRING(key) : NULL;
+}
+
 static void test_dict_cache_uses_owned_keys(void) {
     VM *vm = vm_new();
     assert(vm != NULL);
@@ -121,7 +128,7 @@ static void test_dict_cache_uses_owned_keys(void) {
     assert(dict_root != NULL);
     ObjString *canonical = copy_string(vm, "cache-key", 9);
     assert(dict_set(vm, dict, canonical, INT_VAL(7)));
-    assert(dict->recent_keys[0] == canonical);
+    assert(recent_key(dict, 0) == canonical);
     assert(vm_set_global_value(vm, "cached_dict", OBJ_VAL(dict)));
 
     const char *lookup_source =
@@ -133,7 +140,7 @@ static void test_dict_cache_uses_owned_keys(void) {
     Value lookup = NULL_VAL;
     assert(vm_get_global_value(vm, "cached_lookup", &lookup));
     assert(IS_INT(lookup) && AS_INT(lookup) == 7);
-    assert(dict->recent_keys[0] == canonical);
+    assert(recent_key(dict, 0) == canonical);
 
     ObjString *left = copy_string(vm, "cache-", 6);
     vm_push(vm, OBJ_VAL(left));
@@ -142,20 +149,20 @@ static void test_dict_cache_uses_owned_keys(void) {
     ObjString *temporary_rope = concat_strings(vm, left, right);
     vm_push(vm, OBJ_VAL(temporary_rope));
     assert(!dict_set(vm, dict, temporary_rope, INT_VAL(9)));
-    assert(dict->recent_keys[0] == canonical);
+    assert(recent_key(dict, 0) == canonical);
     vm_pop(vm);
     vm_pop(vm);
     vm_pop(vm);
 
     gc_minor_collect(vm);
     gc_minor_collect(vm);
-    assert(dict->recent_keys[0] == canonical);
+    assert(recent_key(dict, 0) == canonical);
     Value updated = NULL_VAL;
     assert(dict_get(dict, canonical, &updated));
     assert(IS_INT(updated) && AS_INT(updated) == 9);
 
     assert(dict_delete(dict, canonical));
-    assert(dict->recent_keys[0] == NULL && dict->recent_keys[1] == NULL);
+    assert(recent_key(dict, 0) == NULL && recent_key(dict, 1) == NULL);
 
     /* The cache holds two keys. A write reaches both, and a third key takes
        the place of the older one. */
@@ -166,16 +173,17 @@ static void test_dict_cache_uses_owned_keys(void) {
         keys[i] = copy_string(vm, name, 2);
         assert(dict_set(vm, dict, keys[i], INT_VAL(i)));
     }
-    assert(dict->recent_keys[0] == keys[2] && dict->recent_keys[1] == keys[1]);
+    assert(recent_key(dict, 0) == keys[2] && recent_key(dict, 1) == keys[1]);
     assert(!dict_set(vm, dict, keys[1], INT_VAL(10)) && !dict_set(vm, dict, keys[2], INT_VAL(20)));
-    assert(AS_INT(dict->recent_values[0]) == 20 && AS_INT(dict->recent_values[1]) == 10);
+    assert(AS_INT(dict->entries[dict->recent[0]].value) == 20 &&
+           AS_INT(dict->entries[dict->recent[1]].value) == 10);
     assert(vm_interpret_named(vm,
         "let d = @cached_dict let @sum = 0\n"
         "for i in 0..3 @sum += d.k1 + d.k2 d.k1 = d.k1 + 1 @sum += d.k0 end\n",
         "two-keys.mg") == INTERPRET_OK);
     Value sum = NULL_VAL;
     assert(vm_get_global_value(vm, "sum", &sum) && AS_NUMBER(sum) == 93);
-    assert(dict_delete(dict, keys[1]) && dict->recent_keys[0] == NULL && dict->recent_keys[1] == NULL);
+    assert(dict_delete(dict, keys[1]) && recent_key(dict, 1) == NULL);
 
     vm_unroot_value(vm, dict_root);
     vm_delete(vm);
@@ -594,6 +602,35 @@ static void test_bytecode_load_collects_during_constants(void) {
     assert(remove(path) == 0);
 }
 
+/* A script that claims to capture variables would read closure slots that were
+   never filled. */
+static void test_bytecode_load_rejects_captures_of_a_script(void) {
+    const char *path = "tests/.runtime_api_captures.mgc";
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    ObjFunction *function = vm_compile(vm, "let @x = 1");
+    assert(function != NULL);
+    VMRoot *root = vm_root_value(vm, OBJ_VAL(function));
+    assert(vm_save_bytecode(vm, function, path));
+    function->upvalue_count = 1;
+    assert(!vm_save_bytecode(vm, function, path));
+    function->upvalue_count = 0;
+    vm_unroot_value(vm, root);
+
+    uint8_t data[1024];
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    size_t size = fread(data, 1, sizeof(data), file);
+    assert(size > 12 && size < sizeof(data) && fclose(file) == 0);
+    assert(vm_load_bytecode_from_memory(vm, data, size) != NULL);
+    /* The magic number, the arity and then the number of captures. */
+    data[8] = 1;
+    assert(vm_load_bytecode_from_memory(vm, data, size) == NULL);
+    assert(strstr(vm_last_error(vm), "fails verification") != NULL);
+    vm_delete(vm);
+    assert(remove(path) == 0);
+}
+
 static void test_bytecode_load_rejects_excessive_depth(void) {
     const char *path = "tests/.runtime_api_excessive_depth.mgc";
     const uint32_t magic = 0x4D470000u | mg_bytecode_format();
@@ -648,6 +685,22 @@ static void test_bytecode_instruction_boundaries(void) {
         ENCODE_ABC(OP_RETURN, 0, 0, 0),
     };
     assert(!try_save_bytecode_shape(vm, path, 1, standalone_aux, 2));
+
+    /* FORPREP reads the jump after it, which has to lead to the loop's end. */
+    const Instruction range_loop[] = {
+        ENCODE_ABC(OP_FORPREP, 0, 0, 0),
+        ENCODE_sBx(OP_JMP, 1),
+        ENCODE_ABC(OP_LOADNIL, 2, 0, 0),
+        ENCODE_AsBx(OP_FORLOOP, 0, -2),
+        ENCODE_ABC(OP_RETURN, 0, 0, 0),
+    };
+    assert(try_save_bytecode_shape(vm, path, 3, range_loop, 5));
+    for (int i = 0; i < 2; i++) {
+        Instruction damaged[5];
+        memcpy(damaged, range_loop, sizeof(damaged));
+        damaged[1] = i == 0 ? ENCODE_ABC(OP_LOADNIL, 2, 0, 0) : ENCODE_sBx(OP_JMP, 0);
+        assert(!try_save_bytecode_shape(vm, path, 3, damaged, 5));
+    }
 
     ObjFunction *inner = new_function(vm);
     VMRoot *inner_root = vm_root_value(vm, OBJ_VAL(inner));
@@ -733,8 +786,25 @@ static void test_bytecode_instruction_boundaries(void) {
         vm_root_value(vm, OBJ_VAL(upvalue_function));
     assert(upvalue_root != NULL);
     upvalue_function->upvalue_count = 2;
-    assert(vm_save_bytecode(vm, upvalue_function, path));
+    /* On its own it has nothing to capture. */
+    assert(!vm_save_bytecode(vm, upvalue_function, path));
+    ObjFunction *surrounding =
+        new_bytecode_test_function(vm, 2, (Instruction[]){
+            ENCODE_ABx(OP_CLOSURE, 0, 0),
+            ENCODE_ABC(1, 1, 0, 0),
+            ENCODE_ABC(1, 1, 0, 0),
+            ENCODE_ABC(OP_RETURN, 0, 0, 0),
+        }, 4);
+    VMRoot *surrounding_root = vm_root_value(vm, OBJ_VAL(surrounding));
+    assert(surrounding_root != NULL);
+    assert(chunk_add_constant(&surrounding->chunk, OBJ_VAL(upvalue_function)) == 0);
+    gc_write_barrier(vm, (Obj *)surrounding, OBJ_VAL(upvalue_function));
+    assert(vm_save_bytecode(vm, surrounding, path));
     assert(vm_load_bytecode(vm, path) != NULL);
+    /* It captures two variables, 0 and 1. */
+    upvalue_function->chunk.code[0] = ENCODE_ABC(OP_GETUPVAL, 0, 2, 0);
+    assert(!vm_save_bytecode(vm, surrounding, path));
+    vm_unroot_value(vm, surrounding_root);
     vm_unroot_value(vm, upvalue_root);
 
     assert(remove(path) == 0);
@@ -1451,6 +1521,782 @@ static void test_language_server(void) {
 
     mg_lsp_set_sink(NULL, NULL);
     mg_lsp_reset();
+}
+
+/* Opens `text` as a document, and asks about the '|' in `mark`, which is
+   otherwise a part of the text. `more` is added to the params. */
+static void lsp_open_text(LspCapture *capture, const char *uri, const char *text) {
+    static char message[8192];
+    size_t used = (size_t)snprintf(message, sizeof(message),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":"
+        "{\"uri\":\"%s\",\"languageId\":\"magnesium\",\"version\":1,\"text\":\"", uri);
+    for (const char *p = text; *p; p++) {
+        assert(used + 16 < sizeof(message));
+        if (*p == '\n') {
+            message[used++] = '\\';
+            message[used++] = 'n';
+        } else {
+            if (*p == '"' || *p == '\\') message[used++] = '\\';
+            message[used++] = *p;
+        }
+    }
+    snprintf(message + used, sizeof(message) - used, "\"}}}");
+    lsp_send(capture, message, NULL);
+}
+
+static const char *lsp_ask_text(LspCapture *capture, const char *uri, const char *text,
+                                const char *method, const char *mark, const char *more) {
+    char wanted[128];
+    const char *cursor = strchr(mark, '|');
+    assert(cursor && strlen(mark) < sizeof(wanted));
+    size_t before = (size_t)(cursor - mark);
+    memcpy(wanted, mark, before);
+    strcpy(wanted + before, cursor + 1);
+    const char *at = strstr(text, wanted);
+    assert(at != NULL);
+    at += before;
+    int line = 0;
+    const char *line_start = text;
+    for (const char *p = text; p < at; p++) {
+        if (*p != '\n') continue;
+        line++;
+        line_start = p + 1;
+    }
+    char message[1536];
+    snprintf(message, sizeof(message),
+             "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/%s\",\"params\":{"
+             "\"textDocument\":{\"uri\":\"%s\"},\"position\":{\"line\":%d,"
+             "\"character\":%d}%s}}", method, uri, line, (int)(at - line_start), more);
+    return lsp_send(capture, message, NULL);
+}
+
+static void lsp_open_names(LspCapture *capture, const char *text) {
+    lsp_open_text(capture, "untitled:names", text);
+}
+
+static const char *lsp_ask_names(LspCapture *capture, const char *text, const char *method,
+                                 const char *mark, const char *more) {
+    return lsp_ask_text(capture, "untitled:names", text, method, mark, more);
+}
+
+static int count_text(const char *text, const char *part) {
+    int count = 0;
+    for (const char *p = strstr(text, part); p; p = strstr(p + 1, part)) count++;
+    return count;
+}
+
+/* What a name refers to follows the compiler's scopes: rename, definition,
+   hover, completion, signature help and the outline. */
+static void test_language_server_names(void) {
+    static LspCapture capture;
+    mg_lsp_reset();
+    mg_lsp_set_sink(lsp_capture, &capture);
+    const char *out;
+    static const char *source =
+        "struct Point\n"
+        "    x: number\n"
+        "end\n"
+        "fn Point.scale(self, by)\n"
+        "    return self.x * by\n"
+        "end\n"
+        "enum Color { Red, Green }\n"
+        "let count = 1\n"
+        "// count in a comment\n"
+        "let text = \"count\"\n"
+        "fn area(width, height)\n"
+        "    let count = width * height\n"
+        "    return count\n"
+        "end\n"
+        "let a, b = 1, 2\n"
+        "let p = Point { x = 1 }\n"
+        "print(p.scale(2), a, b, Color.Red)\n"
+        "print(_\"{count} of {area(3, 4)}\", math.clamp(1, 2, 3))\n";
+    lsp_open_names(&capture, source);
+    assert(count_text(capture.text, "\"message\"") == 1);
+    assert(strstr(capture.text, "The variable 'text' is never used.") != NULL);
+
+    /* Rename changes the names that refer to the declaration, and nothing
+       else: not a local of the same name, a comment or a string. */
+    out = lsp_ask_names(&capture, source, "rename", "let co|unt = 1", ",\"newName\":\"total\"");
+    assert(count_text(out, "\"newText\":\"total\"") == 2);
+    assert(strstr(out, "\"start\":{\"line\":7,\"character\":4},"
+                       "\"end\":{\"line\":7,\"character\":9}") != NULL);
+    assert(strstr(out, "\"start\":{\"line\":17,\"character\":9},"
+                       "\"end\":{\"line\":17,\"character\":14}") != NULL);
+    out = lsp_ask_names(&capture, source, "rename", "return cou|nt", ",\"newName\":\"size\"");
+    assert(count_text(out, "\"newText\"") == 2 && strstr(out, "\"line\":7") == NULL);
+    out = lsp_ask_names(&capture, source, "rename", "self.x|", ",\"newName\":\"left\"");
+    assert(count_text(out, "\"newText\"") == 3);
+
+    /* The members of a request can come in any order, and have any text. */
+    static const char *const new_names[] = {"character", "uri", "position"};
+    for (size_t i = 0; i < sizeof(new_names) / sizeof(new_names[0]); i++) {
+        char message[512];
+        snprintf(message, sizeof(message),
+                 "{\"params\":{\"newName\":\"%s\",\"position\":{\"character\":4,\"line\":7},"
+                 "\"textDocument\":{\"uri\":\"untitled:names\"}},\"id\":9,"
+                 "\"method\":\"textDocument/rename\",\"jsonrpc\":\"2.0\"}", new_names[i]);
+        out = lsp_send(&capture, message, NULL);
+        assert(count_text(out, "\"newText\"") == 2 && strstr(out, new_names[i]) != NULL);
+    }
+
+    /* A rename that would change what the code means is an error. */
+    out = lsp_ask_names(&capture, source, "rename", "let te|xt", ",\"newName\":\"print\"");
+    assert(strstr(out, "\"code\":-32803") != NULL);
+    assert(strstr(out, "some code here would then refer to something else") != NULL);
+    out = lsp_ask_names(&capture, source, "rename", "let te|xt", ",\"newName\":\"count\"");
+    assert(strstr(out, "Line 8 already declares 'count'.") != NULL);
+    out = lsp_ask_names(&capture, source, "rename", "let te|xt", ",\"newName\":\"end\"");
+    assert(strstr(out, "'end' cannot be a name.") != NULL);
+    out = lsp_ask_names(&capture, source, "rename", "pri|nt(p.", ",\"newName\":\"show\"");
+    assert(strstr(out, "this file does not declare it") != NULL);
+
+    static const struct {
+        const char *mark;
+        const char *start;   /* NULL when there is no definition */
+    } definitions[] = {
+        {"wid|th * height", "\"start\":{\"line\":10,\"character\":8}"},
+        {"return cou|nt", "\"start\":{\"line\":11,\"character\":8}"},
+        {"p.sca|le(2)", "\"start\":{\"line\":3,\"character\":9}"},
+        {"a, b|, Color", "\"start\":{\"line\":14,\"character\":7}"},
+        {"Color.Re|d", "\"start\":{\"line\":6,\"character\":13}"},
+        {"{cou|nt}", "\"start\":{\"line\":7,\"character\":4}"},
+        {"// cou|nt", NULL},
+        {"\"cou|nt\"", NULL},
+    };
+    for (size_t i = 0; i < sizeof(definitions) / sizeof(definitions[0]); i++) {
+        out = lsp_ask_names(&capture, source, "definition", definitions[i].mark, "");
+        assert(strstr(out, definitions[i].start ? definitions[i].start : "\"result\":null"));
+    }
+
+    out = lsp_ask_names(&capture, source, "hover", "wid|th * height", "");
+    assert(strstr(out, "\"value\":\"`width`\\n\\nParameter of `area`.\"") != NULL);
+    out = lsp_ask_names(&capture, source, "hover", "Color.Re|d", "");
+    assert(strstr(out, "Member of `Color`, with the value 0.") != NULL);
+    out = lsp_ask_names(&capture, source, "hover", "p.sca|le(2)", "");
+    assert(strstr(out, "`fn Point.scale(self, by)`") != NULL);
+
+    /* Completion offers the names in reach, once each, and none in text. */
+    out = lsp_ask_names(&capture, source, "completion", "return cou|nt", "");
+    assert(count_text(out, "\"label\":\"count\"") == 1);
+    assert(strstr(out, "\"label\":\"width\"") != NULL && strstr(out, "\"label\":\"print\"") != NULL);
+    assert(strstr(out, "\"label\":\"text\"") != NULL && strstr(out, "\"label\":\"p\"") == NULL);
+    out = lsp_ask_names(&capture, source, "completion", "// cou|nt", "");
+    assert(strstr(out, "\"items\":[]") != NULL);
+
+    /* Signature help knows the parameter being written. */
+    out = lsp_ask_names(&capture, source, "signatureHelp", "area(3, |4)", "");
+    assert(strstr(out, "\"label\":\"fn area(width, height)\"") != NULL);
+    assert(strstr(out, "\"activeParameter\":1") != NULL);
+    out = lsp_ask_names(&capture, source, "signatureHelp", "clamp(1, 2, |3)", "");
+    assert(strstr(out, "\"label\":\"math.clamp(x, min, max)\"") != NULL);
+    assert(strstr(out, "\"activeParameter\":2") != NULL);
+    out = lsp_ask_names(&capture, source, "signatureHelp", "p.scale(|2)", "");
+    assert(strstr(out, "\"activeParameter\":1") != NULL);
+
+    /* The outline nests what a declaration holds. */
+    out = lsp_ask_names(&capture, source, "documentSymbol", "|struct", "");
+    assert(strstr(out, "{\"name\":\"Color\",\"kind\":10,") != NULL);
+    assert(strstr(out, "\"children\":[{\"name\":\"Red\",\"kind\":22,") != NULL);
+    assert(strstr(out, "\"children\":[{\"name\":\"count\",\"kind\":13,") != NULL);
+    assert(strstr(out, "{\"name\":\"Point.scale\",\"kind\":6,") != NULL);
+    assert(strstr(out, "\"name\":\"width\"") == NULL);
+
+    /* A name used where its type is not known cannot be told apart. */
+    static const char *unknown =
+        "struct P\n    x\nend\nfn f(q)\n    return q.x\nend\nenum E { Red }\n"
+        "let name = \"Red\"\nprint(f(P { x = 1 }), E[name])\n";
+    lsp_open_names(&capture, unknown);
+    out = lsp_ask_names(&capture, unknown, "rename", "{ x| = 1", ",\"newName\":\"y\"");
+    assert(strstr(out, "line 5 uses this name on a value whose type is not known") != NULL);
+    out = lsp_ask_names(&capture, unknown, "rename", "{ Re|d", ",\"newName\":\"Pink\"");
+    assert(strstr(out, "line 9 looks up a member of 'E'") != NULL);
+
+    /* Half-typed code still has names. */
+    static const char *unfinished = "fn f(alpha)\n    if alpha then\n        let beta = al\n";
+    lsp_open_names(&capture, unfinished);
+    out = lsp_ask_names(&capture, unfinished, "completion", "= al|", "");
+    assert(strstr(out, "\"label\":\"alpha\"") != NULL);
+    static const char *open_string = "let alpha = \"text\\";
+    lsp_open_names(&capture, open_string);
+    assert(strstr(capture.text, "This string is never closed.") != NULL);
+
+    /* A key that is no name, and messages that quote a part of the code: the
+       answers stay UTF-8 wherever a quote is cut. */
+    static const char *keyed = "let d = &< a = 1 >\nprint(d[\"two words\"])\n";
+    lsp_open_names(&capture, keyed);
+    out = lsp_ask_names(&capture, keyed, "rename", "two wo|rds", ",\"newName\":\"b\"");
+    assert(strstr(out, "There is no name here to rename.") != NULL);
+    for (int before = 0; before < 40; before++) {
+        char code[256] = "let let \"";
+        size_t used = strlen(code);
+        for (int i = 0; i < before; i++) code[used++] = 'a';
+        for (int i = 0; i < 40; i++, used += 3) memcpy(code + used, "\xE4\xB8\xAD", 3);
+        strcpy(code + used, "\"\n");
+        lsp_open_names(&capture, code);
+        for (const unsigned char *p = (const unsigned char *)capture.text; *p;) {
+            if (*p < 0x80) {
+                p++;
+                continue;
+            }
+            assert(p[0] == 0xE4 && p[1] == 0xB8 && p[2] == 0xAD);
+            p += 3;
+        }
+    }
+
+    /* A type that a function declares is another one than the type of the same
+       name outside of it. */
+    static const char *hidden =
+        "struct Item\n    name: string\nend\n"
+        "fn total(first: Item): number\n"
+        "    let outer: Item = first\n"
+        "    struct Item\n        price: number\n        next: Item?\n    end\n"
+        "    type Row = [Item]\n"
+        "    let inner: Item = Item(3, null)\n"
+        "    return inner.price + len(outer.name)\nend\n"
+        "let item: Item = Item(\"desk\")\n"
+        "print(item.name, total(item))\n";
+    lsp_open_names(&capture, hidden);
+    out = lsp_ask_names(&capture, hidden, "rename", "struct It|em\n    name",
+                        ",\"newName\":\"Thing\"");
+    assert(count_text(out, "\"newText\"") == 5);
+    assert(strstr(out, "\"line\":3,") && strstr(out, "\"line\":4,") && strstr(out, "\"line\":13,"));
+    out = lsp_ask_names(&capture, hidden, "rename", "[It|em]", ",\"newName\":\"Line\"");
+    assert(count_text(out, "\"newText\"") == 5);
+    assert(strstr(out, "\"line\":5,") && strstr(out, "\"line\":7,") && strstr(out, "\"line\":10,"));
+    out = lsp_ask_names(&capture, hidden, "definition", "inner: It|em", "");
+    assert(strstr(out, "\"line\":5,\"character\":11}") != NULL);
+    out = lsp_ask_names(&capture, hidden, "definition", "item: It|em", "");
+    assert(strstr(out, "\"line\":0,\"character\":7}") != NULL);
+
+    /* The id in the params of a cancellation is not the message's own. */
+    out = lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\","
+                             "\"params\":{\"id\":7}}", NULL);
+    assert(out[0] == '\0');
+
+    mg_lsp_set_sink(NULL, NULL);
+    mg_lsp_reset();
+}
+
+/* The URI of a file in this repository. */
+static void lsp_file_uri(const char *path, char *out, size_t size) {
+    char directory[768];
+    assert(mg_getcwd(directory, sizeof(directory)));
+    for (char *p = directory; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+    int length = snprintf(out, size, "file://%s%s/%s", directory[0] == '/' ? "" : "/", directory,
+                          path);
+    assert(length > 0 && (size_t)length < size);
+}
+
+/* Names that a document gets from the files it imports, on the disk or as the
+   editor has them. */
+static void test_language_server_files(void) {
+    static LspCapture capture;
+    mg_lsp_reset();
+    mg_lsp_set_sink(lsp_capture, &capture);
+    const char *out;
+    char folder[1024], main[1024], exports[1024], rect[1024], geometry[1024], message[2048];
+    lsp_file_uri("tests/modules", folder, sizeof(folder));
+    lsp_file_uri("tests/lsp_main.mg", main, sizeof(main));
+    lsp_file_uri("tests/modules/exports.mg", exports, sizeof(exports));
+    lsp_file_uri("tests/modules/shapes/rect.mg", rect, sizeof(rect));
+    lsp_file_uri("tests/modules/geometry.mg", geometry, sizeof(geometry));
+    snprintf(message, sizeof(message),
+             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":"
+             "{\"workspace\":{\"workspaceFolders\":true}},\"workspaceFolders\":[{\"uri\":\"%s\","
+             "\"name\":\"modules\"}]}}", folder);
+    lsp_send(&capture, message, NULL);
+
+    static const char *source =
+        "import \"modules/exports\" as shapes\n"
+        "struct Dog\n"
+        "    name\n"
+        "    age\n"
+        "end\n"
+        "let made = shapes.make()\n"
+        "let point = shapes.Point(1, 2)\n"
+        "let dog = Dog { name = \"Rex\", age = 3 }\n"
+        "let options = &< width = 1, depth = 2 >\n"
+        "print(made.x, point.length(), shapes.area(3, 4), shapes.Color.Red)\n"
+        "print(dog.name, options.width)\n";
+    lsp_open_text(&capture, main, source);
+    assert(strstr(capture.text, "\"diagnostics\":[]") != NULL);
+
+    /* Definition and hover lead to the other file. */
+    out = lsp_ask_text(&capture, main, source, "definition", "shapes.ar|ea", "");
+    assert(strstr(out, "exports.mg\"") != NULL);
+    assert(strstr(out, "\"start\":{\"line\":6,\"character\":10}") != NULL);
+    out = lsp_ask_text(&capture, main, source, "definition", "made.|x", "");
+    assert(strstr(out, "exports.mg\"") != NULL && strstr(out, "\"line\":2") != NULL);
+    out = lsp_ask_text(&capture, main, source, "definition", "\"modules/ex|ports\"", "");
+    assert(strstr(out, "exports.mg\"") != NULL && strstr(out, "\"line\":0") != NULL);
+    out = lsp_ask_text(&capture, main, source, "definition", "shap|es.area", "");
+    assert(strstr(out, "lsp_main.mg\"") != NULL);
+    out = lsp_ask_text(&capture, main, source, "hover", "shapes.ar|ea", "");
+    assert(strstr(out, "`export fn area(width: number, height: number): number`\\n\\n"
+                       "Declared in `exports.mg`.") != NULL);
+    out = lsp_ask_text(&capture, main, source, "hover", "shap|es.area", "");
+    assert(strstr(out, "The file `exports.mg`. Its exports are Point, area,") != NULL);
+    out = lsp_ask_text(&capture, main, source, "signatureHelp", "area(3, |4)", "");
+    assert(strstr(out, "\"label\":\"fn area(width: number, height: number): number\"") != NULL);
+    assert(strstr(out, "\"activeParameter\":1") != NULL);
+    out = lsp_ask_text(&capture, main, source, "signatureHelp", "Point(1, |2)", "");
+    assert(strstr(out, "\"label\":\"Point(x: number, y: number)\"") != NULL);
+
+    /* Completion after a '.', and of the fields in a struct literal. */
+    static const struct {
+        const char *mark;
+        int count;
+        const char *some[2];
+    } completions[] = {
+        {"shapes.|area", 8, {"\"label\":\"make\"", "\"label\":\"Color\""}},
+        {"shapes.ar|ea", 8, {"\"label\":\"area\"", "\"label\":\"second\""}},
+        {"made.|x", 3, {"\"label\":\"x\"", "\"label\":\"length\""}},
+        {"point.|length", 3, {"\"label\":\"y\"", "\"label\":\"length\""}},
+        {"Color.|Red", 2, {"\"label\":\"Red\"", "\"label\":\"Green\""}},
+        {"dog.|name", 2, {"\"label\":\"name\"", "\"label\":\"age\""}},
+        {"options.|width", 2, {"\"label\":\"width\"", "\"label\":\"depth\""}},
+        {"Dog { |name", 1, {"\"label\":\"name\"", "\"insertText\":\"name = \""}},
+    };
+    for (size_t i = 0; i < sizeof(completions) / sizeof(completions[0]); i++) {
+        out = lsp_ask_text(&capture, main, source, "completion", completions[i].mark, "");
+        assert(count_text(out, "\"label\"") == completions[i].count);
+        assert(strstr(out, completions[i].some[0]) && strstr(out, completions[i].some[1]));
+    }
+    static const char *typed =
+        "struct Dog\n    name\nend\ntype Pair = &< a: number, b: number >\n"
+        "fn f(pair: Pair, dog: Dog)\n    try\n        g(pair.a, dog.name)?\n"
+        "    catch err\n        print(err.kind)\n    end\nend\n";
+    lsp_open_names(&capture, typed);
+    out = lsp_ask_names(&capture, typed, "completion", "dog: |Dog", "");
+    assert(strstr(out, "\"label\":\"Pair\"") && strstr(out, "\"label\":\"number\""));
+    assert(strstr(out, "\"label\":\"print\"") == NULL);
+    out = lsp_ask_names(&capture, typed, "completion", "pair.|a", "");
+    assert(count_text(out, "\"label\"") == 2 && strstr(out, "\"label\":\"b\"") != NULL);
+    out = lsp_ask_names(&capture, typed, "completion", "dog.|name", "");
+    assert(count_text(out, "\"label\"") == 1);
+    out = lsp_ask_names(&capture, typed, "completion", "err.|kind", "");
+    assert(count_text(out, "\"label\"") == 7 && strstr(out, "\"label\":\"hint\"") != NULL);
+
+    /* Types of an imported file, with the name of the import or alone. */
+    static const char *types =
+        "struct Place\n    at: shapes.Point\nend\n"
+        "import \"modules/exports\" as shapes\n"
+        "fn move(from: shapes.Point, to: Point?, color: shapes.Color)\n"
+        "    return Place(from).at.x + to.y + color\nend\n"
+        "print(move(shapes.make(), null, shapes.Color.Red))\n";
+    lsp_open_text(&capture, main, types);
+    assert(strstr(capture.text, "\"diagnostics\":[]") != NULL);
+    out = lsp_ask_text(&capture, main, types, "definition", "from: shapes.Po|int", "");
+    assert(strstr(out, "exports.mg\"") != NULL && strstr(out, "\"line\":1,") != NULL);
+    out = lsp_ask_text(&capture, main, types, "definition", "to: Po|int", "");
+    assert(strstr(out, "exports.mg\"") != NULL && strstr(out, "\"line\":1,") != NULL);
+    out = lsp_ask_text(&capture, main, types, "completion", "from: shapes.|Point", "");
+    assert(count_text(out, "\"label\"") == 2 && strstr(out, "\"label\":\"Color\"") != NULL);
+    out = lsp_ask_text(&capture, main, types, "completion", "from: |shapes", "");
+    assert(strstr(out, "\"label\":\"shapes\"") && strstr(out, "\"label\":\"Place\""));
+    out = lsp_ask_text(&capture, main, types, "completion", "to.|y", "");
+    assert(count_text(out, "\"label\"") == 3 && strstr(out, "\"label\":\"length\"") != NULL);
+    out = lsp_ask_text(&capture, main, types, "rename", "to: Po|int", ",\"newName\":\"Spot\"");
+    assert(strstr(out, exports) && strstr(out, main) && strstr(out, "/shipping.mg\""));
+    assert(count_text(out, "\"newText\":\"Spot\"") == 9);
+    out = lsp_ask_text(&capture, main, types, "rename", "at: sha|pes", ",\"newName\":\"forms\"");
+    assert(count_text(out, "\"newText\":\"forms\"") == 6);
+    static const char *no_type =
+        "import \"modules/exports\" as shapes\nlet _p: shapes.Pont = null\n";
+    lsp_open_text(&capture, main, no_type);
+    assert(strstr(capture.text, "exports.mg does not export 'Pont'.") != NULL);
+
+    /* A file that is open counts as the editor has it, also for the documents
+       that import it. */
+    static const char *before = "import \"modules/exports\" as shapes\nprint(shapes.fresh(1))\n";
+    lsp_open_text(&capture, main, before);
+    assert(strstr(capture.text, "exports.mg does not export 'fresh'.") != NULL);
+    lsp_open_text(&capture, exports, "export fn fresh(n) return n end\n");
+    assert(count_text(capture.text, "publishDiagnostics") == 2);
+    assert(strstr(capture.text, "lsp_main.mg\",\"diagnostics\":[]") != NULL);
+    lsp_open_text(&capture, exports, "export fn fresh(n, m) return n + m end\n");
+    assert(strstr(capture.text, "fresh() takes 2 arguments, but this call passes 1.") != NULL);
+    lsp_open_text(&capture, exports, "export fn fresh(n return n end\n");
+    assert(strstr(capture.text, "Cannot import \\\"modules/exports\\\": it has 1 error.") != NULL);
+    snprintf(message, sizeof(message), "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\","
+             "\"params\":{\"textDocument\":{\"uri\":\"%s\"}}}", exports);
+    lsp_send(&capture, message, NULL);
+    assert(strstr(capture.text, "exports.mg does not export 'fresh'.") != NULL);
+
+    /* A rename changes every file that uses the name: those in the open
+       folder, and those the editor has open. */
+    static const char *shape = "export fn area(w, h) return w * h end\nexport const unit = 1\n";
+    lsp_open_text(&capture, rect, shape);
+    static const char *user = "import \"modules/shapes/rect\"\nprint(rect.area(1, 2))\n";
+    lsp_open_text(&capture, main, user);
+    out = lsp_ask_text(&capture, rect, shape, "rename", "ar|ea", ",\"newName\":\"surface\"");
+    assert(count_text(out, "\"newText\":\"surface\"") == 3);
+    assert(strstr(out, rect) && strstr(out, main) && strstr(out, "/geometry.mg\""));
+    out = lsp_ask_text(&capture, main, user, "rename", "rect.ar|ea", ",\"newName\":\"surface\"");
+    assert(count_text(out, "\"newText\":\"surface\"") == 3);
+    out = lsp_ask_text(&capture, main, user, "rename", "rect.ar|ea", ",\"newName\":\"unit\"");
+    assert(strstr(out, "Line 2 of rect.mg already declares 'unit'.") != NULL);
+    static const char *computed =
+        "import \"modules/shapes/rect\"\nlet key = \"area\"\nprint(rect[key](1, 2))\n";
+    lsp_open_text(&capture, main, computed);
+    out = lsp_ask_text(&capture, rect, shape, "rename", "ar|ea", ",\"newName\":\"surface\"");
+    assert(strstr(out, "line 3 of lsp_main.mg looks up a member of 'rect'") != NULL);
+    static const char *escaped =
+        "import \"modules/shapes/rect\"\nfn f(m) return m.area(1, 2) end\nprint(f(rect))\n";
+    lsp_open_text(&capture, main, escaped);
+    out = lsp_ask_text(&capture, rect, shape, "rename", "ar|ea", ",\"newName\":\"surface\"");
+    assert(strstr(out, "line 2 of lsp_main.mg uses this name on a value whose type is not known")
+           != NULL);
+
+    mg_lsp_set_sink(NULL, NULL);
+    mg_lsp_reset();
+}
+
+/* Warnings about code that compiles. */
+static void test_language_server_warnings(void) {
+    static LspCapture capture;
+    mg_lsp_reset();
+    mg_lsp_set_sink(lsp_capture, &capture);
+    static const struct {
+        const char *text;
+        const char *warning;   /* NULL when there is none */
+    } cases[] = {
+        {"let a = 1\n", "The variable 'a' is never used."},
+        {"let _a = 1\n", NULL},
+        {"let @a = 1\n", NULL},
+        {"let a, b = 1, 2\nprint(b)\n", NULL},
+        {"fn f(n) return f(n) end\n", "The function 'f' is never used."},
+        {"fn f() return 1 end\nprint(_\"{f()}\")\n", NULL},
+        {"for i in 0..2 print(\"x\") end\n", NULL},
+        {"fn f(a, b) return a end\nprint(f(1))\n", "f() takes 2 arguments, but this call passes 1."},
+        {"const f = fn(a) return a end\nprint(f())\n",
+         "f() takes 1 argument, but this call passes 0."},
+        {"struct P\n    x\nend\nfn P.f(self, a) return a end\nlet p = P(1)\nprint(p.f(1), p.f())\n",
+         "f() takes 1 argument, but this call passes 0."},
+        /* A function or method that gets another value can take others. */
+        {"fn f()\n    fn g() return 1 end\n    g = fn(x) return x end\n    return g(5)\nend\n"
+         "print(f())\n", NULL},
+        {"struct P end\nfn P.f(self) return 1 end\nfn P.f(self, n) return n end\nprint(P().f(4))\n",
+         NULL},
+        {"struct P end\nfn P.f(self) return 1 end\nP.f = fn(self, n) return n end\n"
+         "print(P().f(4))\n", NULL},
+        {"struct P\n    x\nend\nprint(P(1, 2))\n", "P has 1 field, but this call passes 2 values."},
+        {"print(math.sqroot(4))\n",
+         "The module 'math' has no 'sqroot'.\\nhint: The closest name is 'sqrt'."},
+        {"math.twice = fn(n) return n * 2 end\nprint(math.twice(4))\n", NULL},
+        {"let math = &< twice = 2 >\nprint(math.twice)\n", NULL},
+        {"fn f()\n    return 1\n    print(2)\nend\nf()\n", "This code never runs"},
+        {"loop\n    if true then break end\n    print(1)\nend\n", NULL},
+        {"!nocheck\nlet a = 1\nprint(math.sqroot(4))\n", NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        lsp_open_names(&capture, cases[i].text);
+        if (cases[i].warning) {
+            assert(count_text(capture.text, "\"severity\":2") == 1);
+            assert(strstr(capture.text, cases[i].warning) != NULL);
+        } else {
+            assert(strstr(capture.text, "\"diagnostics\":[]") != NULL);
+        }
+    }
+    lsp_open_names(&capture, cases[0].text);
+    assert(strstr(capture.text, "\"severity\":2,\"tags\":[1]") != NULL);
+    mg_lsp_set_sink(NULL, NULL);
+    mg_lsp_reset();
+
+    /* The same ones for --check. */
+    assert(mg_print_warnings("let a = 1\nprint(math.sqroot(4))\n", "warnings.mg", false) == 2);
+    assert(mg_print_warnings("print(math.sqrt(4))\n", "warnings.mg", false) == 0);
+}
+
+/* Asks about a range of a document, which starts and ends at the given lines. */
+static const char *lsp_ask_range(LspCapture *capture, const char *uri, const char *method,
+                                 int first_line, int last_line, const char *more) {
+    char message[1536];
+    snprintf(message, sizeof(message),
+             "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/%s\",\"params\":{"
+             "\"textDocument\":{\"uri\":\"%s\"},\"range\":{\"start\":{\"line\":%d,"
+             "\"character\":0},\"end\":{\"line\":%d,\"character\":0}}%s}}", method, uri,
+             first_line, last_line, more);
+    return lsp_send(capture, message, NULL);
+}
+
+/* References, highlights, the check before a rename and the search for a
+   symbol. */
+static void test_language_server_uses(void) {
+    static LspCapture capture;
+    mg_lsp_reset();
+    mg_lsp_set_sink(lsp_capture, &capture);
+    const char *out;
+    char folder[1024], main[1024], rect[1024], message[2048];
+    out = lsp_send(&capture, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+                   NULL);
+    assert(strstr(out, "\"renameProvider\":true") != NULL);
+    lsp_file_uri("tests/modules/shapes", folder, sizeof(folder));
+    lsp_file_uri("tests/lsp_main.mg", main, sizeof(main));
+    lsp_file_uri("tests/modules/shapes/rect.mg", rect, sizeof(rect));
+    snprintf(message, sizeof(message),
+             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":"
+             "\"%s\",\"capabilities\":{\"textDocument\":{\"rename\":{\"prepareSupport\":true}}}}}",
+             folder);
+    out = lsp_send(&capture, message, NULL);
+    assert(strstr(out, "\"renameProvider\":{\"prepareProvider\":true}") != NULL);
+    assert(strstr(out, "\"referencesProvider\":true") != NULL);
+
+    /* A file with exports is checked as the module it is. */
+    static const char *shape =
+        "export fn area(w, h) return w * h end\nexport const unit = 1\nprint(area(unit, 2))\n";
+    lsp_open_text(&capture, rect, shape);
+    assert(strstr(capture.text, "\"diagnostics\":[]") != NULL);
+    static const char *user =
+        "import \"modules/shapes/rect\"\nlet total = rect.area(1, 2)\ntotal += 1\nprint(total)\n";
+    lsp_open_text(&capture, main, user);
+    out = lsp_ask_text(&capture, main, user, "references", "rect.ar|ea", "");
+    assert(count_text(out, "\"range\"") == 3);
+    assert(strstr(out, rect) && strstr(out, main));
+    out = lsp_ask_text(&capture, rect, shape, "references", "ar|ea",
+                       ",\"context\":{\"includeDeclaration\":false}");
+    assert(count_text(out, "\"range\"") == 2);
+    out = lsp_ask_text(&capture, main, user, "references", "to|tal", "");
+    assert(count_text(out, "\"range\"") == 3 && strstr(out, rect) == NULL);
+    out = lsp_ask_text(&capture, main, user, "references", "pr|int", "");
+    assert(strstr(out, rect) && strstr(out, main));
+    out = lsp_ask_text(&capture, main, user, "references", "im|port", "");
+    assert(strstr(out, "\"result\":null") != NULL);
+
+    static const char *named = "import \"modules/shapes/rect\" as r\nprint(r.area(1, 2))\n";
+    lsp_open_text(&capture, main, named);
+    out = lsp_ask_text(&capture, main, named, "references", "as |r", "");
+    assert(count_text(out, "\"range\"") == 2 && strstr(out, "\"character\":32}") != NULL);
+    lsp_open_text(&capture, main, user);
+
+    /* 3 is a place that gives the name a value, and 2 one that reads it. */
+    out = lsp_ask_text(&capture, main, user, "documentHighlight", "to|tal", "");
+    assert(count_text(out, "\"kind\":3") == 2 && count_text(out, "\"kind\":2") == 1);
+    out = lsp_ask_text(&capture, main, user, "documentHighlight", "(1|, 2)", "");
+    assert(strstr(out, "\"result\":null") != NULL);
+
+    out = lsp_ask_text(&capture, main, user, "prepareRename", "rect.ar|ea", "");
+    assert(strstr(out, "\"start\":{\"line\":1,\"character\":17}") != NULL);
+    assert(strstr(out, "\"placeholder\":\"area\"") != NULL);
+    out = lsp_ask_text(&capture, main, user, "prepareRename", "pr|int", "");
+    assert(strstr(out, "Cannot rename 'print': this file does not declare it.") != NULL);
+
+    static const struct {
+        const char *query;
+        int count;
+        const char *found;
+    } searches[] = {
+        {"area", 1, "\"name\":\"area\",\"kind\":12"},
+        {"UN", 1, "\"name\":\"unit\",\"kind\":14"},
+        {"tl", 1, "\"name\":\"total\",\"kind\":13"},
+        {"nothing", 0, "\"result\":[]"},
+    };
+    for (size_t i = 0; i < sizeof(searches) / sizeof(searches[0]); i++) {
+        snprintf(message, sizeof(message),
+                 "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"workspace/symbol\",\"params\":"
+                 "{\"query\":\"%s\"}}", searches[i].query);
+        out = lsp_send(&capture, message, NULL);
+        assert(count_text(out, "\"location\"") == searches[i].count);
+        assert(strstr(out, searches[i].found) != NULL);
+    }
+    mg_lsp_set_sink(NULL, NULL);
+    mg_lsp_reset();
+}
+
+/* Changes that repair an error or a warning, and formatting a part. */
+static void test_language_server_fixes(void) {
+    static LspCapture capture;
+    mg_lsp_reset();
+    mg_lsp_set_sink(lsp_capture, &capture);
+    static const struct {
+        const char *text;
+        const char *title;    /* NULL when there is no fix */
+        const char *edit;
+    } cases[] = {
+        {"let total = 1\nprint(totl)\n", "Change to 'total'",
+         "\"start\":{\"line\":1,\"character\":6},\"end\":{\"line\":1,\"character\":10}},"
+         "\"newText\":\"total\""},
+        {"function f() return 1 end\nprint(f())\n", "Change to 'fn'", "\"newText\":\"fn\""},
+        {"let a = 1\nif a == 1 then\n    print(1)\nelse if a == 2 then\n    print(2)\nend\n",
+         "Change to 'elseif'",
+         "\"start\":{\"line\":3,\"character\":0},\"end\":{\"line\":3,\"character\":7}}"},
+        {"enum Color { Red }\nprint(Color.Rde)\n", "Change to 'Red'", "\"newText\":\"Red\""},
+        {"!strict\nstruct P\n    name\nend\nlet p = P(1)\nprint(p.nme)\n", "Change to 'name'",
+         "\"start\":{\"line\":5,\"character\":8}"},
+        {"print(math.sqroot(4))\n", "Change to 'sqrt'", "\"newText\":\"sqrt\""},
+        {"let lonely = 1\n", "Start the name with '_'",
+         "\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":4}},"
+         "\"newText\":\"_\""},
+        {"fn f()\n    return 1\n    print(2)\nend\nf()\n", "Remove the code that never runs",
+         "\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":3,\"character\":0}},"
+         "\"newText\":\"\""},
+        {"print(1 +)\n", NULL, NULL},
+        {"print(1)\n", NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        lsp_open_names(&capture, cases[i].text);
+        const char *out = lsp_ask_range(&capture, "untitled:names", "codeAction", 0, 9, "");
+        if (!cases[i].title) {
+            assert(strstr(out, "\"result\":[]") != NULL);
+            continue;
+        }
+        assert(count_text(out, "\"title\"") == 1);
+        assert(strstr(out, cases[i].title) && strstr(out, cases[i].edit));
+    }
+    /* Only the fixes in the range, and only when the editor wants any. */
+    lsp_open_names(&capture, "let first = 1\n\n\nlet second = 2\n");
+    const char *out = lsp_ask_range(&capture, "untitled:names", "codeAction", 2, 4, "");
+    assert(count_text(out, "\"title\"") == 1 && strstr(out, "\"line\":3") != NULL);
+    out = lsp_ask_range(&capture, "untitled:names", "codeAction", 0, 4,
+                        ",\"context\":{\"diagnostics\":[],\"only\":[\"refactor\"]}");
+    assert(strstr(out, "\"result\":[]") != NULL);
+    out = lsp_ask_range(&capture, "untitled:names", "codeAction", 0, 4,
+                        ",\"context\":{\"diagnostics\":[],\"only\":[\"quickfix\"]}");
+    assert(count_text(out, "\"title\"") == 2);
+
+    lsp_open_names(&capture, "if true then\nprint(1)\nprint(2)\nend");
+    out = lsp_ask_range(&capture, "untitled:names", "rangeFormatting", 1, 2, "");
+    assert(strstr(out, "\"newText\":\"    print(1)\\n\"") != NULL);
+    out = lsp_ask_range(&capture, "untitled:names", "rangeFormatting", 3, 4, "");
+    assert(strstr(out, "\"newText\":\"end\"") != NULL);
+    mg_lsp_set_sink(NULL, NULL);
+    mg_lsp_reset();
+
+    bool unfinished = false;
+    char *formatted = mg_format_source("if a then\r\nb()\r\n", &unfinished);
+    assert(strcmp(formatted, "if a then\r\n    b()\r\n") == 0 && unfinished);
+    free(formatted);
+    /* A function type has no body, wherever it stands in a type. */
+    static const char *const types[] = {
+        "let d: &<string, fn(number): number> = &< >\nprint(d)\n",
+        "let a: [[fn(): number]] = []\nprint(a)\n",
+        "struct A\n    go: &<string, fn(): null>\n    back: fn(): null?\nend\nprint(1)\n",
+        "fn f(a: fn(fn(): null, [number]): lib.Point, b)\n    print(a > b)\nend\nprint(2)\n",
+        "fn f(): &<string, fn(): null>\n    return &< a = b >\nend\nprint(2)\n",
+        "type A = &<\n    a: &<string, fn(): null>,\n    b: [fn(number): null]\n>\nprint(1)\n",
+        "type A = fn(): null\nfn f() return 1 end\nprint(1)\n",
+        "extern fn on(call: fn(): null): fn(): null\nfn f()\n    print(1)\nend\n",
+        "if type == 1 then\n    fn f()\n        print(1)\n    end\nend\n",
+        "let x: number = 1 if x < 2 then\n    print(fn() return x end)\nend\n",
+    };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+        formatted = mg_format_source(types[i], &unfinished);
+        assert(strcmp(formatted, types[i]) == 0 && !unfinished);
+        free(formatted);
+    }
+    static const char *const open_texts[] = {"f(", "[1,\n", "\"ab", "//[[ a", "fn f()\n"};
+    for (size_t i = 0; i < sizeof(open_texts) / sizeof(open_texts[0]); i++) {
+        free(mg_format_source(open_texts[i], &unfinished));
+        assert(unfinished);
+    }
+    static const char *const closed_texts[] = {"", "f()", "[1,\n2]", "fn f()\nend\n", "a = \"[\""};
+    for (size_t i = 0; i < sizeof(closed_texts) / sizeof(closed_texts[0]); i++) {
+        free(mg_format_source(closed_texts[i], &unfinished));
+        assert(!unfinished);
+    }
+}
+
+/* Entries of an interactive session share their variables. */
+static void test_session(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm->suppress_error_output = true;
+    MgSession *session = mg_session_new(vm);
+    static const struct {
+        const char *source;
+        InterpretResult result;
+        const char *value;     /* the first value it gives, or NULL */
+    } entries[] = {
+        {"1 + 2", INTERPRET_OK, "3"},
+        {"let x = 10", INTERPRET_OK, NULL},
+        {"x", INTERPRET_OK, "10"},
+        {"x += 5", INTERPRET_OK, NULL},
+        {"let bump = fn() x += 1 return x end", INTERPRET_OK, NULL},
+        {"bump()", INTERPRET_OK, "16"},
+        {"x * 2", INTERPRET_OK, "32"},
+        /* A later variable with the same name is another one. */
+        {"let x = \"new\"", INTERPRET_OK, NULL},
+        {"bump()", INTERPRET_OK, "17"},
+        {"x", INTERPRET_OK, "new"},
+        {"struct Point\n    x\n    y\nend\nlet p = Point(3, 4)", INTERPRET_OK, NULL},
+        {"fn Point.sum(self) return self.x + self.y end", INTERPRET_OK, NULL},
+        {"p.sum() + Point { x = 1, y = 2 }.sum()", INTERPRET_OK, "10"},
+        {"enum Color { Red, Green }", INTERPRET_OK, NULL},
+        {"Color.Green", INTERPRET_OK, "1"},
+        {"Color.Blue", INTERPRET_COMPILE_ERROR, NULL},
+        {"const LIMIT = 3 let len = 7", INTERPRET_OK, NULL},
+        {"LIMIT = 4", INTERPRET_COMPILE_ERROR, NULL},
+        {"len", INTERPRET_OK, "7"},
+        /* An error leaves the session as it was, with what already ran. */
+        {"missing", INTERPRET_COMPILE_ERROR, NULL},
+        {"let y = 1 + \"a\"", INTERPRET_RUNTIME_ERROR, NULL},
+        {"y", INTERPRET_COMPILE_ERROR, NULL},
+        {"let z = 5 z + null", INTERPRET_RUNTIME_ERROR, NULL},
+        {"z", INTERPRET_OK, "5"},
+        {"let a, b = 1, 2 let c = fn() return a + b end", INTERPRET_OK, NULL},
+        {"b = 40", INTERPRET_OK, NULL},
+        {"c()", INTERPRET_OK, "41"},
+        {"null", INTERPRET_OK, NULL},
+        {"return 8", INTERPRET_OK, "8"},
+        {"let @shared = 6", INTERPRET_OK, NULL},
+        {"@shared", INTERPRET_OK, "6"},
+        {"task.run(fn() z = 9 end)", INTERPRET_OK, NULL},
+        {"z", INTERPRET_OK, "9"},
+        {"", INTERPRET_OK, NULL},
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        Value results[8];
+        int count = 0;
+        assert(mg_session_run(session, entries[i].source, results, 8, &count) ==
+               entries[i].result);
+        assert((count > 0) == (entries[i].value != NULL));
+        if (count > 0) {
+            size_t length;
+            char *text = format_value(results[0], &length);
+            assert(strcmp(text, entries[i].value) == 0);
+            free(text);
+        }
+        gc_major_collect(vm);
+    }
+    /* A call that fails gives null and its error, and an error at run time
+       names the entry. */
+    Value results[8];
+    int count = 0;
+    assert(mg_session_run(session, "string.at(5, 1)", results, 8, &count) == INTERPRET_OK);
+    assert(count == 2 && IS_NULL(results[0]) && IS_ERROR_OBJ(results[1]));
+    assert(mg_session_run(session, "\n1 + null", results, 8, &count) == INTERPRET_RUNTIME_ERROR);
+    int number = 0;
+    assert(sscanf(vm_last_error_file(vm), "<entry %d>", &number) == 1);
+    assert(vm_last_error_line(vm) == 2);
+    assert(strcmp(mg_session_source(session, number), "\n1 + null") == 0);
+    assert(mg_session_source(session, number + 1) == NULL);
+
+    /* More variables than one function can hold. */
+    char source[64];
+    for (int i = 0; i < 600; i++) {
+        snprintf(source, sizeof(source), "let v%d = %d", i, i);
+        assert(mg_session_run(session, source, results, 8, &count) == INTERPRET_OK);
+    }
+    assert(mg_session_run(session, "v0 + v300 + v599", results, 8, &count) == INTERPRET_OK);
+    assert(count == 1 && AS_NUMBER(results[0]) == 899);
+    mg_session_free(session);
+    vm_delete(vm);
+}
+
+/* A file with exports can be checked, but not run by itself. */
+static void test_checking_a_module(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm->suppress_error_output = true;
+    static const char *module = "export fn twice(n) return n * 2 end\n";
+    assert(mg_check_file(vm, module, "module.mg") != NULL);
+    assert(vm_compile_named(vm, module, "module.mg") == NULL);
+    assert(mg_check_file(vm, "export let a = b\n", "module.mg") == NULL);
+    assert(strcmp(vm_last_error(vm), "Undefined variable 'b'.") == 0);
+    vm_delete(vm);
 }
 
 /* A failed compile keeps every error with its place, label, hint and
@@ -2330,7 +3176,7 @@ static void test_int_string_cache_is_weak(void) {
     const char *source =
         "let total = 0\n"
         "for i in 0..200000\n"
-        "    total = total + len(tostring(i))\n"
+        "    total = total + len(tostring(i % 1000))\n"
         "end\n"
         "let @digits = total\n";
     assert(vm_interpret_named(vm, source, "<api-int-cache>") == INTERPRET_OK);
@@ -2345,15 +3191,15 @@ static void test_int_string_cache_is_weak(void) {
        the compiler from folding the call.) */
     const char *keep =
         "let @kept = \"\"\n"
-        "for i in 12345..12346\n"
+        "for i in 345..346\n"
         "    kept = tostring(i)\n"
         "end\n";
     assert(vm_interpret_named(vm, keep, "<api-int-cache>") == INTERPRET_OK);
     gc_collect(vm);
     gc_collect(vm);
     assert(vm->int_str_cache_used_count == 1);
-    assert(vm->int_str_cache[12345] != NULL);
-    assert(strcmp(vm->int_str_cache[12345]->chars, "12345") == 0);
+    assert(vm->int_str_cache[345] != NULL);
+    assert(strcmp(vm->int_str_cache[345]->chars, "345") == 0);
     vm_delete(vm);
 }
 
@@ -2381,7 +3227,7 @@ static void test_versions_and_bytecode_from_memory(void) {
     assert(strcmp(mg_version(), MG_VERSION_STRING) == 0);
     assert(mg_version_number() == MG_VERSION_NUMBER);
     assert(MG_VERSION_NUMBER == MG_VERSION_MAJOR * 10000 + MG_VERSION_MINOR * 100 + MG_VERSION_PATCH);
-    assert(mg_bytecode_format() == 0x0112);
+    assert(mg_bytecode_format() == 0x0113);
 
     const char *path = "tests/.runtime_api_memory_load.mgc";
     VM *writer = vm_new();
@@ -2419,11 +3265,11 @@ static void test_versions_and_bytecode_from_memory(void) {
     assert_load_error(vm, "truncated, damaged or fails verification");
     free(longer);
 
-    bytes[0] = 0x11;  /* format 1.17, which 1.3.0 wrote, instead of 1.18 */
+    bytes[0] = 0x12;  /* format 1.18, which 1.3.1 wrote, instead of 1.19 */
     assert(vm_load_bytecode_from_memory(vm, bytes, size) == NULL);
-    assert_load_error(vm, "This bytecode is format 1.17; Magnesium " MG_VERSION_STRING
-                          " reads format 1.18.");
-    bytes[0] = 0x12;
+    assert_load_error(vm, "This bytecode is format 1.18; Magnesium " MG_VERSION_STRING
+                          " reads format 1.19.");
+    bytes[0] = 0x13;
 
     bytes[3] = 'X';
     assert(vm_load_bytecode_from_memory(vm, bytes, size) == NULL);
@@ -2717,6 +3563,20 @@ static void test_module_resolver(void) {
     assert(AS_NUMBER(global_or_fail(vm, "loads")) == 2);
     assert(vm_forget_module(vm, NULL));
     assert(!vm_forget_module(vm, NULL));
+
+    /* The type checker of a !strict script reads the module first. The
+       resolver is still asked once for each import. */
+    int before = state.calls;
+    assert(vm_interpret_named(vm, "!strict\nimport \"helpers\" as h\n"
+                                  "assert(h.plus_one(1) == 2)\n", "plugin:main") == INTERPRET_OK);
+    assert(state.calls == before + 1);
+    assert(vm_compile_named(vm, "!strict\nimport \"helpers\" as h\nprint(h.plus_two(1))\n",
+                            "plugin:main") == NULL);
+    assert(strcmp(vm_last_error(vm), "\"helpers\" does not export 'plus_two'.") == 0);
+    assert(state.calls == before + 2);
+    assert(vm_compile_named(vm, "!strict\nimport \"broken\"\nprint(broken.x)\n",
+                            "plugin:main") == NULL);
+    assert(vm_compile_error_count(vm) == 2);
 
     /* Errors in a provided module, and a module claimed but not provided. */
     assert(vm_compile_named(vm, "import \"broken\"\n", "plugin:main") == NULL);
@@ -3179,6 +4039,160 @@ static void test_remembered_set_holds_each_object_once(void) {
     vm_delete(vm);
 }
 
+/* A large old array or dict is remembered by the slots that changed. Code that
+   moves its items has it remembered as a whole. */
+static void test_large_collections_remember_slots(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    ObjArray *array = new_array(vm);
+    ObjDict *dict = new_dict(vm);
+    assert(vm_root_value(vm, OBJ_VAL(array)) && vm_root_value(vm, OBJ_VAL(dict)));
+    assert(vm_set_global_value(vm, "items", OBJ_VAL(array)));
+    for (int i = 0; i < 200; i++) {
+        array_push(vm, array, INT_VAL(i));
+        dict_set_value(vm, dict, INT_VAL(i), INT_VAL(i));
+    }
+    gc_major_collect(vm);
+    assert(array->obj.is_old && dict->obj.is_old);
+
+    array_set(vm, array, 150, OBJ_VAL(new_text(vm, "stored", 6)));
+    array_push(vm, array, OBJ_VAL(new_text(vm, "pushed", 6)));
+    dict_set_value(vm, dict, INT_VAL(7), OBJ_VAL(new_text(vm, "changed", 7)));
+    dict_set(vm, dict, new_text(vm, "added", 5), OBJ_VAL(new_text(vm, "value", 5)));
+    assert(vm->remembered_count == 0 && vm->remembered_slot_count == 5);
+    /* A slot that is gone by the time of the collection is skipped. */
+    array_push(vm, array, OBJ_VAL(new_text(vm, "gone", 4)));
+    array->count--;
+    /* Two collections: the first one also keeps what C code just made. */
+    gc_minor_collect(vm);
+    gc_minor_collect(vm);
+    assert(vm->remembered_slot_count == 0);
+    assert(memcmp(AS_STRING(array->items[150])->chars, "stored", 7) == 0);
+    assert(memcmp(AS_STRING(array->items[200])->chars, "pushed", 7) == 0);
+    Value value;
+    assert(dict_get_value(dict, INT_VAL(7), &value));
+    assert(memcmp(AS_STRING(value)->chars, "changed", 8) == 0);
+    assert(dict_get(dict, copy_string(vm, "added", 5), &value));
+    assert(memcmp(AS_STRING(value)->chars, "value", 6) == 0);
+
+    /* Items that move between a store and the collection. */
+    gc_major_collect(vm);
+    const char *moves =
+        "let list = @items\n"
+        "for round in 0..300\n"
+        "    list[100] = [round, \"a\" + tostring(round)]\n"
+        "    array.insert(list, 1, [round])\n"
+        "    for i in 0..60 let garbage = [i, [i]] end\n"
+        "    if list[101][0] != round or list[101][1] != \"a\" + tostring(round) then error(\"lost\") end\n"
+        "    array.remove(list, 1)\n"
+        "    if list[100][0] != round then error(\"lost after remove\") end\n"
+        "end\n";
+    size_t limit = vm->nursery_limit;
+    vm->nursery_limit = 4096;
+    assert(vm_interpret_named(vm, moves, "moves.mg") == INTERPRET_OK);
+    vm->nursery_limit = limit;
+
+    /* Rebuilding a dict without its deleted entries moves the others. */
+    gc_major_collect(vm);
+    for (int i = 0; i < 90; i++) assert(dict_delete_value(dict, INT_VAL(i)));
+    for (int i = 1000; i < 1400; i++) {
+        dict_set_value(vm, dict, INT_VAL(i), OBJ_VAL(new_text(vm, "moved entry", 11)));
+        if (i % 150 == 0) {
+            gc_minor_collect(vm);
+            gc_minor_collect(vm);
+        }
+    }
+    gc_minor_collect(vm);
+    gc_minor_collect(vm);
+    for (int i = 1000; i < 1400; i++) {
+        assert(dict_get_value(dict, INT_VAL(i), &value));
+        assert(memcmp(AS_STRING(value)->chars, "moved entry", 12) == 0);
+    }
+
+    /* Storing the same value for ever does not grow the list for ever. */
+    gc_major_collect(vm);
+    Value young = OBJ_VAL(new_text(vm, "again", 5));
+    for (int i = 0; i < 1000000; i++) array_set(vm, array, i % 100, young);
+    assert(vm->remembered_slot_count <= 1 << 18 && vm->remembered_count == 1);
+    gc_minor_collect(vm);
+    assert(vm->remembered_count == 0 && vm->remembered_slot_count == 0);
+    assert(memcmp(AS_STRING(array->items[99])->chars, "again", 6) == 0);
+    vm_delete(vm);
+}
+
+/* Small arrays and dicts are one allocation, and move out of it as they grow. */
+static void test_small_collections_are_inline(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    gc_major_collect(vm);
+    gc_major_collect(vm);
+    size_t before = vm->bytes_allocated;
+    for (int room = 0; room <= 40; room++) {
+        ObjArray *array = new_array_with_room(vm, room);
+        VMRoot *root = vm_root_value(vm, OBJ_VAL(array));
+        assert(array->count == 0 && array->capacity >= room);
+        assert(array_is_inline(array) == (room >= 1 && room <= MAX_INLINE_ITEMS));
+        for (int i = 0; i < room; i++) array_push(vm, array, INT_VAL(i));
+        assert(array_is_inline(array) == (room >= 1 && room <= MAX_INLINE_ITEMS));
+        for (int i = room; i < room + 70; i++) array_push(vm, array, INT_VAL(i));
+        assert(!array_is_inline(array) && array->count == room + 70);
+        for (int i = 0; i < array->count; i++) assert(array->items[i] == INT_VAL(i));
+        vm_unroot_value(vm, root);
+    }
+    for (int room = 0; room <= 40; room++) {
+        ObjDict *dict = new_dict_with_room(vm, room);
+        VMRoot *root = vm_root_value(vm, OBJ_VAL(dict));
+        assert(dict->entry_capacity >= room && dict->entry_capacity >= 2);
+        assert(dict_is_inline(dict) == (room <= SMALL_DICT_ENTRIES));
+        assert((dict->capacity == 0) == (room <= SMALL_DICT_ENTRIES));
+        DictEntry *entries = dict->entries;
+        for (int i = 0; i < room; i++) assert(dict_set_value(vm, dict, INT_VAL(i), INT_VAL(-i)));
+        assert(dict->entries == entries);
+        /* Deleted entries make room before the dict grows. */
+        for (int turn = 0; turn < 500; turn++) {
+            assert(dict_set_value(vm, dict, INT_VAL(1000 + turn), TRUE_VAL));
+            assert(dict_delete_value(dict, INT_VAL(1000 + turn)));
+        }
+        assert(dict->count == room && dict->entry_capacity <= (room < 8 ? 24 : room * 4));
+        Value value;
+        for (int i = 0; i < room; i++) {
+            assert(dict_get_value(dict, INT_VAL(i), &value) && value == INT_VAL(-i));
+        }
+        assert(!dict_get_value(dict, INT_VAL(1000), &value));
+        dict_clear(dict);
+        assert(dict->count == 0 && !dict_get_value(dict, INT_VAL(0), &value));
+        assert(dict_set_value(vm, dict, INT_VAL(0), FALSE_VAL) && dict->count == 1);
+        vm_unroot_value(vm, root);
+    }
+    gc_major_collect(vm);
+    gc_major_collect(vm);
+    assert(vm->bytes_allocated == before);
+    vm_delete(vm);
+}
+
+/* Functions too short to loop or call are stopped too, however they are run. */
+static void test_deadline_stops_short_functions(void) {
+    static const char *const sources[] = {
+        "let @runs = 0\n"
+        "fn again() @runs += 1 task.run(again) end\n"
+        "task.run(again)\n",
+        "let list = []\n"
+        "for i in 0..60000 array.push(list, i * 7919 % 60013) end\n"
+        "loop array.sort(list, fn(a, b) return b < a end) end\n",
+    };
+    for (int i = 0; i < 2; i++) {
+        VM *vm = vm_new();
+        assert(vm != NULL);
+        vm->suppress_error_output = true;
+        vm_set_deadline(vm, 60);
+        clock_t start = clock();
+        assert(vm_interpret_named(vm, sources[i], "short.mg") == INTERPRET_RUNTIME_ERROR);
+        assert(strcmp(vm_last_error_kind(vm), "DeadlineError") == 0);
+        assert((double)(clock() - start) / CLOCKS_PER_SEC < 5);
+        vm_delete(vm);
+    }
+}
+
 /* The table of strings and a dict keep the size their contents need, however
    many strings and keys have come and gone. */
 static void test_tables_do_not_keep_growing(void) {
@@ -3273,7 +4287,7 @@ static void test_text_outside_the_string_table(void) {
                               "text.mg") == INTERPRET_OK);
     Value text;
     assert(vm_get_global_value(vm, "t", &text) && !AS_STRING(text)->is_interned);
-    assert(vm_get_global_value(vm, "u", &text) && AS_STRING(text)->is_interned);
+    assert(vm_get_global_value(vm, "u", &text) && AS_STRING(text) == vm->int_str_cache[7]);
     vm_delete(vm);
 }
 
@@ -3440,6 +4454,195 @@ static void test_coroutines_across_host_calls(void) {
     vm_delete(vm);
 }
 
+/* Native code can hold a new object in a variable through one collection. */
+static ObjArray *held_array;
+static Value hold_through_collection(VM *vm, int argc, Value *args) {
+    (void)argc;
+    (void)args;
+    held_array = new_array(vm);
+    array_push(vm, held_array, OBJ_VAL(new_text(vm, "held", 4)));
+    gc_minor_collect(vm);
+    assert(!held_array->obj.is_old && held_array->count == 1);
+    assert(memcmp(AS_STRING(held_array->items[0])->chars, "held", 5) == 0);
+    return OBJ_VAL(held_array);
+}
+
+static int count_slabs(VM *vm) {
+    int count = 0;
+    for (Slab *slab = vm->slab_blocks; slab; slab = slab->next) count++;
+    return count;
+}
+
+static void test_collections_free_what_nothing_holds(void) {
+    assert(sizeof(Obj) == 8);
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    gc_major_collect(vm);
+    size_t before = vm->bytes_allocated;
+    assert(vm->young_count == 0);
+
+    /* What a host made is kept once, and then has to be rooted. */
+    ObjArray *array = new_array(vm);
+    array_push(vm, array, NUMBER_VAL(1));
+    gc_minor_collect(vm);
+    assert(vm->young_count == 1 && vm->young[0] == (Obj *)array);
+    assert(!array->obj.is_old && array->count == 1);
+    gc_minor_collect(vm);
+    assert(vm->young_count == 0 && vm->bytes_allocated == before);
+    /* An object too large for a slab. */
+    size_t text_length = 5000;
+    char *text = malloc(text_length + 1);
+    assert(text != NULL);
+    memset(text, 'x', text_length + 1);
+    (void)new_text(vm, text, (int)text_length);
+    gc_minor_collect(vm);
+    gc_minor_collect(vm);
+    assert(vm->large_objects == NULL && vm->bytes_allocated == before);
+    free(text);
+
+    /* The garbage of a script does not pile up in the old generation. */
+    vm_register_native(vm, "hold", hold_through_collection, 0, NULL, NULL);
+    assert(vm_interpret_named(vm,
+        "@result = hold()\n"
+        "let last = null\n"
+        "for i in 0..300000\n"
+        "    last = [i, [i]]\n"
+        "end\n"
+        "@last = last\n", "garbage.mg") == INTERPRET_OK);
+    Value value;
+    assert(vm_get_global_value(vm, "result", &value) && AS_ARRAY(value) == held_array);
+    assert(strcmp(string_chars(vm, AS_STRING(held_array->items[0])), "held") == 0);
+    assert(vm->peak_bytes_allocated < before + 2 * GC_MIN_GROWTH_BYTES);
+    gc_major_collect(vm);
+
+    /* Slabs that are empty again go back to the system. */
+    int slabs = count_slabs(vm);
+    assert(vm_interpret_named(vm,
+        "@many = []\n"
+        "for i in 0..200000\n"
+        "    push(@many, [i])\n"
+        "end\n", "many.mg") == INTERPRET_OK);
+    assert(count_slabs(vm) > slabs + 50);
+    assert(vm_set_global_value(vm, "many", NULL_VAL));
+    gc_major_collect(vm);
+    gc_major_collect(vm);
+    assert(count_slabs(vm) < slabs + 40);
+    assert(vm_interpret_named(vm, "assert(@last[1][0] == 299999)", "last.mg") == INTERPRET_OK);
+    vm_delete(vm);
+}
+
+/* The time to compile grows with the length of the code, also of one line and
+   of code that is wrong. */
+static void test_reading_code_takes_linear_time(void) {
+    static const struct {
+        const char *start, *repeat, *middle, *close;
+        const char *message;    /* NULL when the code is right */
+    } shapes[] = {
+        {"", "d<", "k", ">", "This code is nested more than 200 levels deep."},
+        {"a", "<a", "", "", "This expression is too long."},
+        {"", "let c = x<a[\n", "", "", "Expected an expression."},
+        {"", "let c = x<(\n", "", "", "Expected an expression."},
+        /* A table of data on one line. */
+        {"let t = [", "&< a = 1 >, ", "0", "", NULL},
+    };
+    enum { TIMES = 60000 };
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        size_t part = strlen(shapes[i].repeat);
+        size_t closing = strlen(shapes[i].close);
+        char *source = malloc((part + closing) * TIMES + 32);
+        assert(source != NULL);
+        size_t used = (size_t)sprintf(source, "%s", shapes[i].start);
+        for (int k = 0; k < TIMES; k++, used += part) memcpy(source + used, shapes[i].repeat, part);
+        used += (size_t)sprintf(source + used, "%s", shapes[i].middle);
+        for (int k = 0; k < TIMES; k++, used += closing) memcpy(source + used, shapes[i].close, closing);
+        strcpy(source + used, shapes[i].message ? "" : "]");
+        VM *vm = vm_new();
+        assert(vm != NULL);
+        vm->suppress_error_output = true;
+        clock_t start = clock();
+        assert((vm_compile_named(vm, source, "long.mg") == NULL) == (shapes[i].message != NULL));
+        /* Under a second in practice; minutes if each part read the rest. */
+        assert((double)(clock() - start) / CLOCKS_PER_SEC < 20);
+        if (shapes[i].message) assert(strcmp(vm_last_error(vm), shapes[i].message) == 0);
+        vm_delete(vm);
+        free(source);
+    }
+
+    /* The checker goes over what x[i] += 1 shares only once, on every level. */
+    static char nested[4096];
+    size_t used = (size_t)sprintf(nested, "!strict\nlet x = [0]\nfn f() ");
+    for (int i = 0; i < 40; i++) used += (size_t)sprintf(nested + used, "x[(fn() ");
+    used += (size_t)sprintf(nested + used, "return 0");
+    for (int i = 0; i < 40; i++) {
+        used += (size_t)sprintf(nested + used, " end)()] += 1 return 0");
+    }
+    strcpy(nested + used, " end\nf()\n");
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    clock_t start = clock();
+    assert(vm_interpret_named(vm, nested, "nested.mg") == INTERPRET_OK);
+    assert((double)(clock() - start) / CLOCKS_PER_SEC < 20);
+    vm_delete(vm);
+}
+
+/* Paths are UTF-8 on every platform, also those of modules. */
+static void test_file_names_in_any_language(void) {
+    static const char *path = "tests/.runtime_api_\xE4\xB8\xAD_\xC4\xB0.mg";
+    static const char *renamed = "tests/.runtime_api_\xF0\x9F\x98\x80.mg";
+    mg_remove(path);
+    mg_remove(renamed);
+    assert(!mg_file_exists(path, false));
+    FILE *file = mg_fopen(path, "wb");
+    assert(file != NULL);
+    fputs("export let answer = 42\n", file);
+    assert(fclose(file) == 0);
+    assert(mg_file_exists(path, true) && !mg_file_exists("tests", true));
+    assert(mg_file_exists("tests", false));
+
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    assert(vm_interpret_named(vm,
+        "import \"tests/.runtime_api_\xE4\xB8\xAD_\xC4\xB0\" as names\n"
+        "assert(names.answer == 42)\n", "names.mg") == INTERPRET_OK);
+    vm_delete(vm);
+    assert(mg_rename(path, renamed) == 0);
+    assert(!mg_file_exists(path, false) && mg_file_exists(renamed, true));
+    char full[4096] = "tests/../";
+    strcat(full, renamed);
+    mg_full_path(full, sizeof(full));
+    char cwd[4096];
+    assert(mg_getcwd(cwd, sizeof(cwd)));
+    assert(strstr(full, "..") == NULL && strlen(full) > strlen(renamed));
+    assert(strcmp(full + strlen(full) - strlen(".runtime_api_\xF0\x9F\x98\x80.mg"),
+                  ".runtime_api_\xF0\x9F\x98\x80.mg") == 0);
+#ifdef _WIN32
+    /* A file has one name, whatever the case it was asked for in. */
+    char upper[4096] = "TESTS/TEST_RUNTIME_API.C";
+    char lower[4096] = "tests/test_runtime_api.c";
+    mg_full_path(upper, sizeof(upper));
+    mg_full_path(lower, sizeof(lower));
+    assert(strcmp(upper, lower) == 0 && strstr(upper, "tests\\test_runtime_api.c") != NULL);
+#endif
+    assert(mg_remove(renamed) == 0 && !mg_file_exists(renamed, false));
+}
+
+/* A deep trace shows the last calls and the first ones. */
+static void test_deep_trace_is_shortened(void) {
+    VM *vm = vm_new();
+    assert(vm != NULL);
+    vm->suppress_error_output = true;
+    assert(vm_interpret_named(vm, "fn deep(n) return 1 + deep(n + 1) end\ndeep(0)\n",
+                              "deep.mg") == INTERPRET_RUNTIME_ERROR);
+    const char *trace = vm_last_error_trace(vm);
+    assert(strstr(trace, "  ... 9970 more calls\n") != NULL);
+    assert(strstr(trace, "  at <script> (deep.mg:2:1)\n") != NULL);
+    assert(strlen(trace) < 2000);
+    /* The frames that were added stay usable. */
+    assert(vm_interpret_named(vm, "fn sum(n) if n == 0 then return 0 end return n + sum(n - 1) end\n"
+                                  "assert(sum(9000) == 40504500)\n", "sum.mg") == INTERPRET_OK);
+    vm_delete(vm);
+}
+
 int main(void) {
     test_gc_barriers_and_host_roots();
     test_dict_cache_uses_owned_keys();
@@ -3450,6 +4653,7 @@ int main(void) {
     test_bytecode_save_preflight_rejects_invalid_graphs();
     test_bytecode_function_depth_limits();
     test_bytecode_load_rejects_excessive_depth();
+    test_bytecode_load_rejects_captures_of_a_script();
     test_bytecode_load_collects_during_constants();
     test_bytecode_instruction_boundaries();
     test_interpolated_escape_line_tracking();
@@ -3470,6 +4674,13 @@ int main(void) {
     test_anonymous_function_in_errors();
     test_compile_errors();
     test_language_server();
+    test_language_server_names();
+    test_language_server_files();
+    test_language_server_warnings();
+    test_language_server_uses();
+    test_language_server_fixes();
+    test_session();
+    test_checking_a_module();
     test_native_error_value();
     test_fused_update_in_try_layout();
     test_host_native_failure_shape();
@@ -3495,7 +4706,14 @@ int main(void) {
     test_bytecode_tests_and_field_updates();
     test_byte_order_mark();
     test_remembered_set_holds_each_object_once();
+    test_large_collections_remember_slots();
+    test_small_collections_are_inline();
+    test_deadline_stops_short_functions();
     test_tables_do_not_keep_growing();
+    test_collections_free_what_nothing_holds();
+    test_reading_code_takes_linear_time();
+    test_file_names_in_any_language();
+    test_deep_trace_is_shortened();
     test_text_outside_the_string_table();
     test_coroutine_depth_for_hosts();
     test_variables_of_suspended_coroutines();

@@ -108,14 +108,14 @@ static void test_expect_methods() {
 static void test_joined_string_has_the_hash_of_its_text() {
     mg::Vm vm;
     ::VM* raw = vm.raw_mut();
-    ::VMRoot* left = vm_root_value(raw, OBJ_VAL(copy_string(raw, "hello ", 6)));
-    ::VMRoot* right = vm_root_value(raw, OBJ_VAL(copy_string(raw, "world", 5)));
+    ::VMRoot* left = vm_root_value(raw, OBJ_VAL(copy_string(raw, "hello, wonderful ", 17)));
+    ::VMRoot* right = vm_root_value(raw, OBJ_VAL(copy_string(raw, "new world", 9)));
     assert(left && right);
     auto joined = mg::MgString::from_raw(
         concat_strings(raw, AS_STRING(left->value), AS_STRING(right->value)));
     ::VMRoot* kept = vm_root_value(raw, OBJ_VAL(joined.raw));
     assert(kept && joined.is_rope());
-    auto plain = mg::MgString::from_raw(copy_string(raw, "hello world", 11));
+    auto plain = mg::MgString::from_raw(copy_string(raw, "hello, wonderful new world", 26));
     assert(joined.hash() != 0 && joined.hash() == plain.hash());
     vm_unroot_value(raw, kept);
     vm_unroot_value(raw, right);
@@ -793,9 +793,9 @@ static std::string runtime_error_kind(const mg::InterpretResult& result) {
 }
 
 static void test_versions() {
-    assert(mg::version() == "1.3.1");
-    assert(mg::version_number() == 10301);
-    assert(mg::bytecode_format() == 0x0112);
+    assert(mg::version() == "1.3.2");
+    assert(mg::version_number() == 10302);
+    assert(mg::bytecode_format() == 0x0113);
 }
 
 static void test_host_call() {

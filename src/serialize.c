@@ -8,9 +8,9 @@
 #include <string.h>
 #include "magnesium.h"
 
-/* First field of a .mgc file: 'M' 'G' and bytecode format 1.18. Like every
+/* First field of a .mgc file: 'M' 'G' and bytecode format 1.19. Like every
    field it is stored little-endian, so a file starts 12 01 47 4D. */
-#define MGC_MAGIC 0x4D470112
+#define MGC_MAGIC 0x4D470113
 
 #define BYTECODE_MAX_FUNCTION_DEPTH 64u
 #define BYTECODE_MAX_FUNCTIONS 65536u
@@ -375,11 +375,10 @@ static bool validate_rope_shape(ObjString *string, ObjString **active,
 
     if (!string->is_rope) {
         return string->chars != NULL &&
-               string->capacity >= string->length &&
-               string->left == NULL && string->right == NULL;
+               string->capacity >= string->length;
     }
 
-    if (depth >= BYTECODE_MAX_ROPE_DEPTH || string->chars != NULL ||
+    if (depth >= BYTECODE_MAX_ROPE_DEPTH ||
         !string->left || !string->right ||
         string->left->obj.type != OBJ_STRING ||
         string->right->obj.type != OBJ_STRING ||
@@ -686,6 +685,24 @@ static bool validate_control_flow(ObjFunction *function) {
                 if (!valid_instruction_target(starts, count, target)) goto done;
                 break;
 
+            case OP_FORPREP:
+                /* It reads the jump after it, which goes to the FORLOOP. */
+                if (!valid_instruction_target(starts, count, next) ||
+                    GET_OPCODE(chunk->code[next]) != OP_JMP) goto done;
+                target = next + 1 + GET_sBx(chunk->code[next]);
+                if (!valid_instruction_target(starts, count, target) ||
+                    !valid_instruction_target(starts, count, target + 1)) goto done;
+                if (GET_OPCODE(chunk->code[target]) != OP_FORLOOP &&
+                    GET_OPCODE(chunk->code[target]) != OP_FORLOOP_INC) goto done;
+                break;
+
+            case OP_JMP_FORLOOP:
+                target = (long long)offset + 1 + GET_sBx(inst);
+                if (!valid_instruction_target(starts, count, target)) goto done;
+                if (GET_OPCODE(chunk->code[target]) != OP_FORLOOP &&
+                    GET_OPCODE(chunk->code[target]) != OP_FORLOOP_INC) goto done;
+                break;
+
             case OP_LOOP:
                 if (GET_sBx(inst) <= 0) goto done;
                 target = (long long)offset + 1 - GET_sBx(inst);
@@ -709,8 +726,6 @@ static bool validate_control_flow(ObjFunction *function) {
             case OP_FORPREP_STEP:
             case OP_FORLOOP:
             case OP_FORLOOP_INC:
-            case OP_FORLOOP_NUM:
-            case OP_FORLOOP_INC_NUM:
             case OP_FORLOOP_STEP:
                 if (!valid_instruction_target(starts, count,
                                               (long long)offset + 1)) {
@@ -809,11 +824,11 @@ static bool validate_function(ObjFunction *function) {
             case OP_NEG:
             case OP_NOT:
             case OP_FORPREP:
-            case OP_FORPREP_NUM:
             case OP_ARRAY_PUSH:
             case OP_ITER_PREP:
                 if (!valid_reg(function, GET_A(inst)) || !valid_reg(function, GET_B(inst))) return false;
-                if ((op == OP_FORPREP || op == OP_FORPREP_NUM) && !valid_reg(function, GET_A(inst) + 1)) return false;
+                if (op == OP_FORPREP && !valid_reg(function, GET_A(inst) + 1)) return false;
+                if (op == OP_ITER_PREP && GET_A(inst) < 2) return false;
                 break;
             case OP_GETUPVAL:
             case OP_SETUPVAL:
@@ -887,11 +902,14 @@ static bool validate_function(ObjFunction *function) {
             case OP_TESTERRJMP:
                 if (!valid_reg(function, GET_AsBx_A(inst)) || !valid_asbx_target(function, offset, inst)) return false;
                 break;
-            case OP_TOSTRING:
             case OP_LEN:
+                if (GET_C(inst) == 0 || GET_C(inst) > MG_LEN_ANY) return false;
+                /* fallthrough */
+            case OP_TOSTRING:
                 if (!valid_reg(function, GET_A(inst)) || !valid_reg(function, GET_B(inst))) return false;
                 break;
             case OP_JMP:
+            case OP_JMP_FORLOOP:
                 if (!valid_sbx_target(function, offset, inst)) return false;
                 break;
             case OP_LOOP:
@@ -899,8 +917,6 @@ static bool validate_function(ObjFunction *function) {
                 break;
             case OP_FORLOOP:
             case OP_FORLOOP_INC:
-            case OP_FORLOOP_NUM:
-            case OP_FORLOOP_INC_NUM:
                 if (!valid_reg(function, GET_AsBx_A(inst)) ||
                     !valid_reg(function, GET_AsBx_A(inst) + 1) ||
                     !valid_asbx_target(function, offset, inst)) return false;
@@ -1032,6 +1048,11 @@ static bool validate_function(ObjFunction *function) {
                 }
                 break;
             case OP_NEWARRAY:
+                if (!valid_reg(function, GET_A(inst)) ||
+                    (GET_C(inst) > 0 &&
+                     (!valid_reg(function, GET_B(inst)) ||
+                      !valid_reg(function, GET_B(inst) + GET_C(inst) - 1)))) return false;
+                break;
             case OP_NEWDICT:
             case OP_SEALDICT:
                 if (!valid_reg(function, GET_A(inst))) return false;
@@ -1069,7 +1090,7 @@ static bool validate_function(ObjFunction *function) {
                 return false;
             case OP_ITER_NEXT:
                 if (!valid_reg(function, GET_A(inst)) || !valid_reg(function, GET_A(inst) + 1) ||
-                    GET_B(inst) == 0 || !valid_reg(function, GET_B(inst)) || !valid_reg(function, GET_B(inst) - 1) ||
+                    GET_B(inst) < 2 || !valid_reg(function, GET_B(inst)) ||
                     GET_C(inst) > 1 || !validate_inline_jump(function, offset)) return false;
                 break;
             case OP_NEWSTRUCT: {
@@ -1098,9 +1119,11 @@ static bool validate_function(ObjFunction *function) {
 bool vm_save_bytecode(VM *vm, ObjFunction *function, const char *path) {
     if (!vm || !path) return false;
     BytecodeWriteValidationContext context = {0};
-    if (!validate_serializable_function(&context, function)) return false;
+    if (!validate_serializable_function(&context, function) || function->upvalue_count != 0) {
+        return false;
+    }
 
-    FILE *f = fopen(path, "wb");
+    FILE *f = mg_fopen(path, "wb");
     if (!f) return false;
 
     bool ok = write_u32(f, MGC_MAGIC) &&
@@ -1136,7 +1159,8 @@ static ObjFunction *load_bytecode(VM *vm, ByteReader *r) {
 
     BytecodeReadContext context = {0};
     ObjFunction *function = read_function(vm, r, &context);
-    if (!function || !reader_at_end(r)) {
+    /* No function surrounds the script itself, so it has nothing to capture. */
+    if (!function || function->upvalue_count != 0 || !reader_at_end(r)) {
         /* An allocation stopped by the memory limit already left a MemoryError. */
         if (!vm->memory_limit_reported) {
             vm_record_error(vm, "BytecodeError",
@@ -1149,7 +1173,7 @@ static ObjFunction *load_bytecode(VM *vm, ByteReader *r) {
 
 ObjFunction *vm_load_bytecode(VM *vm, const char *path) {
     if (!vm || !path) return NULL;
-    FILE *f = fopen(path, "rb");
+    FILE *f = mg_fopen(path, "rb");
     if (!f) {
         vm_clear_error(vm);
         vm_record_error(vm, "BytecodeError", "Cannot open the file.");

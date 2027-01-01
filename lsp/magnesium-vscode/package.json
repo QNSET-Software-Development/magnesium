@@ -2,8 +2,16 @@
     "name": "magnesium-vscode",
     "displayName": "Magnesium Language Server",
     "description": "Language server with syntax highlighting, diagnostics, completion, hover, and more for the Magnesium programming language.",
-    "version": "3.8.0",
-    "publisher": "temporary",
+    "version": "3.9.0",
+    "publisher": "qnset",
+    "author": {
+        "name": "QNSET Software Development"
+    },
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/QNSET-Software-Development/magnesium.git",
+        "directory": "lsp/magnesium-vscode"
+    },
     "license": "MIT",
     "engines": {
         "vscode": "^1.97.0"
@@ -47,6 +55,12 @@
                 "path": "./syntaxes/magnesium.tmLanguage.json"
             }
         ],
+        "snippets": [
+            {
+                "language": "magnesium",
+                "path": "./snippets/magnesium.json"
+            }
+        ],
         "themes": [
             {
                 "label": "Magnesium Dark",
@@ -62,7 +76,7 @@
                         "type": "string",
                         "default": "magnesium",
                         "scope": "machine",
-                        "description": "Path to the magnesium executable, or a command name found on PATH. It can be set only in user settings, so a workspace cannot choose the program the extension runs."
+                        "description": "Path to the magnesium executable that the language server and the commands use, or a command name found on PATH. It can be set only in user settings, so a workspace cannot choose the program the extension runs."
                     }
                 }
             }
@@ -74,10 +88,42 @@
         },
         "commands": [
             {
+                "command": "magnesium.run",
+                "title": "Run File",
+                "category": "Magnesium",
+                "icon": "$(play)"
+            },
+            {
+                "command": "magnesium.runTests",
+                "title": "Run Tests",
+                "category": "Magnesium"
+            },
+            {
+                "command": "magnesium.startRepl",
+                "title": "Start Interactive Mode",
+                "category": "Magnesium"
+            },
+            {
                 "command": "magnesium.restartServer",
-                "title": "Magnesium: Restart Language Server"
+                "title": "Restart Language Server",
+                "category": "Magnesium"
             }
-        ]
+        ],
+        "menus": {
+            "editor/title/run": [
+                {
+                    "command": "magnesium.run",
+                    "when": "resourceLangId == magnesium",
+                    "group": "navigation"
+                }
+            ],
+            "commandPalette": [
+                {
+                    "command": "magnesium.run",
+                    "when": "editorLangId == magnesium"
+                }
+            ]
+        }
     },
     "devDependencies": {
         "@types/node": "^25.6.0",

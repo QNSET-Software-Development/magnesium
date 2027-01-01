@@ -82,6 +82,10 @@ Use names that describe the script's job:
 
 Small names are fine when the module is obvious. Long names are fine when they prevent confusion.
 
+## Formatting
+
+`magnesium fmt .` indents every script of the project the same way. In CI, `magnesium fmt --check .` fails when a file is not formatted.
+
 ## Generated Files
 
 Bytecode files use `.mgc`. They are build artifacts and should usually be ignored by git:
@@ -103,6 +107,8 @@ tests/
   expected/
     test_arrays.expected
 ```
+
+`magnesium test` runs every `test_*.mg` file in `tests/` and compares what it prints with the `.expected` file, when there is one. See [Run Tests](../getting-started/installation.md#run-tests).
 
 Keep benchmarks in a separate folder so performance scripts can run all cases consistently:
 

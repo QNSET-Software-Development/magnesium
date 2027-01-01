@@ -1,0 +1,43 @@
+error: The field 'x' is declared twice.
+ --> tests/test_error_repeated_names.mg:5:5
+  |
+3 |     x: number
+  |     - the first one is here
+ ...
+5 |     x
+  |     ^ the second one
+
+error: The enum member 'Red' is declared twice.
+ --> tests/test_error_repeated_names.mg:7:26
+  |
+7 | enum Color { Red, Green, Red, Green }
+  |              --- the first one is here
+  |                          ^^^ the second one
+
+error: The parameter 'width' is declared twice.
+ --> tests/test_error_repeated_names.mg:8:24
+  |
+8 | fn area(width, height, width)
+  |         ----- the first one is here
+  |                        ^^^^^ the second one
+
+error: The parameter 'z' is declared twice.
+  --> tests/test_error_repeated_names.mg:11:18
+   |
+11 | let same = fn(z, z) return z end
+   |               - the first one is here
+   |                  ^ the second one
+
+error: The parameter 'self' is declared twice.
+  --> tests/test_error_repeated_names.mg:16:20
+   |
+16 | fn Pair.swap(self, self) end
+   |              ---- the first one is here
+   |                    ^^^^ the second one
+
+error: The field 'left' is given a value twice.
+  --> tests/test_error_repeated_names.mg:17:35
+   |
+17 | print(Pair { left = 1, right = 2, left = 3 })
+   |              ---- the first one is here
+   |                                   ^^^^ the second one

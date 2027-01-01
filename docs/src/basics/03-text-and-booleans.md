@@ -90,6 +90,15 @@ print(a < b)   // true
 print(a >= b)  // false
 ```
 
+`==` and `!=` compare any two values. The other four compare two numbers or two strings. Strings are ordered like words in a dictionary, except that capital letters come before small ones:
+
+```magnesium
+print("apple" < "banana")  // true
+print("Zoe" < "ada")       // true
+```
+
+Comparing a string with a number, as in `"5" < 10`, stops the program with an error.
+
 ### Logical Operators
 
 ```magnesium

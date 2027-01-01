@@ -1,0 +1,72 @@
+error: "modules/exports" does not export 'nothing'.
+ --> tests/test_error_module_exports.mg:4:14
+  |
+4 | print(shapes.nothing)
+  |              ^^^^^^^ not exported
+  = hint: Its exports are Point, area, Color, size, first, second, limit, make.
+
+error: "modules/exports" does not export 'aera'.
+ --> tests/test_error_module_exports.mg:5:14
+  |
+5 | print(shapes.aera(1, 2))
+  |              ^^^^ not exported
+  = hint: The closest export is 'area'.
+
+error: "modules/exports" does not export 'hidden'.
+ --> tests/test_error_module_exports.mg:6:14
+  |
+6 | print(shapes.hidden())
+  |              ^^^^^^ not exported
+  = hint: The file declares it. Write 'export' before the declaration.
+
+error: "modules/exports" does not export 'nothing'.
+ --> tests/test_error_module_exports.mg:7:13
+  |
+7 | print(shapes["nothing"])
+  |             ^^^^^^^^^^^ not exported
+  = hint: Its exports are Point, area, Color, size, first, second, limit, make.
+
+error: This call passes 1 argument, but the function takes 2.
+ --> tests/test_error_module_exports.mg:8:14
+  |
+8 | print(shapes.area(1))
+  |              ^^^^
+
+error: This argument is a string, but the function expects a number.
+ --> tests/test_error_module_exports.mg:9:19
+  |
+9 | print(shapes.area("a", 2))
+  |                   ^^^ this is a string
+
+error: Enum 'Color' has no member 'Rad'.
+  --> tests/test_error_module_exports.mg:10:20
+   |
+10 | print(shapes.Color.Rad)
+   |                    ^^^ not a member of Color
+   = hint: The closest member is 'Red'.
+
+error: Point has no field 'z'.
+  --> tests/test_error_module_exports.mg:11:21
+   |
+11 | print(shapes.make().z)
+   |                     ^ not a field of Point
+   = hint: Its fields are x, y, length.
+
+error: This value is a number, but the variable is declared as a string.
+  --> tests/test_error_module_exports.mg:12:27
+   |
+12 | let text: string = shapes.size
+   |                           ^^^^ this is a number
+
+error: 'limit' is declared as a number, but this value is a string.
+  --> tests/test_error_module_exports.mg:13:16
+   |
+13 | shapes.limit = "high"
+   |                ^^^^^^ this is a string
+
+error: The module 'math' has no 'sqroot'.
+  --> tests/test_error_module_exports.mg:14:12
+   |
+14 | print(math.sqroot(4))
+   |            ^^^^^^ not in math
+   = hint: The closest name is 'sqrt'.

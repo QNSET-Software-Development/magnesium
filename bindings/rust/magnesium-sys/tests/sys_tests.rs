@@ -269,7 +269,7 @@ fn test_enum_mirrors_match_c_header() {
     check!(
         MgTokenType::Count,
         NodeType::ExternDecl,
-        MgTypeKind::Shape,
+        MgTypeKind::Optional,
         MgDirectiveKind::Nocheck,
         ObjType::Coroutine,
         VMTaskState::Done,
@@ -326,10 +326,8 @@ fn test_struct_mirrors_match_c_layout() {
         ObjError,
         ObjVMTask,
         ObjCoroutine,
-        GlobalICEntry,
         FieldICEntry,
         MethodICEntry,
-        DictICEntry,
         VMRoot,
         NodeList,
         KVPair,
@@ -340,6 +338,7 @@ fn test_struct_mirrors_match_c_layout() {
         MgHookInfo,
         MgTypeName,
         MgTypeArray,
+        MgTypeOptional,
         MgTypeDict,
         MgTypeFunction,
         MgTypeShape,
@@ -654,6 +653,6 @@ fn test_runtime_version_matches_constants() {
             mg_version_number(),
             MG_VERSION_MAJOR * 10000 + MG_VERSION_MINOR * 100 + MG_VERSION_PATCH
         );
-        assert_eq!(mg_bytecode_format(), 0x0112);
+        assert_eq!(mg_bytecode_format(), 0x0113);
     }
 }

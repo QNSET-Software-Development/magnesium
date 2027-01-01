@@ -9,11 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifdef _WIN32
-#include <stdlib.h>
-#else
-#include <unistd.h>
-#endif
 #include "magnesium.h"
 
 /* ========================================================================
@@ -218,6 +213,9 @@ struct Compiler {
     /* Struct declarations at the top level of the file (root compiler only). */
     ASTNode **struct_decls;
     int struct_decl_count;
+    /* The interactive session this script is an entry of, or NULL (root
+       compiler only). */
+    MgSession *session;
 
     /* Constants the loops being compiled load once, before they start, and
        the hidden locals that hold them (see hoist_loop_constants). */
@@ -366,9 +364,13 @@ static void emit_setfield_k(int obj, int k, int val, int line) {
     }
 }
 
+/* The offset of a jump that patch_jump() has yet to fill in: a jump to itself,
+   which no finished one is, so shorten_jumps() leaves it alone. */
+#define UNPATCHED_JUMP (-1)
+
+/* Emits a jump to be filled in, and returns where it is. */
 static int emit_jump(OpCode op, int line) {
-    /* Emit a jump with placeholder offset, return patch address */
-    emit(ENCODE_sBx(op, 0), line);
+    emit(ENCODE_sBx(op, UNPATCHED_JUMP), line);
     return current_chunk()->count - 1;
 }
 
@@ -696,11 +698,22 @@ static bool is_dict_name(Token *name) {
     return name->length == 4 && memcmp(name->start, "dict", 4) == 0;
 }
 
-static bool resolve_local_in_chain(Compiler *compiler, Token *name) {
+static int session_name_index(MgSession *session, Token *name);
+static Local *session_local(MgSession *session, int index);
+
+/* The local `name` refers to, searching outward from `compiler` and then in
+   what earlier entries of the session declared, or NULL. */
+static Local *find_local_in_chain(Compiler *compiler, Token *name) {
     for (Compiler *c = compiler; c != NULL; c = c->enclosing) {
-        if (resolve_local(c, name) != -1) return true;
+        Local *local = resolve_local_entry(c, name);
+        if (local) return local;
+        if (c->session) return session_local(c->session, session_name_index(c->session, name));
     }
-    return false;
+    return NULL;
+}
+
+static bool resolve_local_in_chain(Compiler *compiler, Token *name) {
+    return find_local_in_chain(compiler, name) != NULL;
 }
 
 static int add_upvalue(Compiler *compiler, int index, bool is_local) {
@@ -727,7 +740,11 @@ static int add_upvalue(Compiler *compiler, int index, bool is_local) {
 }
 
 static int resolve_upvalue(Compiler *compiler, Token *name) {
-    if (!compiler->enclosing) return -1;
+    if (!compiler->enclosing) {
+        /* The first upvalue of an entry is where it leaves its variables. */
+        int index = compiler->session ? session_name_index(compiler->session, name) : -1;
+        return index < 0 ? -1 : add_upvalue(compiler, index + 1, true);
+    }
 
     /* Check enclosing locals */
     Local *local = resolve_local_entry(compiler->enclosing, name);
@@ -804,6 +821,7 @@ static Compiler *new_compiler(VM *vm, FunctionType type, Token *name) {
     compiler->module_exports_reg = -1;
     compiler->struct_decls = NULL;
     compiler->struct_decl_count = 0;
+    compiler->session = NULL;
     compiler->push_shadowed = compiler->enclosing ? compiler->enclosing->push_shadowed : false;
     compiler->tostring_shadowed = compiler->enclosing ? compiler->enclosing->tostring_shadowed : false;
     compiler->len_shadowed = compiler->enclosing ? compiler->enclosing->len_shadowed : false;
@@ -1148,6 +1166,10 @@ static void undefined_name_error(Token *name) {
         }
     }
     Compiler *root = get_root_compiler();
+    Local *earlier;
+    for (int i = 0; root->session && (earlier = session_local(root->session, i)) != NULL; i++) {
+        mg_suggest_offer(&suggestion, earlier->name.start, earlier->name.length);
+    }
     for (int i = 0; i < root->global_count; i++) {
         mg_suggest_offer(&suggestion, root->globals[i]->chars, root->globals[i]->length);
     }
@@ -1157,6 +1179,7 @@ static void undefined_name_error(Token *name) {
     }
     if (suggestion.best) {
         mg_diag_hint("The closest name is '%.*s'.", suggestion.best_length, suggestion.best);
+        mg_diag_replacement(suggestion.best, suggestion.best_length, name->length);
     } else {
         mg_diag_hint("Declare it first with 'let %.*s = ...', or check the spelling.",
                      name->length, name->start);
@@ -2241,6 +2264,28 @@ static bool is_push_call(ASTNode *node) {
            !resolve_local_in_chain(current, &node->as.call.callee->as.identifier.name);
 }
 
+/* What OP_LEN may measure for a call: any of the MG_LEN types for the
+   built-in len(x), and one of them for string.len(x), array.len(x) and
+   dict.len(x). 0 for every other call. */
+static int len_call_types(ASTNode *node) {
+    ASTNode *callee = node->as.call.callee;
+    if (node->as.call.args.count != 1) return 0;
+    if (callee->type == NODE_IDENTIFIER) {
+        Token *name = &callee->as.identifier.name;
+        return is_len_name(name) && !get_root_compiler()->len_shadowed &&
+               !resolve_local_in_chain(current, name) ? MG_LEN_ANY : 0;
+    }
+    if (callee->type != NODE_FIELD_GET || !is_len_name(&callee->as.field_get.name) ||
+        callee->as.field_get.object->type != NODE_IDENTIFIER) return 0;
+    Token *module = &callee->as.field_get.object->as.identifier.name;
+    Compiler *root = get_root_compiler();
+    int types = 0;
+    if (is_string_name(module) && !root->string_shadowed) types = MG_LEN_STRING;
+    else if (is_array_name(module) && !root->array_shadowed) types = MG_LEN_ARRAY;
+    else if (is_dict_name(module) && !root->dict_shadowed) types = MG_LEN_DICT;
+    return types != 0 && !resolve_local_in_chain(current, module) ? types : 0;
+}
+
 static int compile_call(ASTNode *node) {
     int arg_count = node->as.call.args.count;
     bool is_method_call = (node->as.call.callee->type == NODE_FIELD_GET);
@@ -2253,44 +2298,11 @@ static int compile_call(ASTNode *node) {
         arg_count = max_args;
     }
 
-    if (is_method_call &&
-        arg_count == 1 &&
-        node->as.call.callee->as.field_get.object->type == NODE_IDENTIFIER &&
-        is_string_name(&node->as.call.callee->as.field_get.object->as.identifier.name) &&
-        is_len_name(&node->as.call.callee->as.field_get.name) &&
-        !get_root_compiler()->string_shadowed &&
-        !resolve_local_in_chain(current, &node->as.call.callee->as.field_get.object->as.identifier.name)) {
+    int length_types = len_call_types(node);
+    if (length_types != 0) {
         int value_reg = compile_node(node->as.call.args.nodes[0]);
         int dest = alloc_reg();
-        emit(ENCODE_ABC(OP_LEN, dest, value_reg, 0), node->line);
-        free_temp(value_reg);
-        return dest;
-    }
-
-    if (is_method_call &&
-        arg_count == 1 &&
-        node->as.call.callee->as.field_get.object->type == NODE_IDENTIFIER &&
-        is_array_name(&node->as.call.callee->as.field_get.object->as.identifier.name) &&
-        is_len_name(&node->as.call.callee->as.field_get.name) &&
-        !get_root_compiler()->array_shadowed &&
-        !resolve_local_in_chain(current, &node->as.call.callee->as.field_get.object->as.identifier.name)) {
-        int value_reg = compile_node(node->as.call.args.nodes[0]);
-        int dest = alloc_reg();
-        emit(ENCODE_ABC(OP_LEN, dest, value_reg, 0), node->line);
-        free_temp(value_reg);
-        return dest;
-    }
-
-    if (is_method_call &&
-        arg_count == 1 &&
-        node->as.call.callee->as.field_get.object->type == NODE_IDENTIFIER &&
-        is_dict_name(&node->as.call.callee->as.field_get.object->as.identifier.name) &&
-        is_len_name(&node->as.call.callee->as.field_get.name) &&
-        !get_root_compiler()->dict_shadowed &&
-        !resolve_local_in_chain(current, &node->as.call.callee->as.field_get.object->as.identifier.name)) {
-        int value_reg = compile_node(node->as.call.args.nodes[0]);
-        int dest = alloc_reg();
-        emit(ENCODE_ABC(OP_LEN, dest, value_reg, 0), node->line);
+        emit(ENCODE_ABC(OP_LEN, dest, value_reg, length_types), node->line);
         free_temp(value_reg);
         return dest;
     }
@@ -2304,19 +2316,6 @@ static int compile_call(ASTNode *node) {
         int value_reg = compile_node(node->as.call.args.nodes[0]);
         int dest = alloc_reg();
         emit(ENCODE_ABC(OP_TOSTRING, dest, value_reg, 0), node->line);
-        free_temp(value_reg);
-        return dest;
-    }
-
-    if (!is_method_call &&
-        arg_count == 1 &&
-        node->as.call.callee->type == NODE_IDENTIFIER &&
-        is_len_name(&node->as.call.callee->as.identifier.name) &&
-        !get_root_compiler()->len_shadowed &&
-        !resolve_local_in_chain(current, &node->as.call.callee->as.identifier.name)) {
-        int value_reg = compile_node(node->as.call.args.nodes[0]);
-        int dest = alloc_reg();
-        emit(ENCODE_ABC(OP_LEN, dest, value_reg, 0), node->line);
         free_temp(value_reg);
         return dest;
     }
@@ -2895,14 +2894,32 @@ static int compile_field_get(ASTNode *node) {
     return dest;
 }
 
+#define ARRAY_LITERAL_REGISTERS 16
+
 static int compile_array_literal(ASTNode *node) {
     int count = node->as.array_literal.items.count;
+    ASTNode **items = node->as.array_literal.items.nodes;
     int dest = alloc_reg();
-    int hint = count > UINT8_MAX ? UINT8_MAX : count;
-    emit(ENCODE_ABC(OP_NEWARRAY, dest, hint, 0), node->line);
+    int first = current->next_reg;
 
-    for (int i = 0; i < count; i++) {
-        int val = compile_node(node->as.array_literal.items.nodes[i]);
+    /* The first items go side by side into registers, and the array takes them
+       all at once. A long literal pushes the others one by one. */
+    int together = count < ARRAY_LITERAL_REGISTERS ? count : ARRAY_LITERAL_REGISTERS;
+    if (together > MAX_REGISTERS - 32 - first) together = 0;
+    for (int i = 0; i < together; i++) {
+        int reg = alloc_reg();
+        compile_node_to(items[i], reg);
+        current->next_reg = reg + 1;
+    }
+    if (together > 0) {
+        emit(ENCODE_ABC(OP_NEWARRAY, dest, first, together), node->line);
+    } else {
+        emit(ENCODE_ABC(OP_NEWARRAY, dest, count > UINT8_MAX ? UINT8_MAX : count, 0), node->line);
+    }
+    current->next_reg = first;
+
+    for (int i = together; i < count; i++) {
+        int val = compile_node(items[i]);
         emit(ENCODE_ABC(OP_ARRAY_PUSH, dest, val, 0), node->line);
         free_temp(val);
     }
@@ -2911,9 +2928,10 @@ static int compile_array_literal(ASTNode *node) {
 
 static int compile_dict_literal(ASTNode *node) {
     int dest = alloc_reg();
-    emit(ENCODE_ABC(OP_NEWDICT, dest, 0, 0), node->line);
+    int count = node->as.dict_literal.entries.count;
+    emit(ENCODE_ABC(OP_NEWDICT, dest, count < 255 ? count : 255, 0), node->line);
 
-    for (int i = 0; i < node->as.dict_literal.entries.count; i++) {
+    for (int i = 0; i < count; i++) {
         int key = compile_node(node->as.dict_literal.entries.pairs[i].key);
         int val = compile_node(node->as.dict_literal.entries.pairs[i].value);
         emit(ENCODE_ABC(OP_SETINDEX, dest, key, val), node->line);
@@ -3077,15 +3095,6 @@ static int compile_node_body(ASTNode *node) {
 /* ========================================================================
  * Statement Compilation
  * ======================================================================== */
-/* The local `name` refers to, searching outward from `compiler`, or NULL. */
-static Local *find_local_in_chain(Compiler *compiler, Token *name) {
-    for (Compiler *c = compiler; c != NULL; c = c->enclosing) {
-        Local *local = resolve_local_entry(c, name);
-        if (local) return local;
-    }
-    return NULL;
-}
-
 /* Whether `name` refers to a constant. The nearest declaration decides, so
    a variable inside a function may reuse the name of an outer constant. */
 static bool is_const_in_chain(Compiler *compiler, Token *name) {
@@ -3105,7 +3114,8 @@ static void const_assign_error(Token *name) {
     mg_diag_error(name->start, name->length, name->line,
                   "Cannot assign to '%.*s': it is %s.", name->length, name->start, what);
     mg_diag_label("assigned here");
-    if (local && local->name.start) {
+    /* A declaration in an earlier entry of a session has no place here. */
+    if (local && local->name.start && mg_diag_column(local->name.start) > 0) {
         mg_diag_related(local->name.start, local->name.length, local->name.line,
                         "declared as %s here", what);
     }
@@ -3164,7 +3174,8 @@ static void compile_assign(ASTNode *node) {
 
     if (compile_compound_index_assign(node)) return;
 
-    /* Check const enforcement before compiling the value */
+    /* Once a script assigns to a built-in's name, calls of that name are no
+       longer compiled to the built-in's own instruction. */
     if (target->type == NODE_IDENTIFIER && is_push_name(&target->as.identifier.name) &&
         (target->as.identifier.is_global ||
          (current->scope_depth == 0 && !resolve_local_in_chain(current, &target->as.identifier.name)))) {
@@ -3196,6 +3207,7 @@ static void compile_assign(ASTNode *node) {
         get_root_compiler()->dict_shadowed = true;
     }
 
+    /* A write to a constant is an error before the value is compiled. */
     if (target->type == NODE_IDENTIFIER && !target->as.identifier.is_global) {
         Token *name = &target->as.identifier.name;
         if (is_const_in_chain(current, name)) {
@@ -3711,183 +3723,6 @@ static void add_continue_jump(int offset) {
     current->continue_jumps[current->continue_count++] = offset;
 }
 
-static bool node_contains_call(ASTNode *node) {
-    if (!node) return false;
-    switch (node->type) {
-        case NODE_CALL:
-            return true;
-        case NODE_BINARY:
-            return node_contains_call(node->as.binary.left) ||
-                   node_contains_call(node->as.binary.right);
-        case NODE_LOGICAL:
-            return node_contains_call(node->as.logical.left) ||
-                   node_contains_call(node->as.logical.right);
-        case NODE_UNARY:
-            return node_contains_call(node->as.unary.operand);
-        case NODE_ASSIGN:
-            return node_contains_call(node->as.assign.target) ||
-                   node_contains_call(node->as.assign.value);
-        case NODE_VALUE_LIST:
-            for (int i = 0; i < node->as.value_list.items.count; i++) {
-                if (node_contains_call(node->as.value_list.items.nodes[i])) return true;
-            }
-            return false;
-        case NODE_MULTI_ASSIGN:
-            for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
-                if (node_contains_call(node->as.multi_assign.targets.nodes[i])) return true;
-            }
-            return node_contains_call(node->as.multi_assign.values);
-        case NODE_FIELD_SET:
-            return node_contains_call(node->as.field_set.value);
-        case NODE_INDEX:
-            return true;
-        case NODE_TRY:
-            return true;
-        case NODE_TRY_BLOCK:
-            return node_contains_call(node->as.try_block.body);
-        case NODE_TRY_CATCH:
-            return node_contains_call(node->as.try_catch.body) ||
-                   node_contains_call(node->as.try_catch.catch_body);
-        case NODE_FIELD_GET:
-            return node_contains_call(node->as.field_get.object);
-        case NODE_EXPRESSION_STMT:
-            return node_contains_call(node->as.expr_stmt.expr);
-        case NODE_LET:
-        case NODE_CONST:
-            return node_contains_call(node->as.var_decl.initializer);
-        case NODE_RETURN:
-            for (int i = 0; i < node->as.return_stmt.values.count; i++) {
-                if (node_contains_call(node->as.return_stmt.values.nodes[i])) return true;
-            }
-            return false;
-        case NODE_IF:
-            for (; node && node->type == NODE_IF; node = node->as.if_stmt.else_branch) {
-                if (node_contains_call(node->as.if_stmt.condition) ||
-                    node_contains_call(node->as.if_stmt.then_branch)) {
-                    return true;
-                }
-            }
-            return node_contains_call(node);
-        case NODE_LOOP:
-            return node_contains_call(node->as.loop_stmt.condition) ||
-                   node_contains_call(node->as.loop_stmt.body);
-        case NODE_FOR_RANGE:
-            return node_contains_call(node->as.for_range.start) ||
-                   node_contains_call(node->as.for_range.end) ||
-                   node_contains_call(node->as.for_range.step) ||
-                   node_contains_call(node->as.for_range.body);
-        case NODE_FOR_IN:
-            return node_contains_call(node->as.for_in.iterable) ||
-                   node_contains_call(node->as.for_in.body);
-        case NODE_BLOCK:
-            for (int i = 0; i < node->as.block.stmts.count; i++) {
-                if (node_contains_call(node->as.block.stmts.nodes[i])) return true;
-            }
-            return false;
-        default:
-            return false;
-    }
-}
-
-static bool node_calls_tostring_of_name(ASTNode *node, Token *name) {
-    if (!node) return false;
-    switch (node->type) {
-        case NODE_CALL: {
-            if (node->as.call.callee->type == NODE_IDENTIFIER &&
-                (is_tostring_name(&node->as.call.callee->as.identifier.name) ||
-                 (node->as.call.callee->as.identifier.name.length == 18 &&
-                  memcmp(node->as.call.callee->as.identifier.name.start, "__builtin_tostring", 18) == 0)) &&
-                node->as.call.args.count == 1 &&
-                node->as.call.args.nodes[0]->type == NODE_IDENTIFIER &&
-                !node->as.call.args.nodes[0]->as.identifier.is_global &&
-                identifiers_equal(&node->as.call.args.nodes[0]->as.identifier.name, name)) {
-                return true;
-            }
-            if (node_calls_tostring_of_name(node->as.call.callee, name)) return true;
-            for (int i = 0; i < node->as.call.args.count; i++) {
-                if (node_calls_tostring_of_name(node->as.call.args.nodes[i], name)) return true;
-            }
-            return false;
-        }
-        case NODE_BINARY:
-            return node_calls_tostring_of_name(node->as.binary.left, name) ||
-                   node_calls_tostring_of_name(node->as.binary.right, name);
-        case NODE_LOGICAL:
-            return node_calls_tostring_of_name(node->as.logical.left, name) ||
-                   node_calls_tostring_of_name(node->as.logical.right, name);
-        case NODE_UNARY:
-            return node_calls_tostring_of_name(node->as.unary.operand, name);
-        case NODE_ASSIGN:
-            return node_calls_tostring_of_name(node->as.assign.target, name) ||
-                   node_calls_tostring_of_name(node->as.assign.value, name);
-        case NODE_VALUE_LIST:
-            for (int i = 0; i < node->as.value_list.items.count; i++) {
-                if (node_calls_tostring_of_name(node->as.value_list.items.nodes[i], name)) {
-                    return true;
-                }
-            }
-            return false;
-        case NODE_MULTI_ASSIGN:
-            for (int i = 0; i < node->as.multi_assign.targets.count; i++) {
-                if (node_calls_tostring_of_name(node->as.multi_assign.targets.nodes[i], name)) {
-                    return true;
-                }
-            }
-            return node_calls_tostring_of_name(node->as.multi_assign.values, name);
-        case NODE_FIELD_SET:
-            return node_calls_tostring_of_name(node->as.field_set.object, name) ||
-                   node_calls_tostring_of_name(node->as.field_set.value, name);
-        case NODE_INDEX:
-            return node_calls_tostring_of_name(node->as.index_expr.object, name) ||
-                   node_calls_tostring_of_name(node->as.index_expr.index, name);
-        case NODE_TRY:
-            return node_calls_tostring_of_name(node->as.try_expr.expr, name);
-        case NODE_TRY_BLOCK:
-            return node_calls_tostring_of_name(node->as.try_block.body, name);
-        case NODE_TRY_CATCH:
-            return node_calls_tostring_of_name(node->as.try_catch.body, name) ||
-                   node_calls_tostring_of_name(node->as.try_catch.catch_body, name);
-        case NODE_FIELD_GET:
-            return node_calls_tostring_of_name(node->as.field_get.object, name);
-        case NODE_EXPRESSION_STMT:
-            return node_calls_tostring_of_name(node->as.expr_stmt.expr, name);
-        case NODE_LET:
-        case NODE_CONST:
-            return node_calls_tostring_of_name(node->as.var_decl.initializer, name);
-        case NODE_RETURN:
-            for (int i = 0; i < node->as.return_stmt.values.count; i++) {
-                if (node_calls_tostring_of_name(node->as.return_stmt.values.nodes[i], name)) return true;
-            }
-            return false;
-        case NODE_IF:
-            for (; node && node->type == NODE_IF; node = node->as.if_stmt.else_branch) {
-                if (node_calls_tostring_of_name(node->as.if_stmt.condition, name) ||
-                    node_calls_tostring_of_name(node->as.if_stmt.then_branch, name)) {
-                    return true;
-                }
-            }
-            return node_calls_tostring_of_name(node, name);
-        case NODE_LOOP:
-            return node_calls_tostring_of_name(node->as.loop_stmt.condition, name) ||
-                   node_calls_tostring_of_name(node->as.loop_stmt.body, name);
-        case NODE_FOR_RANGE:
-            return node_calls_tostring_of_name(node->as.for_range.start, name) ||
-                   node_calls_tostring_of_name(node->as.for_range.end, name) ||
-                   node_calls_tostring_of_name(node->as.for_range.step, name) ||
-                   node_calls_tostring_of_name(node->as.for_range.body, name);
-        case NODE_FOR_IN:
-            return node_calls_tostring_of_name(node->as.for_in.iterable, name) ||
-                   node_calls_tostring_of_name(node->as.for_in.body, name);
-        case NODE_BLOCK:
-            for (int i = 0; i < node->as.block.stmts.count; i++) {
-                if (node_calls_tostring_of_name(node->as.block.stmts.nodes[i], name)) return true;
-            }
-            return false;
-        default:
-            return false;
-    }
-}
-
 /* Instructions that take or skip the JMP word after them themselves. That
    jump does not check for interrupts, so it must never point backward: a
    loop it closed would miss deadlines, cancellation and hooks. */
@@ -3931,17 +3766,37 @@ static bool branch_reaches(Chunk *chunk, int start, int end) {
     return false;
 }
 
-/* True when the JMP at offset belongs to the fused test before it. */
-static bool is_inline_jump(int offset) {
-    return offset > 0 &&
-           takes_inline_jump((OpCode)GET_OPCODE(current_chunk()->code[offset - 1]));
+/* Where a jump to `target` ends up after the plain forward jumps there. */
+static int final_target(int target) {
+    Chunk *chunk = current_chunk();
+    while (target < chunk->count && GET_OPCODE(chunk->code[target]) == OP_JMP &&
+           GET_sBx(chunk->code[target]) >= 0) {
+        target += 1 + GET_sBx(chunk->code[target]);
+    }
+    return target;
+}
+
+/* Shortens the jumps of a loop body that starts at `start` and is complete. A
+   jump to another jump goes where that one leads. A plain JMP to the end of the
+   body becomes `op` to `to`, which saves the step through the end. A fused
+   test's own JMP does not check for interrupts, so it still goes to the end. */
+static void shorten_jumps(int start, OpCode op, int to) {
+    Chunk *chunk = current_chunk();
+    int end = chunk->count;
+    for (int i = start; i < end; i += instruction_width(chunk, i)) {
+        OpCode at = (OpCode)GET_OPCODE(chunk->code[i]);
+        int jump = takes_inline_jump(at) ? i + 1 : i;
+        if (GET_OPCODE(chunk->code[jump]) != OP_JMP || GET_sBx(chunk->code[jump]) < 0) continue;
+        int target = final_target(jump + 1 + GET_sBx(chunk->code[jump]));
+        bool to_end = target == end && jump == i;
+        chunk->code[jump] = to_end ? ENCODE_sBx(op, to - (jump + 1))
+                                   : ENCODE_sBx(OP_JMP, target - (jump + 1));
+    }
 }
 
 /* Ends a loop body with the jump back to loop_start. A body whose last
    statement is `n += <small number>` ends with that update and the jump as
-   one ADDI_LOOP, and a plain JMP to the end of the body goes straight to
-   loop_start. A fused test's own JMP keeps going through the back edge,
-   which checks for interrupts. */
+   one ADDI_LOOP. */
 static void emit_loop_back(int loop_start, int line) {
     int body_end = current_chunk()->count;
     int loop_offset = body_end - loop_start + 1;
@@ -3951,30 +3806,14 @@ static void emit_loop_back(int loop_start, int line) {
         Instruction last = current_chunk()->code[body_end - 1];
         if (GET_OPCODE(last) == OP_ADDI && GET_A(last) == GET_B(last) && loop_offset <= 255 &&
             !branch_reaches(current_chunk(), loop_start, body_end)) {
-            for (int i = loop_start; i < body_end - 1; i++) {
-                Instruction inst = current_chunk()->code[i];
-                if (GET_OPCODE(inst) == OP_JMP && !is_inline_jump(i)) {
-                    int target = i + 1 + GET_sBx(inst);
-                    if (target == body_end) {
-                        current_chunk()->code[i] = ENCODE_sBx(OP_JMP, loop_start - (i + 1));
-                    }
-                }
-            }
+            shorten_jumps(loop_start, OP_JMP, loop_start);
             current_chunk()->code[body_end - 1] = ENCODE_ABC(OP_ADDI_LOOP, GET_A(last), GET_C(last) & 0xFF, loop_offset - 1);
             fused = true;
         }
     }
 
     if (!fused) {
-        for (int i = loop_start; i < body_end; i++) {
-            Instruction inst = current_chunk()->code[i];
-            if (GET_OPCODE(inst) == OP_JMP && !is_inline_jump(i)) {
-                int target = i + 1 + GET_sBx(inst);
-                if (target == body_end) {
-                    current_chunk()->code[i] = ENCODE_sBx(OP_JMP, loop_start - (i + 1));
-                }
-            }
-        }
+        shorten_jumps(loop_start, OP_JMP, loop_start);
         emit(ENCODE_sBx(OP_LOOP, loop_offset), line);
     }
 }
@@ -4102,15 +3941,9 @@ static void compile_for_range(ASTNode *node) {
         empty_jump = emit_asbx_jump(OP_FORPREP_STEP, iter_reg, node->line);
         for_op = OP_FORLOOP_STEP;
     } else {
-        bool numeric_range = node_contains_call(node->as.for_range.body) &&
-                             !node_calls_tostring_of_name(node->as.for_range.body,
-                                                          &node->as.for_range.var);
-        emit(ENCODE_ABC(numeric_range ? OP_FORPREP_NUM : OP_FORPREP,
-                        iter_reg, 0, 0), node->line);
+        emit(ENCODE_ABC(OP_FORPREP, iter_reg, 0, 0), node->line);
         entry_jump = emit_jump(OP_JMP, node->line);
-        for_op = node->as.for_range.inclusive
-            ? (numeric_range ? OP_FORLOOP_INC_NUM : OP_FORLOOP_INC)
-            : (numeric_range ? OP_FORLOOP_NUM : OP_FORLOOP);
+        for_op = node->as.for_range.inclusive ? OP_FORLOOP_INC : OP_FORLOOP;
     }
     int body_start = current_chunk()->count;
     current->loop_start = body_start;
@@ -4131,6 +3964,7 @@ static void compile_for_range(ASTNode *node) {
     free(current->continue_jumps);
 
     int forloop_at = current_chunk()->count;
+    if (!step) shorten_jumps(body_start, OP_JMP_FORLOOP, forloop_at);
     emit(ENCODE_AsBx(for_op, iter_reg, 0), node->line);
     int back = body_start - (forloop_at + 1);
     if (asbx_jump_fits(back, forloop_at)) {
@@ -4171,7 +4005,9 @@ static void compile_for_in(ASTNode *node) {
     begin_scope();
 
     int iterable_src = compile_node(node->as.for_in.iterable);
-    /* Reserve two contiguous registers: [iterable_copy, iter_state] */
+    /* Three registers side by side: the dict's count of added keys, the
+       iterable and the position in it. */
+    alloc_reg();
     int iterable_reg = alloc_reg();
     int iter_state = alloc_reg();
     /* Copy iterable into the slot just before iter_state */
@@ -4204,6 +4040,7 @@ static void compile_for_in(ASTNode *node) {
     /* See compile_for_range(): body-scope cleanup belongs inside the loop. */
     end_scope(node->line);
 
+    shorten_jumps(current->loop_start, OP_JMP, current->loop_start);
     int loop_offset = current_chunk()->count - current->loop_start + 1;
     emit(ENCODE_sBx(OP_LOOP, loop_offset), node->line);
     patch_jump(exit_jump);
@@ -4267,11 +4104,8 @@ static ASTNode *enum_named_by(ASTNode *object) {
     if (!object || object->type != NODE_IDENTIFIER || object->as.identifier.is_global) {
         return NULL;
     }
-    for (Compiler *compiler = current; compiler; compiler = compiler->enclosing) {
-        Local *local = resolve_local_entry(compiler, &object->as.identifier.name);
-        if (local) return local->enum_decl;
-    }
-    return NULL;
+    Local *local = find_local_in_chain(current, &object->as.identifier.name);
+    return local ? local->enum_decl : NULL;
 }
 
 /* The member's number, or -1. A repeated member keeps its last number, as
@@ -4304,6 +4138,7 @@ static void report_unknown_enum_member(ASTNode *decl, Token *member, const char 
     }
     if (suggestion.best) {
         mg_diag_hint("The closest member is '%.*s'.", suggestion.best_length, suggestion.best);
+        mg_diag_replacement(suggestion.best, suggestion.best_length, member->length);
     } else {
         MgNameList names;
         mg_names_begin(&names);
@@ -4736,7 +4571,8 @@ static void compile_enum_decl(ASTNode *node) {
     int dest = alloc_reg();
     Local *local = add_local(node->as.enum_decl.name, dest, true);
     if (local) local->enum_decl = node;
-    emit(ENCODE_ABC(OP_NEWDICT, dest, 0, 0), node->line);
+    int count = node->as.enum_decl.variant_count;
+    emit(ENCODE_ABC(OP_NEWDICT, dest, count < 255 ? count : 255, 0), node->line);
 
     for (int i = 0; i < node->as.enum_decl.variant_count; i++) {
         /* Key: variant name as string in a register */
@@ -4758,130 +4594,213 @@ static void compile_enum_decl(ASTNode *node) {
     emit(ENCODE_ABC(OP_SEALDICT, dest, 0, 0), node->line);
 }
 
-static void canonicalize_import_path(char *path, int capacity) {
-    char full[4096];
-#ifdef _WIN32
-    if (_fullpath(full, path, sizeof(full)) != NULL) {
-        size_t len = strlen(full);
-        if (len < (size_t)capacity) memcpy(path, full, len + 1);
-    }
-#else
-    if (realpath(path, full) != NULL) {
-        size_t len = strlen(full);
-        if (len < (size_t)capacity) memcpy(path, full, len + 1);
-    }
-#endif
+/* What came of looking for a module: MODULE_FOUND, or what went wrong. */
+typedef enum {
+    MODULE_FOUND,
+    MODULE_PATH_TOO_LONG,
+    MODULE_IS_HEADER,       /* a C header in a sandbox */
+    MODULE_NO_SOURCE,       /* from the host's resolver */
+    MODULE_BAD_NAME,        /* from the host's resolver */
+    MODULE_MISSING,
+    MODULE_NOT_OPENED,
+    MODULE_NOT_READ,
+    MODULE_NO_MEMORY
+} ModuleSearch;
+
+/* A module the type checker read, kept for the import statement, so that the
+   host's resolver is asked once for each import. */
+typedef struct ReadModule {
+    struct ReadModule *next;
+    char *importer;
+    char *path;              /* as the import writes it */
+    char *name;
+    char *source;
+} ReadModule;
+
+static MG_THREAD_LOCAL ReadModule *read_modules = NULL;
+
+static char *copy_text(const char *text) {
+    size_t size = strlen(text) + 1;
+    char *copy = (char *)mg_xmalloc(size);
+    memcpy(copy, text, size);
+    return copy;
 }
 
-static bool read_import_file(Token *path, char *resolved_path, int resolved_capacity,
-                             char **source_out) {
-    char mod_path[1024];
-    int mod_len = path->length - 2;
-    if (mod_len < 0 || mod_len >= (int)sizeof(mod_path)) {
-        error_at(path, "This module path is longer than 1023 bytes.");
-        return false;
+/* The import's path as text, without its quotes. */
+static bool import_path_text(const Token *path, char *out, size_t size) {
+    int length = path->length - 2;
+    if (length < 0 || (size_t)length >= size) return false;
+    memcpy(out, path->start + 1, (size_t)length);
+    out[length] = '\0';
+    return true;
+}
+
+/* Finds the module `path` names for the file `importer` and reads it. Sets
+   *source, which the caller frees, and the module's name in `resolved`. */
+static ModuleSearch find_module(VM *vm, const char *importer, const Token *path, char *resolved,
+                                size_t resolved_size, char **source) {
+    char text[1024];
+    if (!import_path_text(path, text, sizeof(text))) return MODULE_PATH_TOO_LONG;
+    size_t length = strlen(text);
+    if (vm_is_sandboxed(vm) && length >= 2 && strcmp(text + length - 2, ".h") == 0) {
+        return MODULE_IS_HEADER;
     }
 
-    memcpy(mod_path, path->start + 1, mod_len);
-    mod_path[mod_len] = '\0';
-
-    bool sandboxed = vm_is_sandboxed(current->vm);
-    if (sandboxed && mod_len >= 2 && strcmp(mod_path + mod_len - 2, ".h") == 0) {
-        error_at(path, "A sandboxed script cannot import C headers.");
-        return false;
-    }
-
-    ObjString *importer = current->function->source_name;
-    VM *vm = current->vm;
     if (vm->module_resolver) {
         free(vm->provided_module_name);
         free(vm->provided_module_source);
         vm->provided_module_name = NULL;
         vm->provided_module_source = NULL;
-        bool found = vm->module_resolver(vm, importer ? importer->chars : "", mod_path,
-                                         vm->module_resolver_userdata);
+        bool found = vm->module_resolver(vm, importer, text, vm->module_resolver_userdata);
         char *name = vm->provided_module_name;
-        char *source = vm->provided_module_source;
+        char *provided = vm->provided_module_source;
         vm->provided_module_name = NULL;
         vm->provided_module_source = NULL;
-        if (found) {
-            if (!name || !source) {
-                free(name);
-                free(source);
-                error_at(path, "The host's module resolver found the module but gave no "
-                               "source.");
-                return false;
-            }
-            size_t name_len = strlen(name);
-            if (name_len == 0 || name_len >= (size_t)resolved_capacity) {
-                free(name);
-                free(source);
-                error_at(path, "The host's module resolver gave an empty or too long "
-                               "name.");
-                return false;
-            }
-            memcpy(resolved_path, name, name_len + 1);
-            free(name);
-            *source_out = source;
-            return true;
+        ModuleSearch result = MODULE_FOUND;
+        if (found && (!name || !provided)) {
+            result = MODULE_NO_SOURCE;
+        } else if (found && (name[0] == '\0' || strlen(name) >= resolved_size)) {
+            result = MODULE_BAD_NAME;
+        } else if (found) {
+            memcpy(resolved, name, strlen(name) + 1);
+            *source = provided;
+            provided = NULL;
         }
         free(name);
-        free(source);
+        free(provided);
+        if (found) return result;
     }
 
     /* Relative imports look next to the importing file first. */
-    if (!vm_resolve_module_path(current->vm, importer ? importer->chars : NULL, mod_path,
-                                true, resolved_path, (size_t)resolved_capacity)) {
-        char message[1200];
-        snprintf(message, sizeof(message), "Cannot find the module \"%s\".", mod_path);
-        error_at(path, message);
-        mg_diag_label("not found");
-        if (sandboxed) {
-            mg_diag_hint("In a sandbox, modules come only from the host's module paths, and a "
-                         "path cannot be absolute or use '..'.");
-        } else {
-            mg_diag_hint("Modules are looked up next to this file, then in the module paths, "
-                         "then in the working directory.");
-        }
-        return false;
+    if (!vm_resolve_module_path(vm, importer, text, true, resolved, resolved_size)) {
+        return MODULE_MISSING;
     }
-
-    FILE *f = fopen(resolved_path, "rb");
-    if (!f) {
-        error_at(path, "Cannot open the module file.");
-        mg_diag_label("found at %s", resolved_path);
-        return false;
-    }
-    if (fseek(f, 0L, SEEK_END) != 0) {
+    FILE *f = mg_fopen(resolved, "rb");
+    if (!f) return MODULE_NOT_OPENED;
+    long size = fseek(f, 0L, SEEK_END) == 0 ? ftell(f) : -1;
+    if (size < 0) {
         fclose(f);
-        error_at(path, "Cannot read the module file.");
-        return false;
-    }
-    long sz = ftell(f);
-    if (sz < 0) {
-        fclose(f);
-        error_at(path, "Cannot read the module file.");
-        return false;
+        return MODULE_NOT_READ;
     }
     rewind(f);
-
-    char *source = (char *)malloc((size_t)sz + 1);
-    if (!source) {
+    char *read = (char *)malloc((size_t)size + 1);
+    if (!read) {
         fclose(f);
-        error_at(path, "Out of memory reading the module file.");
-        return false;
+        return MODULE_NO_MEMORY;
     }
-    size_t read = fread(source, 1, (size_t)sz, f);
+    size_t count = fread(read, 1, (size_t)size, f);
     fclose(f);
-    if (read != (size_t)sz) {
-        free(source);
-        error_at(path, "Cannot read the module file.");
-        return false;
+    if (count != (size_t)size) {
+        free(read);
+        return MODULE_NOT_READ;
     }
-    source[sz] = '\0';
-    *source_out = source;
-    canonicalize_import_path(resolved_path, resolved_capacity);
-    return true;
+    read[size] = '\0';
+    *source = read;
+    mg_full_path(resolved, resolved_size);
+    return MODULE_FOUND;
+}
+
+char *mg_read_module(VM *vm, const char *importer, const Token *path, char *name,
+                     size_t name_size) {
+    char *source = NULL;
+    if (find_module(vm, importer, path, name, name_size, &source) != MODULE_FOUND) return NULL;
+    char text[1024];
+    import_path_text(path, text, sizeof(text));
+    ReadModule *module = (ReadModule *)mg_xmalloc(sizeof(ReadModule));
+    *module = (ReadModule){read_modules, copy_text(importer), copy_text(text), copy_text(name),
+                           copy_text(source)};
+    read_modules = module;
+    return source;
+}
+
+static void free_read_module(ReadModule *module) {
+    free(module->importer);
+    free(module->path);
+    free(module->name);
+    free(module->source);
+    free(module);
+}
+
+/* Takes the module that the type checker read for this import. */
+static bool take_read_module(const char *importer, const Token *path, char *resolved,
+                             size_t resolved_size, char **source) {
+    char text[1024];
+    if (!read_modules || !import_path_text(path, text, sizeof(text))) return false;
+    for (ReadModule **link = &read_modules; *link; link = &(*link)->next) {
+        ReadModule *module = *link;
+        if (strcmp(module->path, text) != 0 || strcmp(module->importer, importer) != 0 ||
+            strlen(module->name) >= resolved_size) {
+            continue;
+        }
+        *link = module->next;
+        memcpy(resolved, module->name, strlen(module->name) + 1);
+        *source = module->source;
+        module->source = NULL;
+        free_read_module(module);
+        return true;
+    }
+    return false;
+}
+
+void mg_forget_read_modules(void) {
+    while (read_modules) {
+        ReadModule *module = read_modules;
+        read_modules = module->next;
+        free_read_module(module);
+    }
+}
+
+static bool read_import_file(Token *path, char *resolved_path, int resolved_capacity,
+                             char **source_out) {
+    VM *vm = current->vm;
+    ObjString *source_name = current->function->source_name;
+    const char *importer = source_name ? source_name->chars : "";
+    size_t size = (size_t)resolved_capacity;
+    if (take_read_module(importer, path, resolved_path, size, source_out)) return true;
+    switch (find_module(vm, importer, path, resolved_path, size, source_out)) {
+        case MODULE_FOUND:
+            return true;
+        case MODULE_PATH_TOO_LONG:
+            error_at(path, "This module path is longer than 1023 bytes.");
+            break;
+        case MODULE_IS_HEADER:
+            error_at(path, "A sandboxed script cannot import C headers.");
+            break;
+        case MODULE_NO_SOURCE:
+            error_at(path, "The host's module resolver found the module but gave no "
+                           "source.");
+            break;
+        case MODULE_BAD_NAME:
+            error_at(path, "The host's module resolver gave an empty or too long "
+                           "name.");
+            break;
+        case MODULE_MISSING: {
+            char message[1200];
+            snprintf(message, sizeof(message), "Cannot find the module %.*s.", path->length,
+                     path->start);
+            error_at(path, message);
+            mg_diag_label("not found");
+            if (vm_is_sandboxed(vm)) {
+                mg_diag_hint("In a sandbox, modules come only from the host's module paths, and a "
+                             "path cannot be absolute or use '..'.");
+            } else {
+                mg_diag_hint("Modules are looked up next to this file, then in the module paths, "
+                             "then in the working directory.");
+            }
+            break;
+        }
+        case MODULE_NOT_OPENED:
+            error_at(path, "Cannot open the module file.");
+            mg_diag_label("found at %s", resolved_path);
+            break;
+        case MODULE_NOT_READ:
+            error_at(path, "Cannot read the module file.");
+            break;
+        case MODULE_NO_MEMORY:
+            error_at(path, "Out of memory reading the module file.");
+            break;
+    }
+    return false;
 }
 
 /* The error for an import whose module did not compile. The module's own
@@ -4954,12 +4873,8 @@ static bool same_source(const char *name, const char *resolved) {
     size_t length = strlen(name);
     if (length >= sizeof(full)) return false;
     memcpy(full, name, length + 1);
-    canonicalize_import_path(full, (int)sizeof(full));
-#ifdef _WIN32
-    return _stricmp(full, resolved) == 0;
-#else
+    mg_full_path(full, sizeof(full));
     return strcmp(full, resolved) == 0;
-#endif
 }
 
 /* Importing a file that is still being compiled would never end, and each
@@ -5138,7 +5053,7 @@ static MG_NOINLINE void compile_import(ASTNode *node) {
     bool mod_error = false;
     ASTNode *mod_ast = parse(source, &mod_error);
     ObjFunction *mod_fn = NULL;
-    if (!mod_error && mg_typecheck_ast(mod_ast, false)) {
+    if (!mod_error && mg_typecheck_file(current->vm, mod_ast, resolved_path)) {
         optimize_ast(mod_ast);
         Compiler *saved_compiler = current;
         ASTNode *saved_focus = focus_node;
@@ -5176,6 +5091,27 @@ static MG_NOINLINE void compile_import(ASTNode *node) {
  * compile_stmt / compile_block / compile entry point
  * ======================================================================== */
 static void compile_stmt_body(ASTNode *node);
+
+/* The name number `i` that `export <declaration>` exports, or NULL. A method
+   has none: it belongs to its struct. */
+static Token *exported_name(ASTNode *declaration, int i) {
+    switch (declaration->type) {
+        case NODE_LET:
+        case NODE_CONST:
+            if (i >= declaration->as.var_decl.name_count) return NULL;
+            return i == 0 ? &declaration->as.var_decl.name
+                          : &declaration->as.var_decl.extra_names[i - 1];
+        case NODE_FN_DECL:
+            return i == 0 && !declaration->as.fn_decl.is_method ? &declaration->as.fn_decl.name
+                                                                : NULL;
+        case NODE_STRUCT_DECL:
+            return i == 0 ? &declaration->as.struct_decl.name : NULL;
+        case NODE_ENUM_DECL:
+            return i == 0 ? &declaration->as.enum_decl.name : NULL;
+        default:
+            return NULL;
+    }
+}
 
 static void compile_stmt(ASTNode *node) {
     ASTNode *saved_focus = focus_node;
@@ -5312,30 +5248,24 @@ static void compile_stmt_body(ASTNode *node) {
             compile_stmt(decl);
             int declared_next = current->next_reg;
 
-            /* Get the name of what was exported */
-            Token *name = NULL;
-            if (decl->type == NODE_FN_DECL) name = &decl->as.fn_decl.name;
-            else if (decl->type == NODE_LET || decl->type == NODE_CONST) name = &decl->as.var_decl.name;
-            else if (decl->type == NODE_STRUCT_DECL) name = &decl->as.struct_decl.name;
-            else if (decl->type == NODE_ENUM_DECL) name = &decl->as.enum_decl.name;
-
-            if (name) {
+            for (int i = 0;; i++) {
+                Token *name = exported_name(decl, i);
+                if (!name) break;
                 int val_reg = resolve_local(current, name);
                 int val_k = identifier_constant(current->vm, name);
                 if (val_reg == -1) {
                     int upval = resolve_upvalue(current, name);
+                    val_reg = alloc_reg();
                     if (upval != -1) {
-                        val_reg = alloc_reg();
                         emit(ENCODE_ABC(OP_GETUPVAL, val_reg, upval, 0), node->line);
                     } else {
-                        val_reg = alloc_reg();
                         emit(ENCODE_ABx(OP_GETGLOBAL, val_reg, val_k), node->line);
                     }
                 }
-
                 int name_reg = alloc_reg();
                 emit(ENCODE_ABx(OP_LOADK, name_reg, val_k), node->line);
                 emit(ENCODE_ABC(OP_SETINDEX, current->module_exports_reg, name_reg, val_reg), node->line);
+                current->next_reg = declared_next;
             }
             current->next_reg = declared_next;
             break;
@@ -5368,10 +5298,8 @@ static void compile_block(ASTNode *node) {
     }
 }
 
-static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
-                                         bool module_mode,
-                                         const char *name,
-                                         int name_len) {
+/* Starts compiling the top-level code of a file. */
+static Compiler *begin_script(VM *vm, ASTNode *ast, const char *name, int name_len) {
     Token script_name;
     if (name && name_len > 0) {
         script_name = (Token){TOKEN_IDENTIFIER, name, name_len, 0};
@@ -5379,19 +5307,11 @@ static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
         script_name = (Token){TOKEN_IDENTIFIER, "<script>", 8, 0};
     }
     Compiler *compiler = new_compiler(vm, FUNC_SCRIPT, &script_name);
-    compiler->module_mode = module_mode;
 
     /* Known globals: the built-ins and whatever the VM already defines, such
        as host natives */
     register_builtins();
     register_vm_globals();
-
-    if (module_mode) {
-        Token exports_token = {TOKEN_IDENTIFIER, "", 0, 0};
-        compiler->module_exports_reg = alloc_reg();
-        add_local(exports_token, compiler->module_exports_reg, true);
-        emit(ENCODE_ABC(OP_NEWDICT, compiler->module_exports_reg, 0, 0), 0);
-    }
 
     /* Collect the file's struct declarations for typed field access. */
     if (ast && ast->type == NODE_BLOCK && ast->as.block.stmts.count > 0) {
@@ -5405,6 +5325,34 @@ static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
             }
         }
     }
+    return compiler;
+}
+
+/* Ends it. Returns the finished function, or NULL after an error. */
+static ObjFunction *end_script(Compiler *compiler) {
+    ObjFunction *fn = compiler->function;
+    fn->reg_count = compiler->max_reg;  /* actual register count for stack sizing */
+    current = compiler->enclosing;
+    release_compiler_globals(compiler);
+    vm_unroot_value(compiler->vm, compiler->function_root);
+    bool had_error = compiler->had_error;
+    free_compiler(compiler);
+    return had_error ? NULL : fn;
+}
+
+static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
+                                         bool module_mode,
+                                         const char *name,
+                                         int name_len) {
+    Compiler *compiler = begin_script(vm, ast, name, name_len);
+    compiler->module_mode = module_mode;
+
+    if (module_mode) {
+        Token exports_token = {TOKEN_IDENTIFIER, "", 0, 0};
+        compiler->module_exports_reg = alloc_reg();
+        add_local(exports_token, compiler->module_exports_reg, true);
+        emit(ENCODE_ABC(OP_NEWDICT, compiler->module_exports_reg, 0, 0), 0);
+    }
 
     /* Compile top-level block */
     compile_block(ast);
@@ -5417,15 +5365,7 @@ static ObjFunction *compile_with_options(VM *vm, ASTNode *ast,
         int nil_reg = alloc_reg();
         emit(ENCODE_ABC(OP_RETURN, nil_reg, 0, 0), 0);
     }
-
-    ObjFunction *fn = compiler->function;
-    fn->reg_count = compiler->max_reg;  /* actual register count for stack sizing */
-    current = compiler->enclosing;
-    release_compiler_globals(compiler);
-    vm_unroot_value(compiler->vm, compiler->function_root);
-    bool had_error = compiler->had_error;
-    free_compiler(compiler);
-    return had_error ? NULL : fn;
+    return end_script(compiler);
 }
 
 ObjFunction *compile(VM *vm, ASTNode *ast) {
@@ -5434,6 +5374,258 @@ ObjFunction *compile(VM *vm, ASTNode *ast) {
 
 ObjFunction *compile_named(VM *vm, ASTNode *ast, const char *name, int name_len) {
     return compile_with_options(vm, ast, false, name, name_len);
+}
+
+ObjFunction *mg_compile_module(VM *vm, ASTNode *ast, const char *name, int name_len) {
+    return compile_with_options(vm, ast, true, name, name_len);
+}
+
+/* ========================================================================
+ * Interactive Sessions
+ *
+ * Each entry of a session is compiled like a script of its own. The
+ * top-level variables of earlier entries are its upvalues, as those of an
+ * outer function would be, so its code and their closures share them. Once
+ * its declarations have run, an entry captures its own variables with one
+ * more closure and leaves that in its first upvalue. mg_session_keep_names
+ * takes them from there.
+ * ======================================================================== */
+typedef struct {
+    Local local;         /* its name is a copy that the session frees */
+    VMRoot *variable;    /* the ObjUpvalue that holds its value */
+} SessionName;
+
+/* What the declarations of enums and errors point into. */
+typedef struct {
+    char *source;
+    ASTNode *ast;
+} SessionEntry;
+
+struct MgSession {
+    VM *vm;
+    SessionName *names;
+    int name_count;
+    int name_capacity;
+    SessionEntry *entries;
+    int entry_count;
+    int entry_capacity;
+
+    /* The entry that was compiled last: the variables it uses, as indexes of
+       names plus 1, the ones it declares, and where it leaves those. */
+    int used[MAX_UPVALUES];
+    int used_count;
+    Local declared[MAX_LOCALS];
+    int declared_count;
+    VMRoot *left;
+};
+
+/* How many values of a call at the end of an entry are its results. */
+#define SESSION_CALL_RESULTS 8
+
+MgSession *mg_session_new(VM *vm) {
+    MgSession *session = (MgSession *)mg_xcalloc(1, sizeof(MgSession));
+    session->vm = vm;
+    session->left = vm_root_value(vm, NULL_VAL);
+    if (!session->left) mg_fatal("Out of memory starting the session.");
+    return session;
+}
+
+/* Drops the names that the last entry declared and that were not kept. */
+static void forget_declared_names(MgSession *session) {
+    for (int i = 0; i < session->declared_count; i++) {
+        free((char *)session->declared[i].name.start);
+    }
+    session->declared_count = 0;
+}
+
+void mg_session_free(MgSession *session) {
+    if (!session) return;
+    forget_declared_names(session);
+    for (int i = 0; i < session->name_count; i++) {
+        vm_unroot_value(session->vm, session->names[i].variable);
+        free((char *)session->names[i].local.name.start);
+    }
+    for (int i = 0; i < session->entry_count; i++) {
+        if (session->entries[i].ast) ast_free(session->entries[i].ast);
+        free(session->entries[i].source);
+    }
+    vm_unroot_value(session->vm, session->left);
+    free(session->names);
+    free(session->entries);
+    free(session);
+}
+
+VM *mg_session_vm(MgSession *session) {
+    return session->vm;
+}
+
+static int session_name_index(MgSession *session, Token *name) {
+    for (int i = 0; i < session->name_count; i++) {
+        if (identifiers_equal(&session->names[i].local.name, name)) return i;
+    }
+    return -1;
+}
+
+static Local *session_local(MgSession *session, int index) {
+    return index >= 0 && index < session->name_count ? &session->names[index].local : NULL;
+}
+
+/* Captures the entry's top-level variables and leaves them for the session. */
+static void compile_session_names(MgSession *session, int line) {
+    int registers[MAX_LOCALS];
+    for (int i = 0; i < current->local_count; i++) {
+        Local *local = &current->locals[i];
+        if (local->name.length == 0) continue;
+        int at = 0;
+        while (at < session->declared_count &&
+               !identifiers_equal(&session->declared[at].name, &local->name)) at++;
+        if (at == session->declared_count) {
+            session->declared_count++;
+        } else {
+            free((char *)session->declared[at].name.start);
+        }
+        session->declared[at] = *local;
+        /* The compiler makes the names of some imports, and frees them. */
+        char *name = (char *)mg_xmalloc((size_t)local->name.length);
+        memcpy(name, local->name.start, (size_t)local->name.length);
+        session->declared[at].name.start = name;
+        registers[at] = local->reg;
+        local->is_captured = true;
+        current->capture_count++;
+    }
+    int count = session->declared_count;
+    if (count == 0) return;
+
+    ObjFunction *holder = new_function(current->vm);
+    int constant = make_constant(OBJ_VAL(holder));
+    chunk_write(&holder->chunk, ENCODE_ABC(OP_RETURN, 0, 0, 0), line);
+    holder->reg_count = 1;
+    holder->upvalue_count = count;
+    int reg = alloc_reg();
+    emit(ENCODE_ABx(OP_CLOSURE, reg, constant), line);
+    for (int i = 0; i < count; i++) emit(ENCODE_ABC(1, registers[i], 0, 0), line);
+    emit(ENCODE_ABC(OP_SETUPVAL, reg, 0, 0), line);
+    free_temp(reg);
+}
+
+/* The last statement of an entry when it is an expression with a value. */
+static ASTNode *session_result(ASTNode *ast) {
+    int count = ast->as.block.stmts.count;
+    ASTNode *last = count > 0 ? ast->as.block.stmts.nodes[count - 1] : NULL;
+    if (!last || last->type != NODE_EXPRESSION_STMT) return NULL;
+    NodeType type = last->as.expr_stmt.expr->type;
+    return type == NODE_ASSIGN || type == NODE_FIELD_SET || type == NODE_MULTI_ASSIGN ? NULL
+                                                                                    : last;
+}
+
+int mg_session_keep_source(MgSession *session, const char *source) {
+    if (session->entry_count == session->entry_capacity) {
+        session->entry_capacity = session->entry_capacity < 8 ? 8 : session->entry_capacity * 2;
+        session->entries = mg_xrealloc(session->entries, sizeof(SessionEntry) *
+                                                             (size_t)session->entry_capacity);
+    }
+    size_t size = strlen(source) + 1;
+    char *copy = (char *)mg_xmalloc(size);
+    memcpy(copy, source, size);
+    session->entries[session->entry_count++] = (SessionEntry){copy, NULL};
+    return session->entry_count;
+}
+
+const char *mg_session_source(MgSession *session, int number) {
+    return number > 0 && number <= session->entry_count ? session->entries[number - 1].source
+                                                        : NULL;
+}
+
+ObjFunction *mg_session_compile(MgSession *session, ASTNode *ast, const char *name) {
+    Compiler *compiler = begin_script(session->vm, ast, name, (int)strlen(name));
+    compiler->session = session;
+    add_upvalue(compiler, 0, true);
+
+    forget_declared_names(session);
+    ASTNode *result = session_result(ast);
+    int count = ast->as.block.stmts.count - (result ? 1 : 0);
+    int line = 0;
+    bool returned = false;
+    for (int i = 0; i < count && !returned; i++) {
+        ASTNode *stmt = ast->as.block.stmts.nodes[i];
+        line = stmt->line;
+        compile_stmt(stmt);
+        returned = stmt->type == NODE_RETURN;
+    }
+    if (!returned) compile_session_names(session, line);
+
+    int first = -1;
+    int values = 0;
+    if (result && !returned) {
+        ASTNode *expr = result->as.expr_stmt.expr;
+        resolve_enum_members(expr);
+        line = result->line;
+        values = expr->type == NODE_CALL ? SESSION_CALL_RESULTS : 1;
+        first = expr->type == NODE_CALL ? compile_call_with_expected(expr, values)
+                                        : compile_node(expr);
+    }
+    leave_scopes(-1, line, false);
+    if (first < 0) first = alloc_reg();
+    emit(ENCODE_ABC(OP_RETURN, first, values, 0), line);
+
+    session->used_count = compiler->function->upvalue_count;
+    for (int i = 0; i < session->used_count; i++) session->used[i] = compiler->upvalues[i].index;
+    ObjFunction *function = end_script(compiler);
+    if (function) session->entries[session->entry_count - 1].ast = ast;
+    return function;
+}
+
+/* A variable of a session is a closed upvalue, which holds its own value. */
+static ObjUpvalue *session_variable(Value value) {
+    return (ObjUpvalue *)AS_OBJ(value);
+}
+
+ObjClosure *mg_session_closure(MgSession *session, ObjFunction *function) {
+    VM *vm = session->vm;
+    vm_push(vm, OBJ_VAL(function));
+    ObjUpvalue *left = new_upvalue(vm, NULL);
+    left->location = &left->closed;
+    vm_root_set(vm, session->left, OBJ_VAL(left));
+    ObjClosure *closure = new_closure(vm, function);
+    vm_pop(vm);
+    for (int i = 0; i < session->used_count; i++) {
+        Value variable = vm_root_get(session->used[i] == 0
+                                         ? session->left
+                                         : session->names[session->used[i] - 1].variable);
+        closure->upvalues[i] = session_variable(variable);
+        gc_write_barrier(vm, (Obj *)closure, variable);
+    }
+    return closure;
+}
+
+void mg_session_keep_names(MgSession *session) {
+    Value left = *session_variable(vm_root_get(session->left))->location;
+    if (!IS_CLOSURE(left)) return;
+    ObjClosure *holder = AS_CLOSURE(left);
+    for (int i = 0; i < session->declared_count; i++) {
+        Local *local = &session->declared[i];
+        Value variable = OBJ_VAL(holder->upvalues[i]);
+        int index = session_name_index(session, &local->name);
+        if (index < 0) {
+            if (session->name_count == session->name_capacity) {
+                session->name_capacity = session->name_capacity < 16 ? 16
+                                                                     : session->name_capacity * 2;
+                session->names = mg_xrealloc(session->names, sizeof(SessionName) *
+                                                                 (size_t)session->name_capacity);
+            }
+            index = session->name_count;
+            VMRoot *root = vm_root_value(session->vm, variable);
+            if (!root) mg_fatal("Out of memory keeping a variable.");
+            session->names[index].variable = root;
+            session->name_count++;
+        } else {
+            vm_root_set(session->vm, session->names[index].variable, variable);
+            free((char *)session->names[index].local.name.start);
+        }
+        session->names[index].local = *local;
+    }
+    /* The names belong to the session now. */
+    session->declared_count = 0;
 }
 
 /* ========================================================================
@@ -5661,6 +5853,7 @@ int disassemble_instruction(Chunk *chunk, int offset) {
             print_constant(chunk, GET_Bx(inst));
             break;
         case OP_JMP:
+        case OP_JMP_FORLOOP:
             printf("sBx=%d -> %04d", GET_sBx(inst), offset + 1 + GET_sBx(inst));
             break;
         case OP_LOOP:
@@ -5668,8 +5861,6 @@ int disassemble_instruction(Chunk *chunk, int offset) {
             break;
         case OP_FORLOOP:
         case OP_FORLOOP_INC:
-        case OP_FORLOOP_NUM:
-        case OP_FORLOOP_INC_NUM:
         case OP_FORPREP_STEP:
         case OP_FORLOOP_STEP:
         case OP_TESTJMP:

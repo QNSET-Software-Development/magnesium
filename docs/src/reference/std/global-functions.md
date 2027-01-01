@@ -5,7 +5,7 @@ Functions available without importing or using a namespace.
 | Function | Args | Returns | Description |
 |----------|------|---------|-------------|
 | `print(...)` | `any...` | `null` | Print to stdout |
-| `len(x)` | `array/string/dict` | `number/null` | Length |
+| `len(x)` | `array/string/dict` | `number` | Length |
 | `push(arr, val)` | `array, any` | `null` | Append to array |
 | `type(x)` | `any` | `string` | Type name |
 | `tostring(x)` | `any` | `string` | Convert to string |
@@ -28,7 +28,7 @@ print("x =" + tostring(42))
 
 ## len(x)
 
-Return the length of a string, array, or dict. A string's length counts bytes, so an accented letter, which takes two bytes in UTF-8, counts as 2. Any other value gives `null`.
+Return the length of a string, array, or dict. A string's length counts bytes, so an accented letter, which takes two bytes in UTF-8, counts as 2. Any other value stops the script with an error, `null` too.
 
 ```magnesium
 print(len("hello"))    // 5
@@ -38,7 +38,7 @@ print(len(&<a=1>))     // 1
 
 ## push(arr, val)
 
-Append `val` to the end of `arr`.
+Append `val` to the end of `arr`, which has to be an array.
 
 ```magnesium
 let items = ["sword"]

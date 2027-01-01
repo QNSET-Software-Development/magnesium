@@ -1,0 +1,110 @@
+{
+    "Function": {
+        "prefix": "fn",
+        "body": [
+            "fn ${1:name}(${2})",
+            "\t$0",
+            "end"
+        ],
+        "description": "A function"
+    },
+    "Method": {
+        "prefix": "method",
+        "body": [
+            "fn ${1:Type}.${2:name}(self${3})",
+            "\t$0",
+            "end"
+        ],
+        "description": "A method of a struct"
+    },
+    "Struct": {
+        "prefix": "struct",
+        "body": [
+            "struct ${1:Name}",
+            "\t${2:field}",
+            "end$0"
+        ],
+        "description": "A struct"
+    },
+    "Enum": {
+        "prefix": "enum",
+        "body": [
+            "enum ${1:Name} { ${2:First}, ${3:Second} }$0"
+        ],
+        "description": "An enum"
+    },
+    "If": {
+        "prefix": "if",
+        "body": [
+            "if ${1:condition} then",
+            "\t$0",
+            "end"
+        ],
+        "description": "An if block"
+    },
+    "If and else": {
+        "prefix": "ifelse",
+        "body": [
+            "if ${1:condition} then",
+            "\t${2}",
+            "else",
+            "\t$0",
+            "end"
+        ],
+        "description": "An if block with an else"
+    },
+    "For range": {
+        "prefix": "for",
+        "body": [
+            "for ${1:i} in 0..${2:count}",
+            "\t$0",
+            "end"
+        ],
+        "description": "A loop over a range of numbers"
+    },
+    "For each item": {
+        "prefix": "forin",
+        "body": [
+            "for ${1:item} in ${2:list}",
+            "\t$0",
+            "end"
+        ],
+        "description": "A loop over the items of an array"
+    },
+    "For each entry": {
+        "prefix": "fordict",
+        "body": [
+            "for ${1:key}, ${2:value} in ${3:dict}",
+            "\t$0",
+            "end"
+        ],
+        "description": "A loop over the keys and values of a dict"
+    },
+    "While": {
+        "prefix": "while",
+        "body": [
+            "while ${1:condition}",
+            "\t$0",
+            "end"
+        ],
+        "description": "A loop that runs while a condition holds"
+    },
+    "Try and catch": {
+        "prefix": "try",
+        "body": [
+            "try",
+            "\t${1}",
+            "catch ${2:err}",
+            "\t$0",
+            "end"
+        ],
+        "description": "Handles the errors that ? passes on"
+    },
+    "Import": {
+        "prefix": "import",
+        "body": [
+            "import \"${1:file.mg}\" as ${2:name}$0"
+        ],
+        "description": "Imports another file"
+    }
+}

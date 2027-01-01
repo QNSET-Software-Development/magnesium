@@ -92,7 +92,10 @@ Type aliases are static-only:
 ```mg
 type Scores = &<string, number>
 type Callback = fn(number): null
+type Name = string?
 ```
+
+`T?` is a type for `T` or `null`, and `geo.Point` is a type that the imported file `geo` exports. See [Static Type Syntax](types.md#static-type-syntax) for all of them.
 
 Data shape aliases describe dict-shaped data:
 
@@ -181,6 +184,8 @@ and  or  not  !                // logical
 - `+` adds two numbers or joins two strings. A number and a string do not mix: `"n" + 1` is a runtime error, so convert with `tostring` or use an interpolated string.
 - `%` is truncated modulo: the result has the sign of the dividend. `-7 % 3` is `-1`, and `7 % -3` is `1` (Lua and Python give `2` and `-2`).
 - Division by zero is not an error: `1 / 0` is `inf`, `-1 / 0` is `-inf`, `0 / 0` is `nan`, and `x % 0` is `nan`.
+- `<`, `<=`, `>` and `>=` compare two numbers or two strings. Strings are compared byte by byte, so `"Z" < "a"` and `"10" < "9"`. Any other pair, such as a string and a number, is a runtime error.
+- `0` and `-0` are equal and both print as `0`.
 - `nan` equals nothing, not even itself: `nan == nan` is `false` and `nan != nan` is `true`, as in IEEE 754 floating point. `array.contains` and `array.index_of` never find it.
 - Only `false` and `null` are false in a condition. `0`, `""` and `[]` are true.
 - There are no bitwise operators, no exponent operator and no integer division operator. `//` always starts a comment.
@@ -229,6 +234,8 @@ end
 
 `0..10` counts from 0 up to 9, and `0..=10` includes 10. A range can only follow `in` in a `for` loop; anywhere else it is a compile error. A range loop has exactly one variable.
 
+The numbers of a range must be from `-9007199254740991` to `9007199254740991` (2^53 - 1), since past that adding 1 does not always give the next number. Anything else is a runtime error, except that a range may end at infinity: `0..math.huge` counts until the loop is left.
+
 ```mg
 for i in 0..10 step 2
     print(i)        // 0, 2, 4, 6, 8
@@ -243,7 +250,7 @@ for x in 0..=1 step 0.25
 end
 ```
 
-`step` sets how much the variable changes each time. It can be negative, to count down, or a fraction. A range that goes the other way from its step runs no times, and a step of `0` or `nan` is a runtime error. `step` is a keyword only on the line of the range; anywhere else it is an ordinary name.
+`step` sets how much the variable changes each time. It can be negative, to count down, or a fraction. A range that goes the other way from its step runs no times, and a step of `0` or `nan` is a runtime error, as is a step too small to count with numbers as large as the range's. `step` is a keyword only on the line of the range; anywhere else it is an ordinary name.
 
 With a fractional step, each value is worked out from its position, as the start plus a whole number of steps, so rounding does not add up: `0..1 step 0.1` runs 10 times and `0..=1 step 0.1` runs 11 times, ending at exactly `1`.
 
@@ -270,6 +277,8 @@ end
 ```
 
 Over an array, one variable gets each item, and two variables get the zero-based index and the item. Over a dict, one variable gets each key, and two get the key and the value, in insertion order. Looping over anything else is a runtime error.
+
+The body of a loop over a dict can change values and delete keys. Adding a key is a runtime error, since the loop could not tell whether to visit it; loop over `dict.keys(d)` to add some.
 
 In every kind of loop, each iteration has its own variables, the loop's and the body's: a closure made in the body keeps the values of the iteration that made it.
 
@@ -306,7 +315,7 @@ fn Player.move(self, nx, ny)
 end
 ```
 
-A function can return several values with `return a, b`. When such a call is an argument to another call, only its first value is passed.
+A function can return several values with `return a, b`. When such a call is an argument to another call, only its first value is passed. Two parameters of a function cannot have the same name.
 
 ## Arrays
 
@@ -320,7 +329,7 @@ push(arr, 4)
 array.pop(arr)
 ```
 
-Indexes are zero-based whole numbers. Reading past the end gives `null`; `arr[i]?` fails with an `IndexError` instead. Assigning past the end fills the gap with `null`. An array index must be a number.
+Indexes are zero-based whole numbers. Reading past the end gives `null`; `arr[i]?` fails with an `IndexError` instead. Assigning past the end fills the gap with `null`. An index that is not a whole number, such as `1.5`, reads as `null`, fails with `?`, and cannot be assigned to.
 
 ## Dicts
 
@@ -399,6 +408,8 @@ Construction:
 let p = Point(1, 2)
 let q = Point { x = 1, y = 2 }
 ```
+
+A field that gets no value is `null`. More values than fields is a runtime error, and naming a field twice is a compile error.
 
 Field access:
 
@@ -493,7 +504,7 @@ An enum is a read-only dict of numbers counting from 0: `Status.Ok` is `0` and `
 - Assigning to an enum, as in `Status.Ok = 5` or `Status[name] = 5`, is a compile error. A write through another variable, or through `dict.set`, `dict.delete`, `dict.clear` or `dict.merge`, is a runtime error.
 - A key known only at run time (`Status[name]`) is an ordinary lookup: `null` when the enum does not have it.
 - Variants are plain numbers, so variants of two enums compare by number.
-- If a variant is listed twice, the last one's number counts.
+- Listing a variant twice is a compile error.
 
 ## Limits
 
@@ -505,7 +516,7 @@ An enum is a read-only dict of numbers counting from 0: `Status.Ok` is `0` and `
 | Arguments in a call | 255 (254 for a method call) |
 | Values a function returns | 255 |
 | Fields in a struct | 255 |
-| Nested calls | 255, then a stack overflow error |
+| Nested calls | 10,000, then a stack overflow error |
 | Coroutines resumed inside each other | 100, then a `StateError` |
 | Levels of nested code (blocks, functions, brackets, unary operators, types) | 200 |
 | Files importing each other in a chain | 200 |

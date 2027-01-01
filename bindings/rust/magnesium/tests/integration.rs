@@ -831,20 +831,24 @@ fn test_vm_aware_collection_wrappers() {
 #[test]
 fn test_rope_string_wrapper_resolves_and_copies_utf8() {
     let mut vm = Vm::new();
-    let left = magnesium::string::copy_string(&mut vm, "hello ");
-    let right = magnesium::string::copy_string(&mut vm, "world");
+    let left = magnesium::string::copy_string(&mut vm, "hello, wonderful ");
+    let right = magnesium::string::copy_string(&mut vm, "new world");
     let rope = magnesium::string::concat_strings(&mut vm, &left, &right).expect("concat");
-    assert_eq!(rope.resolve(), Some("hello world"));
-    assert_eq!(rope.to_owned_string().as_deref(), Some("hello world"));
+    assert!(rope.is_rope());
+    assert_eq!(rope.resolve(), Some("hello, wonderful new world"));
+    assert_eq!(
+        rope.to_owned_string().as_deref(),
+        Some("hello, wonderful new world")
+    );
 }
 
 #[test]
 fn test_rope_string_has_the_hash_of_its_text() {
     let mut vm = Vm::new();
-    let left = magnesium::string::copy_string(&mut vm, "hello ");
-    let right = magnesium::string::copy_string(&mut vm, "world");
+    let left = magnesium::string::copy_string(&mut vm, "hello, wonderful ");
+    let right = magnesium::string::copy_string(&mut vm, "new world");
     let rope = magnesium::string::concat_strings(&mut vm, &left, &right).expect("concat");
-    let plain = magnesium::string::copy_string(&mut vm, "hello world");
+    let plain = magnesium::string::copy_string(&mut vm, "hello, wonderful new world");
     assert!(rope.is_rope());
     assert_ne!(rope.hash(), 0);
     assert_eq!(rope.hash(), plain.hash());

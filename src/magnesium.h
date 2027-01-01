@@ -29,31 +29,41 @@
 /* Configuration */
 #define MG_VERSION_MAJOR 1
 #define MG_VERSION_MINOR 3
-#define MG_VERSION_PATCH 1
-#define MG_VERSION_STRING "1.3.1"
+#define MG_VERSION_PATCH 2
+#define MG_VERSION_STRING "1.3.2"
 
 #define MAX_REGISTERS   256
 #define MAX_CONSTANTS   65536
 #define MAX_LOCALS      256
 #define MAX_UPVALUES    256
-#define MAX_CALL_FRAMES 256
+/* Calls that can run at once, and how many a VM has room for at first. */
+#define MAX_CALL_FRAMES 10000
+#define FRAMES_INIT_SIZE 64
 #define STACK_INIT_SIZE 1024
 #define GC_HEAP_GROW_FACTOR 2
-/* Young bytes that start a minor collection. A memory limit lowers it. */
+/* How much a heap grows at least before the next major collection. */
+#define GC_MIN_GROWTH_BYTES ((size_t)2 * 1024 * 1024)
+/* How much more it may grow after a major collection that freed little. */
+#define GC_MAX_EXTRA_GROWTH_BYTES ((size_t)64 * 1024 * 1024)
+/* Young bytes that start a minor collection: a quarter of the heap, within
+   these limits. A small heap stays in the processor's cache this way, and a
+   large one is not looked through too often. A memory limit lowers them. */
+#define GC_NURSERY_MIN_BYTES ((size_t)1024 * 1024)
 #define GC_NURSERY_BYTES ((size_t)8 * 1024 * 1024)
 
 #define MG_ATOMIC_LOAD_BOOL(flag) atomic_load_explicit(&(flag), memory_order_acquire)
 #define MG_ATOMIC_STORE_BOOL(flag, value) atomic_store_explicit(&(flag), (value), memory_order_release)
 
 /* Slab allocator for small heap objects */
-#define SLAB_CLASS_COUNT 14
+#define SLAB_CLASS_COUNT 16
 #define SLAB_SIZE        (64 * 1024)  /* 64 KiB per slab */
 #define MAX_SLAB_SIZE    1024
-#define INT_STR_CACHE_SIZE 262144
+#define INT_STR_CACHE_SIZE 1024
 
 typedef struct Slab {
     struct Slab *next;
     uint8_t     *memory;
+    int          class_index;
 } Slab;
 
 #if defined(_MSC_VER)
@@ -224,6 +234,7 @@ typedef struct {
     char *message;
     char *label;          /* short text under the marked code, or NULL */
     char *hint;           /* how to fix it, or NULL */
+    char *replacement;    /* what the marked code should be, or NULL */
     char *source_line;    /* the text of `line`, or NULL */
     /* A second place that explains the error, such as where an unclosed
        bracket opened. related_file is NULL when there is none. */
@@ -242,6 +253,9 @@ typedef struct MgDiagSource {
     size_t length;
     const char *file;
     struct MgDiagSource *outer;
+    /* The line mg_diag_column() was last asked about, without its line break. */
+    const char *line_start;
+    const char *line_end;
 } MgDiagSource;
 
 void mg_diag_begin(MgDiagSource *frame, const char *text, const char *file);
@@ -255,6 +269,9 @@ const MgDiagSource *mg_diag_innermost(void);
 void mg_diag_error(const char *at, int length, int line, const char *format, ...);
 void mg_diag_label(const char *format, ...);
 void mg_diag_hint(const char *format, ...);
+/* What the marked code should be, for an editor to offer. It is left out when
+   the mark does not cover exactly the `wrong_length` bytes of the wrong name. */
+void mg_diag_replacement(const char *text, int length, int wrong_length);
 void mg_diag_related(const char *at, int length, int line, const char *format, ...);
 /* Stops the calls above from attaching to the last error, for a reporter
    that skipped an error. */
@@ -265,6 +282,9 @@ void mg_diag_related_from(int index);
 /* The 1-based byte column of `at` in the source being compiled, or 0. */
 int mg_diag_column(const char *at);
 int mg_diag_count(void);
+/* Drops the errors after the first `count`, for a caller that only tried
+   something. */
+void mg_diag_forget(int count);
 /* Hands over the errors reported since the outermost mg_diag_begin; the
    caller frees them with mg_diag_free. */
 MgDiagnostic *mg_diag_take(int *count);
@@ -277,6 +297,28 @@ void mg_diag_print(FILE *out, const MgDiagnostic *diagnostic, const char *headin
 /* `path` as errors show it: relative to the working directory when it is
    inside it, so traces stay short. */
 const char *mg_display_path(const char *path);
+
+/* Files. Paths are UTF-8 everywhere. On Windows a path that is not valid
+   UTF-8 is taken to be in the system code page. */
+FILE *mg_fopen(const char *path, const char *mode);
+bool mg_file_exists(const char *path, bool regular_only);
+int mg_remove(const char *path);
+int mg_rename(const char *from, const char *to);
+/* Calls `visit` with the name of each file and directory in a directory. Does
+   nothing when it cannot be read. A link to a directory counts as a file, so
+   that following directories always ends. */
+typedef void (*MgDirectoryVisitor)(const char *name, bool is_directory, void *userdata);
+void mg_list_directory(const char *path, MgDirectoryVisitor visit, void *userdata);
+/* The working directory, or false when it is unknown or does not fit. */
+bool mg_getcwd(char *out, size_t size);
+/* Turns `path` into the full path of the file, spelled as on disk, so that a
+   file has one name. Leaves it alone when that fails or does not fit. */
+void mg_full_path(char *path, size_t size);
+#ifdef _WIN32
+/* New heap strings, or NULL when out of memory. */
+wchar_t *mg_to_wide(const char *text);
+char *mg_from_wide(const wchar_t *text);
+#endif
 /* The name among `candidates` closest to `name`, for a hint, or
    NULL when none is close enough. */
 typedef struct {
@@ -385,6 +427,7 @@ static inline Value NUMBER_AUTO_VAL(double num) {
 MG_API bool values_equal(Value a, Value b);
 
 MG_API void print_value(Value value);
+ObjString *number_text(VM *vm, double number);
 int format_number(char *buffer, size_t capacity, double number);
 /* Number text always uses '.', whatever the host's C locale (object.c).
    mg_decimal_to_double converts a literal the lexer already checked;
@@ -420,12 +463,30 @@ struct Obj {
     ObjType type;
     bool is_marked;   /* GC mark bit */
     bool is_old;      /* true = old generation, false = young */
-    uint8_t size_class; /* 0 = malloc'd, otherwise slab class index */
-    uint8_t gc_age;   /* young: nursery collections survived; old: 1 while in
-                         the remembered set */
-    Obj *next;        /* Intrusive linked list for GC tracking */
-    size_t alloc_size; /* bytes requested for the object body */
+    uint8_t size_class; /* slab class index + 1; 0 = a large object, or a free slot */
+    uint8_t gc_age;   /* old: 1 while in the remembered set; young: 1 during a
+                         collection that keeps it for native code */
 };
+
+/* An item of an old array, or an entry of an old dict. */
+typedef struct {
+    Obj *object;
+    int slot;
+} RememberedSlot;
+
+/* A slab slot that holds no object. */
+typedef struct FreeSlot {
+    Obj obj;          /* size_class is 0 */
+    struct FreeSlot *next;
+} FreeSlot;
+
+/* What stands before an object too large for a slab. */
+typedef struct LargeObject {
+    struct LargeObject *next;
+    struct LargeObject *previous;
+    size_t size;
+    size_t padding;   /* keeps the object at a multiple of 16 bytes */
+} LargeObject;
 
 #define OBJ_TYPE(v)        (AS_OBJ(v)->type)
 #define IS_STRING(v)       (IS_OBJ(v) && OBJ_TYPE(v) == OBJ_STRING)
@@ -466,9 +527,12 @@ struct ObjString {
     uint32_t hash;    /* 0 until string_hash() computes it */
     bool is_rope;
     bool is_interned; /* in the VM's string table */
-    char *chars;
-    ObjString *left;
-    ObjString *right;
+    uint16_t global_slot; /* where the globals table last had this name */
+    union {
+        char *chars;     /* the text of a string that is not a rope */
+        ObjString *left; /* a rope's text is that of `left` and then `right` */
+    };
+    ObjString *right;    /* text that fits is kept from here on instead */
 };
 
 /* Array */
@@ -476,8 +540,15 @@ struct ObjArray {
     Obj obj;
     int count;
     int capacity;
-    Value *items;
+    Value *items; /* right after the ObjArray at first, when its size is known */
 };
+
+/* The most items an array is made with in one allocation. */
+#define MAX_INLINE_ITEMS 32
+
+static inline bool array_is_inline(const ObjArray *array) {
+    return array->items == (const Value *)(array + 1);
+}
 
 /* Dictionary Entry */
 typedef struct {
@@ -494,15 +565,18 @@ typedef struct {
 
 /* Dictionary
  *
- * Compact layout: a separate index array makes probing cache-friendly,
- * while a contiguous entries array preserves insertion order.
+ * `entries` holds the keys and values in the order they were added. Entries
+ * below entry_count are active, or deleted with the key DICT_DELETED_KEY.
  *
- * indices[] values:
- *   0         = empty slot
- *   >0        = active entry at entries[value - 1]
- *   TOMBSTONE_IDX = deleted slot (still probes)
- * entries[] below entry_count are active, or deleted with the key
- * DICT_DELETED_KEY.
+ * A dict with room for up to SMALL_DICT_ENTRIES has no index: a lookup goes
+ * through its entries. Its first entries are kept right after the ObjDict, in
+ * one allocation. Past that room, entries are in a block of their own.
+ *
+ * A larger dict has a table of `capacity` slots right after its entries, which
+ * is always at least a quarter empty (see dict_index):
+ *   0             = empty slot
+ *   >0            = the entry at entries[slot - 1]
+ *   TOMBSTONE_IDX = deleted slot (a lookup goes on past it)
  *
  * Keys: any value except null and NaN. Numbers are stored by value (a whole
  * number that fits an int as an int, -0 as 0), so two keys are the same key
@@ -510,24 +584,40 @@ typedef struct {
  * Strings match by contents, everything else by identity.
  */
 #define TOMBSTONE_IDX (-1)
+#define SMALL_DICT_ENTRIES 8
 
 struct ObjDict {
     Obj obj;
     int count;           /* number of active entries */
-    int capacity;        /* size of indices array (power of 2) */
+    int entry_count;     /* number of entries, with the deleted ones */
+    int entry_capacity;  /* how many entries there is room for */
+    int capacity;        /* size of the index table (a power of 2), 0 without one */
     uint32_t version;
+    uint32_t keys_added; /* so a for loop can tell that a key was added */
+    /* The entries of the last two text keys that were read or set. Two, as code
+       often uses two fields of a dict or a module in turn. They always lie
+       within the room for entries, which has at least two. */
+    uint16_t recent[2];
     /* An enum's dict: no write may change it, since the compiler turns
        Color.Red into its number. */
     bool read_only;
-    /* The last two text keys that were read or set, and their values. Two, as
-       code often uses two fields of a dict or a module in turn. */
-    ObjString *recent_keys[2];
-    Value recent_values[2];
-    int32_t *indices;    /* probe table: 0=empty, TOMBSTONE_IDX=deleted, >0=entry index+1 */
-    int entry_count;     /* total entries allocated (active + deleted) */
-    int entry_capacity;  /* allocated capacity of entries array */
-    DictEntry *entries;  /* compact entry array */
+    DictEntry *entries;
 };
+
+static inline bool dict_is_inline(const ObjDict *dict) {
+    return dict->entries == (const DictEntry *)(dict + 1);
+}
+
+static inline int32_t *dict_index(const ObjDict *dict) {
+    return (int32_t *)(dict->entries + dict->entry_capacity);
+}
+
+/* The bytes of a dict's own block of entries, 0 when they are inline. */
+static inline size_t dict_block_size(const ObjDict *dict) {
+    if (dict_is_inline(dict)) return 0;
+    return sizeof(DictEntry) * (size_t)dict->entry_capacity +
+           sizeof(int32_t) * (size_t)dict->capacity;
+}
 
 /* Hash Table (globals, string interning, field index) */
 typedef struct {
@@ -572,6 +662,12 @@ typedef uint32_t Instruction;
 #define GET_sBx(inst)    ((int)(((inst) >> 8) & 0xFFFFFF) - 0x7FFFFF)
 #define GET_AsBx_A(inst)  (((inst) >> 8) & 0xFF)
 #define GET_AsBx_sBx(inst) ((int)(((inst) >> 16) & 0xFFFF) - 0x8000)
+
+/* The types that LEN measures, as bits of its C operand. */
+#define MG_LEN_STRING 1
+#define MG_LEN_ARRAY  2
+#define MG_LEN_DICT   4
+#define MG_LEN_ANY    (MG_LEN_STRING | MG_LEN_ARRAY | MG_LEN_DICT)
 
 /* GETFIELD_PROP and ADDLOCAL/SUBLOCAL_FIELD_PROP are followed by a
    TESTERRJMP whose error path is exactly this many instructions, so on
@@ -652,17 +748,15 @@ typedef uint32_t Instruction;
                                                                                                       \
     /* Strings and lengths */                                                                         \
     X(TOSTRING)            /* A B: R[A] = tostring(R[B]) */                                           \
-    X(LEN)                 /* A B: R[A] = len(R[B]); null unless a string, array or dict */           \
+    X(LEN)                 /* A B C: R[A] = len(R[B]); an error unless its type is in MG_LEN C */     \
                                                                                                       \
     /* Jumps and range loops */                                                                       \
     X(JMP)                 /* sBx: pc += sBx; a backward jump checks for interrupts */                \
     X(LOOP)                /* sBx: pc -= sBx; checks for interrupts */                                \
-    X(FORPREP)             /* A: range start R[A], end R[A+1]: check both are numbers, R[A] -= 1 */   \
-    X(FORPREP_NUM)         /* A: FORPREP that makes both bounds doubles */                            \
-    X(FORLOOP)             /* A sBx: R[A] += 1; if R[A] <  R[A+1], pc += sBx back to the body */      \
-    X(FORLOOP_INC)         /* A sBx: R[A] += 1; if R[A] <= R[A+1], pc += sBx (inclusive range) */     \
-    X(FORLOOP_NUM)         /* A sBx: FORLOOP on the doubles FORPREP_NUM set up */                     \
-    X(FORLOOP_INC_NUM)     /* A sBx: FORLOOP_INC on the doubles FORPREP_NUM set up */                 \
+    X(FORPREP)             /* A: range start R[A], end R[A+1]: makes both doubles, R[A] -= 1 */        \
+    X(FORLOOP)             /* A sBx: R[A] += 1; if R[A] <  R[A+1], pc += sBx back to the body */       \
+    X(FORLOOP_INC)         /* A sBx: R[A] += 1; if R[A] <= R[A+1], pc += sBx (inclusive range) */      \
+    X(JMP_FORLOOP)         /* sBx: pc += sBx, to a FORLOOP or FORLOOP_INC, and runs that at once */    \
     X(FORPREP_STEP)        /* A sBx: range R[A]..R[A+1] by step R[A+2], inclusive if R[A+3]:          \
                               check them, set up R[A+3..A+4], pc += sBx past the loop if empty */      \
     X(FORLOOP_STEP)        /* A sBx: R[A] += R[A+2]; while within R[A+1], pc += sBx back to the body */ \
@@ -698,7 +792,7 @@ typedef uint32_t Instruction;
     X(RETURN)              /* A B: return R[A..A+B-1]; B = 0 returns null, using R[A] */              \
                                                                                                       \
     /* Arrays, indexing and dicts */                                                                  \
-    X(NEWARRAY)            /* A B: R[A] = [] with room for B items */                                 \
+    X(NEWARRAY)            /* A B C: R[A] = [R[B], ..., R[B+C-1]]; C = 0: [] with room for B items */ \
     X(ARRAY_PUSH)          /* A B: push R[B] onto the array R[A] */                                   \
     X(GETINDEX)            /* A B C: R[A] = R[B][R[C]] */                                             \
     X(GETINDEX_TRY)        /* A B C: R[A], R[A+1] = R[B][R[C]], null; or null, err if the item is     \
@@ -827,18 +921,23 @@ typedef struct {
     ObjClosure *closure;
     Instruction *ip;         /* instruction pointer */
     Value *slots;            /* pointer into register window */
-    int call_dest;           /* register in caller where result should be stored */
-    int expected_returns;    /* how many return values the caller expects */
+    int expected_returns;    /* how many return values the caller expects, or
+                                BOTTOM_FRAME; they go to `slots` and up */
     int caller_stack_top;    /* active stack high-water mark before this call */
 } CallFrame;
+
+/* expected_returns of the first frame of a run or a coroutine, whose return
+   ends it. */
+#define BOTTOM_FRAME (-1)
 
 typedef struct SavedVMContext {
     Value *stack;
     int stack_capacity;
     int stack_size;
     int stack_top;
-    CallFrame frames[MAX_CALL_FRAMES];
+    CallFrame *frames;
     int frame_count;
+    int frame_capacity;
     ObjUpvalue *open_upvalues;
     ObjCoroutine *current_coroutine;
     bool yield_requested;
@@ -1035,7 +1134,8 @@ typedef enum {
     MG_TYPE_ARRAY,
     MG_TYPE_DICT,
     MG_TYPE_FUNCTION,
-    MG_TYPE_SHAPE
+    MG_TYPE_SHAPE,
+    MG_TYPE_OPTIONAL
 } MgTypeKind;
 
 typedef enum {
@@ -1071,8 +1171,10 @@ struct MgTypeRef {
     MgTypeKind kind;
     int line;
     union {
-        struct { Token name; } name;
+        /* `module` is the import in geo.Point, or empty. */
+        struct { Token name; Token module; } name;
         struct { MgTypeRef *element; } array;
+        struct { MgTypeRef *element; } optional;
         struct { MgTypeRef *key; MgTypeRef *value; } dict;
         struct {
             MgTypeRef **params;
@@ -1311,19 +1413,13 @@ MG_API void table_free(Table *table);
 MG_API bool table_get(Table *table, ObjString *key, Value *value);
 MG_API bool table_set(Table *table, ObjString *key, Value value);
 MG_API bool table_delete(Table *table, ObjString *key);
+TableEntry *table_find_global(Table *globals, ObjString *name);
 MG_API ObjString *table_find_string(Table *table, const char *chars, int length,
                                     uint32_t hash);
 
 /* ========================================================================
  * Virtual Machine
  * ======================================================================== */
-/* Global inline cache for fast global lookups */
-#define GLOBAL_IC_SIZE 128  /* must be power of 2 */
-typedef struct {
-    ObjString *name;
-    Value value;
-} GlobalICEntry;
-
 #define FIELD_IC_SIZE 128   /* must be power of 2 */
 typedef struct {
     ObjStruct *klass;
@@ -1338,14 +1434,6 @@ typedef struct {
     Value method;
 } MethodICEntry;
 
-#define DICT_IC_SIZE 256    /* must be power of 2 */
-typedef struct {
-    ObjDict *dict;
-    ObjString *key;
-    uint32_t version;
-    DictEntry *entry;
-    int index;
-} DictICEntry;
 
 struct VMRoot {
     Value value;
@@ -1360,7 +1448,8 @@ struct NativeArgRoot {
 
 struct VM {
     /* Call stack */
-    CallFrame frames[MAX_CALL_FRAMES];
+    CallFrame *frames;           /* grows up to MAX_CALL_FRAMES */
+    int frame_capacity;
     int frame_count;
 
     /* Register file / value stack */
@@ -1371,10 +1460,8 @@ struct VM {
 
     /* Globals */
     Table globals;
-    GlobalICEntry global_ic[GLOBAL_IC_SIZE];  /* inline cache for global lookups */
     FieldICEntry field_ic[FIELD_IC_SIZE];     /* inline cache for struct fields */
     MethodICEntry method_ic[METHOD_IC_SIZE];  /* inline cache for struct methods */
-    DictICEntry dict_ic[DICT_IC_SIZE];        /* inline cache for dict string keys */
 
     /* String interning */
     Table strings;
@@ -1385,7 +1472,7 @@ struct VM {
     /* Values retained explicitly by host-language bindings. */
     VMRoot *host_roots;
 
-    /* Currently executing coroutine, if vm_execute was entered by coroutine.resume. */
+    /* The coroutine that is running, or NULL in code outside one. */
     ObjCoroutine *current_coroutine;
     bool yield_requested;
     Value yield_values[256];
@@ -1405,7 +1492,6 @@ struct VM {
     uint32_t hook_interval;
     uint32_t hook_remaining;      /* ticks left before the hook runs */
     bool hook_running;            /* the hook is not called while it runs */
-    uint32_t strings_interned_since_minor;
     uint64_t random_state[4];     /* xoshiro256** state of math.random */
 
     /* Upvalue cache: direct-mapped by stack slot offset for O(1) capture */
@@ -1442,36 +1528,43 @@ struct VM {
     char *provided_module_name;
     char *provided_module_source;
 
-    /* Free-lists for frequently allocated objects */
-    ObjClosure *closure_free_list;
-    ObjUpvalue *upvalue_free_list;
-    int closure_free_list_count;
-    int upvalue_free_list_count;
-
     /* Integer-to-string cache: maps small non-negative integers to interned ObjString* */
     ObjString **int_str_cache;
     uint32_t *int_str_cache_used;
     int int_str_cache_used_count;
-    int int_str_cache_used_capacity;
 
     /* Slab allocator: free lists and backing slabs for small objects */
-    Obj  *slab_free_lists[SLAB_CLASS_COUNT];
+    FreeSlot *slab_free_lists[SLAB_CLASS_COUNT];
     Slab *slab_blocks;
+    LargeObject *large_objects;
 
     /* GC state */
-    Obj *young_objects;       /* young generation object list */
-    Obj *old_objects;         /* old generation object list */
+    Obj **young;              /* the objects made since the last collection */
+    int young_count;
+    int young_capacity;
+    /* Which of them C code may still hold without having rooted them (see
+       protect_unrooted in gc.c): those a host made before the run, from
+       host_from to host_to, and those from native_from on, made since a
+       native function was called, if one is running. */
+    int host_from;
+    int host_to;
+    int native_from;
     size_t bytes_allocated;
     size_t peak_bytes_allocated;  /* highest bytes_allocated seen at a collection */
     size_t young_bytes;       /* bytes in young generation only */
     size_t next_gc;
     size_t nursery_limit;     /* young_bytes that start a minor collection */
+    size_t nursery_max;       /* GC_NURSERY_BYTES, or less with a memory limit */
     bool minor_gc_active;     /* minor tracing ignores old-to-old edges */
 
     /* Remembered set: old-gen objects that reference young-gen objects */
     Obj **remembered_set;
     int remembered_count;
     int remembered_capacity;
+    /* Slots of large old arrays and dicts that were given a young value. */
+    RememberedSlot *remembered_slots;
+    int remembered_slot_count;
+    int remembered_slot_capacity;
 
     /* GC gray stack for tri-color marking */
     Obj **gray_stack;
@@ -1506,7 +1599,7 @@ struct VM {
     size_t memory_limit;
     bool memory_limit_crossed;
     bool memory_limit_reported;
-    void *calling_native_userdata;  /* set before native dispatch, for FFI trampolines */
+    ObjNative *calling_native;  /* the native function that is running, or NULL */
 
     /* Stable argument snapshots for currently executing host callbacks. */
     NativeArgRoot *native_arg_roots;
@@ -1556,7 +1649,9 @@ MG_API InterpretResult vm_run_function(VM *vm, ObjFunction *function);
    VM stops a script when a native returns with an error set. */
 #define MG_MAX_HOST_CALL_DEPTH 32
 /* A coroutine can resume another one, which can resume another, this deep.
-   Each level runs the VM's loop again on the C stack. */
+   Most resumes stay in the running dispatch loop. One from C code, or through
+   a local variable that holds coroutine.resume, runs the loop again on the C
+   stack. */
 #define MG_MAX_COROUTINE_DEPTH 100
 MG_API InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
                                Value *results, int max_results, int *result_count);
@@ -1770,25 +1865,11 @@ MG_API ObjString *take_string(VM *vm, char *chars, int length);
 MG_API ObjString *concat_strings(VM *vm, ObjString *a, ObjString *b);
 MG_API const char *string_chars(VM *vm, ObjString *string);
 MG_API char string_char_at(ObjString *string, int index);
-/* Forgets the keys in a dict's small cache, after a change to its entries. */
-static inline void dict_forget_recent(ObjDict *dict) {
-    dict->recent_keys[0] = NULL;
-    dict->recent_keys[1] = NULL;
-    dict->recent_values[0] = NULL_VAL;
-    dict->recent_values[1] = NULL_VAL;
-}
-/* Puts a text key that the dict holds, and its value, in the cache. */
-static inline void dict_remember(ObjDict *dict, ObjString *key, Value value) {
-    if (dict->recent_keys[1] == key) {
-        dict->recent_values[1] = value;
-        return;
-    }
-    if (dict->recent_keys[0] != key) {
-        dict->recent_keys[1] = dict->recent_keys[0];
-        dict->recent_values[1] = dict->recent_values[0];
-        dict->recent_keys[0] = key;
-    }
-    dict->recent_values[0] = value;
+/* Notes which entry a text key was found in, in place of the older of two. */
+static inline void dict_remember(ObjDict *dict, int entry_index) {
+    if (entry_index > UINT16_MAX || dict->recent[0] == entry_index) return;
+    dict->recent[1] = dict->recent[0];
+    dict->recent[0] = (uint16_t)entry_index;
 }
 /* A string's hash. Joining strings leaves it to the first use, so that
    building a string piece by piece does not read all of it each time. */
@@ -1800,9 +1881,12 @@ MG_API uint32_t string_compute_hash(ObjString *string);
    over memory from malloc. */
 ObjString *new_text(VM *vm, const char *chars, int length);
 ObjString *take_text(VM *vm, char *chars, int length);
-/* Whether a string's text is in the same block of memory as the string. */
+/* Where a string's own text goes when it is in the same block of memory. */
+static inline char *string_inline_text(const ObjString *string) {
+    return (char *)(uintptr_t)string + offsetof(ObjString, right);
+}
 static inline bool string_is_inline(const ObjString *string) {
-    return string->chars == (const char *)(string + 1);
+    return string->chars == string_inline_text(string);
 }
 static inline uint32_t string_hash(ObjString *string) {
     return string->hash != 0 ? string->hash : string_compute_hash(string);
@@ -1824,6 +1908,8 @@ MG_API ObjNativeHandle *new_native_handle(VM *vm, ObjString *type_name,
                                           void *data,
                                           NativeHandleFinalizer finalizer);
 MG_API ObjArray *new_array(VM *vm);
+/* An array that takes `room` items before it has to grow. */
+ObjArray *new_array_with_room(VM *vm, int room);
 MG_API ObjDict *new_dict(VM *vm);
 MG_API ObjStruct *new_struct(VM *vm, ObjString *name);
 MG_API ObjInstance *new_instance(VM *vm, ObjStruct *klass);
@@ -1842,7 +1928,10 @@ MG_API bool dict_get(ObjDict *dict, ObjString *key, Value *value);
 /* dict_set and dict_delete leave a read-only dict (an enum's) unchanged and
    return false. */
 MG_API bool dict_set(VM *vm, ObjDict *dict, ObjString *key, Value value);
-DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int *indices_slot);
+DictEntry *dict_find_entry(ObjDict *dict, ObjString *key);
+/* A dict that takes `room` entries before it has to grow. */
+ObjDict *new_dict_with_room(VM *vm, int room);
+void dict_clear(ObjDict *dict);
 /* Keys of any value. A key may be anything but null and NaN; two keys are
    the same key exactly when == says they are equal (see ObjDict).
    dict_set_value stores nothing and returns false for a key that is not
@@ -1862,6 +1951,12 @@ MG_API void gc_collect(VM *vm);
 MG_API void gc_minor_collect(VM *vm);
 MG_API void gc_major_collect(VM *vm);
 MG_API void remembered_set_add(VM *vm, Obj *old_obj);
+void remembered_slot_add(VM *vm, Obj *old_obj, int slot);
+/* The bytes of slot `size_class` - 1, and of any object's own memory. */
+size_t slab_slot_size(int class_index);
+/* vm->nursery_limit for the heap as it is now. */
+size_t gc_nursery_limit(const VM *vm);
+size_t object_size(const Obj *object);
 /* Reports a MemoryError when the VM's memory plus `incoming` more bytes
    passes its limit, and returns true while that error stands. It never
    collects: callers run a full collection first where one is safe, unless
@@ -1870,12 +1965,32 @@ bool gc_memory_limit_reached(VM *vm, size_t incoming);
 
 /* Counts `bytes` of memory the VM owns outside allocate_object, such as a
    grown array or stack. No collection can run here, so crossing the memory
-   limit is only noted for the next safe point. */
+   limit is only noted for the next safe point. It counts as young memory, since
+   most of it belongs to new objects: a program that makes many small arrays
+   then gets quick collections instead of full ones. */
 static inline void vm_track_allocation(VM *vm, size_t bytes) {
     vm->bytes_allocated += bytes;
+    if ((ptrdiff_t)bytes > 0) vm->young_bytes += bytes;
     if (vm->memory_limit != 0 && vm->bytes_allocated > vm->memory_limit) {
         vm->memory_limit_crossed = true;
     }
+}
+
+/* Arrays and dicts with fewer slots than this are remembered as a whole. */
+#define REMEMBER_SLOTS_FROM 64
+
+/* The write barrier of an array's item or a dict's entry. A collection then
+   looks at that slot, and not at all the others of a large array or dict. Code
+   that moves slots calls gc_slots_moved() first. */
+static inline void gc_write_barrier_slot(VM *vm, Obj *old_obj, int slots, int slot,
+                                         Value young_val) {
+    if (!IS_OBJ(young_val) || !old_obj->is_old || AS_OBJ(young_val)->is_old) return;
+    if (slots < REMEMBER_SLOTS_FROM) remembered_set_add(vm, old_obj);
+    else remembered_slot_add(vm, old_obj, slot);
+}
+
+static inline void gc_slots_moved(VM *vm, Obj *object) {
+    if (vm->remembered_slot_count > 0) remembered_set_add(vm, object);
 }
 
 static inline void gc_write_barrier(VM *vm, Obj *old_obj, Value young_val) {
@@ -1909,6 +2024,32 @@ MG_API void optimize_ast(ASTNode *node);
  * Compiler (AST -> Bytecode)
  * ======================================================================== */
 MG_API ObjFunction *compile(VM *vm, ASTNode *ast);
+/* Compiles a file to find its mistakes. Unlike vm_compile_named it takes a file
+   with exports, which cannot run by itself, for the module it is. */
+ObjFunction *mg_check_file(VM *vm, const char *source, const char *name);
+/* compile_named for a file that others import: its function returns a dict of
+   the exports. */
+ObjFunction *mg_compile_module(VM *vm, ASTNode *ast, const char *name, int name_len);
+/* An interactive session: scripts that run one after another and share their
+   top-level variables (see compiler.c). */
+typedef struct MgSession MgSession;
+MgSession *mg_session_new(VM *vm);
+void mg_session_free(MgSession *session);
+/* Compiles and runs one entry. The results are the values of its last
+   statement when that is an expression, without the nulls at the end. An
+   error leaves the session usable; the entry's own variables exist once all
+   of its declarations have run. */
+InterpretResult mg_session_run(MgSession *session, const char *source, Value *results,
+                               int max_results, int *result_count);
+/* The parts of mg_session_run. The session keeps its own copy of the source,
+   and `ast` when the entry compiles. */
+int mg_session_keep_source(MgSession *session, const char *source);
+/* The source of an entry by its number, which starts at 1, or NULL. */
+const char *mg_session_source(MgSession *session, int number);
+ObjFunction *mg_session_compile(MgSession *session, ASTNode *ast, const char *name);
+ObjClosure *mg_session_closure(MgSession *session, ObjFunction *function);
+void mg_session_keep_names(MgSession *session);
+VM *mg_session_vm(MgSession *session);
 MG_API ObjFunction *compile_named(VM *vm, ASTNode *ast, const char *name,
                                   int name_len);
 
@@ -1918,6 +2059,18 @@ MG_API ObjFunction *compile_named(VM *vm, ASTNode *ast, const char *name,
 MG_API bool mg_ast_has_nocheck(ASTNode *ast);
 MG_API bool mg_ast_has_strict(ASTNode *ast);
 MG_API bool mg_typecheck_ast(ASTNode *ast, bool force_check);
+/* The same for the file `name`, which `vm` compiles: the exports of the
+   modules it imports are checked as well. */
+bool mg_typecheck_file(VM *vm, ASTNode *ast, const char *name);
+/* The source of the module that `path`, a string token, names in the file
+   `importer`, or NULL. The caller frees it. `name` gets the module's own name.
+   It reports nothing: the import statement reports a module that is not
+   there. */
+char *mg_read_module(VM *vm, const char *importer, const Token *path, char *name,
+                     size_t name_size);
+/* Frees what mg_read_module() kept for import statements that were not
+   compiled. */
+void mg_forget_read_modules(void);
 
 /* ========================================================================
  * Debug disassembly

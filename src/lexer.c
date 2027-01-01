@@ -8,12 +8,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <wchar.h>
+#include "magnesium.h"
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <direct.h>
 #else
+#include <dirent.h>
 #include <unistd.h>
 #endif
-#include "magnesium.h"
 
 /* Some Windows editors start a UTF-8 file with a byte order mark, which is
    not part of the program. */
@@ -331,7 +336,8 @@ static Token scan_number(Scanner *scanner) {
 
 static Token scan_string(Scanner *scanner) {
     while (peek(scanner) != '"' && !is_at_end(scanner)) {
-        if (peek(scanner) == '\\') advance(scanner); /* skip escape */
+        /* Skip an escape, but not the end of the source after a '\\'. */
+        if (peek(scanner) == '\\' && peek_next(scanner) != '\0') advance(scanner);
         if (peek(scanner) == '\n') scanner->line++;
         advance(scanner);
     }
@@ -490,6 +496,8 @@ void mg_diag_begin(MgDiagSource *frame, const char *text, const char *file) {
     frame->length = text ? strlen(text) : 0;
     frame->file = file ? file : "<script>";
     frame->outer = diag_frame;
+    frame->line_start = NULL;
+    frame->line_end = NULL;
     if (!diag_frame) {
         /* A new compile: drop anything an earlier one left behind. */
         mg_diag_free(diag_items, diag_count);
@@ -514,6 +522,28 @@ int mg_diag_count(void) {
     return diag_count;
 }
 
+static void diag_free_items(MgDiagnostic *diagnostics, int count) {
+    for (int i = 0; i < count; i++) {
+        MgDiagnostic *d = &diagnostics[i];
+        free(d->file);
+        free(d->message);
+        free(d->label);
+        free(d->hint);
+        free(d->replacement);
+        free(d->source_line);
+        free(d->related_file);
+        free(d->related_label);
+        free(d->related_source_line);
+    }
+}
+
+void mg_diag_forget(int count) {
+    if (count >= diag_count) return;
+    diag_free_items(diag_items + count, diag_count - count);
+    diag_count = count;
+    diag_last = -1;
+}
+
 MgDiagnostic *mg_diag_take(int *count) {
     MgDiagnostic *items = diag_items;
     *count = diag_count;
@@ -526,17 +556,7 @@ MgDiagnostic *mg_diag_take(int *count) {
 
 void mg_diag_free(MgDiagnostic *diagnostics, int count) {
     if (!diagnostics) return;
-    for (int i = 0; i < count; i++) {
-        MgDiagnostic *d = &diagnostics[i];
-        free(d->file);
-        free(d->message);
-        free(d->label);
-        free(d->hint);
-        free(d->source_line);
-        free(d->related_file);
-        free(d->related_label);
-        free(d->related_source_line);
-    }
+    diag_free_items(diagnostics, count);
     free(diagnostics);
 }
 
@@ -573,9 +593,16 @@ static MgDiagSource *diag_frame_of(const char *at) {
 int mg_diag_column(const char *at) {
     MgDiagSource *frame = diag_frame_of(at);
     if (!frame) return 0;
-    const char *line_start = at;
-    while (line_start > frame->text && line_start[-1] != '\n') line_start--;
-    return (int)(at - line_start) + 1;
+    /* Asked about every instruction, so a long line is not read each time. */
+    if (!frame->line_start || at < frame->line_start || at > frame->line_end) {
+        const char *start = at;
+        const char *end = at;
+        while (start > frame->text && start[-1] != '\n') start--;
+        while (end < frame->text + frame->length && *end != '\n') end++;
+        frame->line_start = start;
+        frame->line_end = end;
+    }
+    return (int)(at - frame->line_start) + 1;
 }
 
 /* A copy of the line that starts at `line_start`, without its line break. */
@@ -673,6 +700,15 @@ void mg_diag_hint(const char *format, ...) {
     va_end(args);
 }
 
+void mg_diag_replacement(const char *text, int length, int wrong_length) {
+    if (diag_last < 0 || diag_items[diag_last].length != wrong_length) return;
+    MgDiagnostic *d = &diag_items[diag_last];
+    free(d->replacement);
+    d->replacement = (char *)mg_xmalloc((size_t)length + 1);
+    memcpy(d->replacement, text, (size_t)length);
+    d->replacement[length] = '\0';
+}
+
 void mg_diag_related(const char *at, int length, int line, const char *format, ...) {
     if (diag_last < 0) return;
     MgDiagnostic *d = &diag_items[diag_last];
@@ -689,16 +725,193 @@ void mg_diag_related(const char *at, int length, int line, const char *format, .
                 &d->related_file, &d->related_source_line);
 }
 
+/* --- Files --- */
+
+#ifdef _WIN32
+wchar_t *mg_to_wide(const char *text) {
+    UINT page = CP_UTF8;
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
+    if (length <= 0) {
+        page = CP_ACP;
+        length = MultiByteToWideChar(CP_ACP, 0, text, -1, NULL, 0);
+    }
+    if (length <= 0) return NULL;
+    wchar_t *wide = (wchar_t *)malloc(sizeof(wchar_t) * (size_t)length);
+    if (wide) MultiByteToWideChar(page, 0, text, -1, wide, length);
+    return wide;
+}
+
+char *mg_from_wide(const wchar_t *text) {
+    int length = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+    if (length <= 0) return NULL;
+    char *out = (char *)malloc((size_t)length);
+    if (out) WideCharToMultiByte(CP_UTF8, 0, text, -1, out, length, NULL, NULL);
+    return out;
+}
+
+FILE *mg_fopen(const char *path, const char *mode) {
+    wchar_t *wide = mg_to_wide(path);
+    wchar_t *wide_mode = mg_to_wide(mode);
+    FILE *file = wide && wide_mode ? _wfopen(wide, wide_mode) : NULL;
+    free(wide);
+    free(wide_mode);
+    return file;
+}
+
+void mg_list_directory(const char *path, MgDirectoryVisitor visit, void *userdata) {
+    size_t length = strlen(path);
+    char *pattern = (char *)mg_xmalloc(length + 3);
+    memcpy(pattern, path, length);
+    memcpy(pattern + length, "/*", 3);
+    wchar_t *wide = mg_to_wide(pattern);
+    free(pattern);
+    if (!wide) return;
+    WIN32_FIND_DATAW entry;
+    HANDLE search = FindFirstFileW(wide, &entry);
+    free(wide);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do {
+        char *name = mg_from_wide(entry.cFileName);
+        if (name && strcmp(name, ".") != 0 && strcmp(name, "..") != 0) {
+            visit(name, (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                        (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0, userdata);
+        }
+        free(name);
+    } while (FindNextFileW(search, &entry));
+    FindClose(search);
+}
+
+bool mg_file_exists(const char *path, bool regular_only) {
+    wchar_t *wide = mg_to_wide(path);
+    struct _stat64 info;
+    bool found = wide && _wstat64(wide, &info) == 0 &&
+                 (!regular_only || (info.st_mode & S_IFMT) == S_IFREG);
+    free(wide);
+    return found;
+}
+
+int mg_remove(const char *path) {
+    wchar_t *wide = mg_to_wide(path);
+    int result = wide ? _wremove(wide) : -1;
+    free(wide);
+    return result;
+}
+
+int mg_rename(const char *from, const char *to) {
+    wchar_t *wide_from = mg_to_wide(from);
+    wchar_t *wide_to = mg_to_wide(to);
+    int result = wide_from && wide_to ? _wrename(wide_from, wide_to) : -1;
+    free(wide_from);
+    free(wide_to);
+    return result;
+}
+
+/* Copies `text`, a heap string or NULL, to `out` and frees it. */
+static bool take_path(char *text, char *out, size_t size) {
+    bool fits = text && strlen(text) < size;
+    if (fits) strcpy(out, text);
+    free(text);
+    return fits;
+}
+
+bool mg_getcwd(char *out, size_t size) {
+    wchar_t *wide = _wgetcwd(NULL, 0);
+    char *text = wide ? mg_from_wide(wide) : NULL;
+    free(wide);
+    return take_path(text, out, size);
+}
+
+void mg_full_path(char *path, size_t size) {
+    wchar_t *wide = mg_to_wide(path);
+    wchar_t *full = wide ? _wfullpath(NULL, wide, 0) : NULL;
+    free(wide);
+    if (!full) return;
+    /* Windows ignores case in names, so look up how each one is written.
+       The drive, or the server and its share, come first. */
+    wchar_t *at = full;
+    if (full[0] == L'\\' && full[1] == L'\\') {
+        at = wcschr(full + 2, L'\\');
+        if (at) at = wcschr(at + 1, L'\\');
+    } else if (full[0] && full[1] == L':') {
+        full[0] = towupper(full[0]);
+        at = full + 2;
+    }
+    while (at && *at) {
+        while (*at == L'\\') at++;
+        wchar_t *end = at;
+        while (*end && *end != L'\\') end++;
+        if (end == at) break;
+        wchar_t after = *end;
+        *end = L'\0';
+        WIN32_FIND_DATAW found;
+        HANDLE search = FindFirstFileW(full, &found);
+        if (search != INVALID_HANDLE_VALUE) {
+            FindClose(search);
+            /* Only the case may differ: the name can also be a short 8.3 one,
+               or one like <stdin>, which Windows reads as a pattern. */
+            if (CompareStringOrdinal(found.cFileName, -1, at, (int)(end - at), TRUE) ==
+                CSTR_EQUAL) {
+                memcpy(at, found.cFileName, sizeof(wchar_t) * (size_t)(end - at));
+            }
+        }
+        *end = after;
+        at = end;
+    }
+    char *text = mg_from_wide(full);
+    free(full);
+    take_path(text, path, size);
+}
+#else
+FILE *mg_fopen(const char *path, const char *mode) {
+    return fopen(path, mode);
+}
+
+void mg_list_directory(const char *path, MgDirectoryVisitor visit, void *userdata) {
+    DIR *directory = opendir(path);
+    if (!directory) return;
+    for (struct dirent *entry = readdir(directory); entry; entry = readdir(directory)) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        size_t size = strlen(path) + strlen(entry->d_name) + 2;
+        char *full = (char *)mg_xmalloc(size);
+        snprintf(full, size, "%s/%s", path, entry->d_name);
+        struct stat info;
+        bool is_directory = lstat(full, &info) == 0 && S_ISDIR(info.st_mode);
+        free(full);
+        visit(entry->d_name, is_directory, userdata);
+    }
+    closedir(directory);
+}
+
+bool mg_file_exists(const char *path, bool regular_only) {
+    struct stat info;
+    return stat(path, &info) == 0 && (!regular_only || (info.st_mode & S_IFMT) == S_IFREG);
+}
+
+int mg_remove(const char *path) {
+    return remove(path);
+}
+
+int mg_rename(const char *from, const char *to) {
+    return rename(from, to);
+}
+
+bool mg_getcwd(char *out, size_t size) {
+    return getcwd(out, size) != NULL;
+}
+
+void mg_full_path(char *path, size_t size) {
+    char *full = realpath(path, NULL);
+    if (full && strlen(full) < size) strcpy(path, full);
+    free(full);
+}
+#endif
+
 /* --- Printing --- */
 
 const char *mg_display_path(const char *path) {
     if (!path) return "<script>";
-    char cwd[1024];
-#ifdef _WIN32
-    if (!_getcwd(cwd, (int)sizeof(cwd))) return path;
-#else
-    if (!getcwd(cwd, sizeof(cwd))) return path;
-#endif
+    char cwd[4096];
+    if (!mg_getcwd(cwd, sizeof(cwd))) return path;
     size_t length = strlen(cwd);
     while (length > 0 && (cwd[length - 1] == '/' || cwd[length - 1] == '\\')) length--;
     if (length == 0 || strlen(path) <= length + 1) return path;

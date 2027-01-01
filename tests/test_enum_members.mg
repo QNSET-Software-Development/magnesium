@@ -66,7 +66,3 @@ let value, err = try
     Color.Blue
 end
 print(value, err)
-
-// A repeated member keeps its last number, in the dict and in the code
-enum Repeat { A, B, A }
-print(Repeat, Repeat.A)

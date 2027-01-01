@@ -157,7 +157,59 @@ Use `--check` when you want to compile a file and catch syntax or compile errors
 magnesium --check hello.mg
 ```
 
-On success, Magnesium prints `Syntax OK`. For a `.mgc` file, `--check` loads and verifies the bytecode and prints `Bytecode OK`.
+On success, Magnesium prints `Syntax OK`. Before that it lists [warnings](../reference/types.md#warnings), such as a variable that is never used. They do not change the exit code. For a `.mgc` file, `--check` loads and verifies the bytecode and prints `Bytecode OK`.
+
+A file with `export` in it cannot run by itself, but `--check` accepts it.
+
+## Interactive Mode
+
+Start `magnesium` without a script to try things out line by line:
+
+```text
+> let price = 20
+> price * 3
+60
+> fn half(n)
+...     return n / 2
+... end
+> half(price)
+10
+```
+
+The value of an expression is shown, with strings in quotes. An entry goes on until the blocks, brackets and strings in it are closed, and two blank lines end it early. Everything an entry declares can be used in the ones after it, and declaring a name again replaces it. An error ends only its own entry.
+
+Ctrl+C stops an entry that is running. Type `exit` to leave. `magnesium repl` does the same, also when the input comes from a file. Tasks from `task.run` and deferred calls run at the end of their entry, and `!strict` has no effect.
+
+## Format Scripts
+
+`fmt` indents scripts by four spaces for each block and removes spaces at the end of lines. It takes files and folders, and looks through a folder for every `.mg` file:
+
+```bash
+magnesium fmt .
+```
+
+It names each file it changes. A file with a syntax error stays as it is. With `--check` it changes nothing, names the files that are not formatted, and ends with exit code 1 when there are any, which suits a CI job. With `-` it formats standard input to standard output.
+
+## Run Tests
+
+`test` runs every file whose name starts with `test_` in the folder `tests`, or in the current folder when there is no `tests`. Files and folders can be given too:
+
+```bash
+magnesium test
+magnesium test tests/test_player.mg
+```
+
+A test passes when it ends without an error, so `assert` is enough for most of them:
+
+```magnesium
+// tests/test_player.mg
+let health = 100 - 30
+assert(health == 70, "damage is not subtracted")
+```
+
+To check what a script prints, put that text into a file with the same name and the ending `.expected`, beside the test or in a folder `expected` there. Then the test passes when its output, with its errors at the end, is the same text.
+
+Each test runs in a process of its own and is stopped after 60 seconds; `--timeout <ms>` changes that. `test` prints the tests that fail and why, and all of them with `-v`. The exit code is 1 when one fails.
 
 ## Build Bytecode
 
@@ -190,17 +242,24 @@ For real performance work, use the benchmark runner, `scripts/run_bench.sh` (or 
 ```text
 magnesium [options] <script.mg> | <script.mgc> | -
 magnesium build <script.mg>
+magnesium fmt [--check] <path>...
+magnesium test [-v] [--timeout <ms>] [path]...
+magnesium repl
 ```
 
 | Option | Meaning |
 | --- | --- |
+| `-h`, `--help` | Show every command and option |
 | `-v`, `--version` | Print the version |
-| `-c`, `--check` | Compile (or verify a `.mgc`) without running |
+| `-c`, `--check` | Compile (or verify a `.mgc`) without running, and show errors and warnings |
 | `-t`, `--time` | Print the execution time after the script |
 | `--timeout <ms>` | Stop the script with a `DeadlineError` after `<ms>` milliseconds |
 | `--memory-limit <MB>` | Stop the script with a `MemoryError` when it needs more than `<MB>` megabytes |
 | `--lsp` | Start the language server on stdin/stdout |
 | `build <script>` | Compile to `<script>.mgc` |
+| `fmt <path>...` | Indent scripts, or name those that need it with `--check` |
+| `test [path]...` | Run tests |
+| `repl` | Start the interactive mode |
 | `-` | Read the script from standard input |
 
 The exit code tells scripts and CI what happened:
@@ -208,9 +267,11 @@ The exit code tells scripts and CI what happened:
 | Exit code | Meaning |
 | --- | --- |
 | `0` | The script finished |
-| `1` | Bad command-line arguments, or a file could not be built or loaded |
+| `1` | Bad command-line arguments, a file could not be built or loaded, a test failed, or `fmt --check` found a file that is not formatted |
 | `65` | Compile error (including `!strict` type errors) |
 | `70` | Runtime error |
 | `74` | The script file or standard input could not be read |
+
+A script that is itself called `fmt`, `test`, `repl` or `help` runs with its path, as in `magnesium ./test`.
 
 Next: [Quick Start](quick-start.md).

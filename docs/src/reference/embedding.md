@@ -204,7 +204,7 @@ if (vm_call(vm, on_baked, 1, args, results, 2, &count) != INTERPRET_OK) {
 
 ### Versions
 
-`mg_version()` returns the runtime's version as a string such as `"1.3.1"`, and `mg_version_number()` the same as `major * 10000 + minor * 100 + patch`. They describe the library the program runs with, which can differ from the `MG_VERSION_*` and `MG_VERSION_NUMBER` of the header it was compiled against. `mg_bytecode_format()` is the bytecode format the runtime reads and writes. A `.mgc` file loads only in a runtime with the same format, and there is no compatibility promise between formats, so a host that bundles a runtime should compile plugin source with it, or build `.mgc` files with exactly that runtime.
+`mg_version()` returns the runtime's version as a string such as `"1.3.2"`, and `mg_version_number()` the same as `major * 10000 + minor * 100 + patch`. They describe the library the program runs with, which can differ from the `MG_VERSION_*` and `MG_VERSION_NUMBER` of the header it was compiled against. `mg_bytecode_format()` is the bytecode format the runtime reads and writes. A `.mgc` file loads only in a runtime with the same format, and there is no compatibility promise between formats, so a host that bundles a runtime should compile plugin source with it, or build `.mgc` files with exactly that runtime.
 
 ### Module Resolver
 
@@ -228,7 +228,7 @@ The resolver receives the importing file's name and the import path as written. 
 
 ### Hooks and Ticks
 
-A VM counts ticks: one for each function call and each loop iteration. The count depends only on the script, its input and the runtime version, never on the machine or its load, so it measures work the same way everywhere. `vm_ticks(vm)` returns the count so far.
+A VM counts ticks: one for each function call and each loop iteration. Queued tasks and functions called through `vm_call` count as calls too. The count depends only on the script, its input and the runtime version, never on the machine or its load, so it measures work the same way everywhere. `vm_ticks(vm)` returns the count so far.
 
 `vm_set_hook(vm, hook, interval, userdata)` makes the VM call `hook` every `interval` ticks with an `MgHookInfo`: the tick count, the running function (named as in error traces), its file and line, and the call depth. Uses include:
 
@@ -341,6 +341,8 @@ A [module resolver](#module-resolver), when the host sets one, is asked first. O
 
 In each place the path is tried as written, then with `.mg` added. An absolute path is used as is. `vm.spawn(path)` finds its script the same way, starting from the calling script's directory. In a sandbox only step 2 applies.
 
+Paths are UTF-8, in both directions and on every platform. On Windows, a path given to the library that is not valid UTF-8 is read in the system code page. A module is known by the full path of its file, spelled as on disk, so importing it under a different case on Windows does not load it twice.
+
 ## Fatal Errors
 
 Some failures end the process instead of a script: the system running out of memory, or a broken internal invariant. A VM's own memory limit is not one of them; it only stops the script.
@@ -368,7 +370,7 @@ The crates are not published to crates.io. A project depends on them through the
 
 ```toml
 [dependencies]
-magnesium = { git = "https://github.com/QNSET-Software-Development/magnesium", tag = "v1.3.1" }
+magnesium = { git = "https://github.com/QNSET-Software-Development/magnesium", tag = "v1.3.2" }
 ```
 
 By default (`vendored`), `magnesium-sys` compiles the C sources from the repository's `src/` directory with the `cc` crate. The `system` feature links a library installed with `make install` through pkg-config instead, and setting `MAGNESIUM_REPO_ROOT` builds from another checkout.

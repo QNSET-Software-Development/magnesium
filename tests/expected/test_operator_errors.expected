@@ -16,11 +16,11 @@ Arithmetic needs numbers, but got a string ("n") and null.
 Arithmetic needs numbers, but got a string ("n") and null.
 Arithmetic needs numbers, but got an array (1 item) and null.
 -- comparison
-This comparison needs numbers, but got a string ("n").
-This comparison needs numbers, but got a string ("n").
-This comparison needs numbers, but got a string ("n").
-This comparison needs numbers, but got a string ("n").
-This comparison needs numbers, but got a string ("n").
+This comparison needs two numbers or two strings, but got a string ("n").
+This comparison needs two numbers or two strings, but got a string ("n").
+This comparison needs two numbers or two strings, but got a string ("n").
+This comparison needs two numbers or two strings, but got a string ("n").
+This comparison needs two numbers or two strings, but got a string ("n").
 -- unary minus names its operator
 '-' needs a number, but got a string ("n").
 -- an int modulo a literal 0 is nan

@@ -1,0 +1,10 @@
+true	false	false	true	true	false
+true	true	false	true	false	true
+true	true	true
+apple	fig	same
+true	true	false	true
+5	aaaaaa
+This comparison needs two numbers or two strings, but got a string ("1").
+This comparison needs two numbers or two strings, but got a string ("2").
+This comparison needs two numbers or two strings, but got a string ("a") and null.
+This comparison needs two numbers or two strings, but got an array (1 item).

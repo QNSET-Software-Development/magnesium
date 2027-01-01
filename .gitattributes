@@ -1,5 +1,9 @@
 bindings/** linguist-vendored=true
 
+# GitHub takes .mg files for Modula-3 and does not know Magnesium. As plain text
+# they are left out of the repository's language statistics.
+*.mg linguist-language=Text
+
 # Keep scripts and build entry points executable on POSIX checkouts, even when
 # contributors use Git's Windows line-ending conversion.
 *.sh text eol=lf

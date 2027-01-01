@@ -52,11 +52,11 @@ if ($makeCmd) {
     & $makeCmd CC=$cc mt
 } else {
     if ($env:OS -eq "Windows_NT") {
-        & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_CRT_SECURE_NO_WARNINGS src/main.c src/lexer.c src/parser.c src/compiler.c src/typecheck.c src/object.c src/gc.c src/vm.c src/serialize.c src/lsp.c -o magnesium.exe
+        & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_CRT_SECURE_NO_WARNINGS src/main.c src/commands.c src/lexer.c src/parser.c src/compiler.c src/typecheck.c src/object.c src/gc.c src/vm.c src/serialize.c src/lsp.c -o magnesium.exe
         & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_CRT_SECURE_NO_WARNINGS -fPIC src/lexer.c src/parser.c src/compiler.c src/typecheck.c src/object.c src/gc.c src/vm.c src/serialize.c src/lsp.c src/mg_ffi_glue.c -o libmagnesium.dll -shared -lm
         & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_CRT_SECURE_NO_WARNINGS src/mt.c -o mt.exe
     } else {
-        & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_GNU_SOURCE src/main.c src/lexer.c src/parser.c src/compiler.c src/typecheck.c src/object.c src/gc.c src/vm.c src/serialize.c src/lsp.c -o magnesium -lm -ldl -pthread
+        & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_GNU_SOURCE src/main.c src/commands.c src/lexer.c src/parser.c src/compiler.c src/typecheck.c src/object.c src/gc.c src/vm.c src/serialize.c src/lsp.c -o magnesium -lm -ldl -pthread
         & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_GNU_SOURCE -fPIC src/lexer.c src/parser.c src/compiler.c src/typecheck.c src/object.c src/gc.c src/vm.c src/serialize.c src/lsp.c src/mg_ffi_glue.c -o libmagnesium.so -shared -lm -ldl -pthread
         & $cc -Wall -Wextra -std=c11 -O3 -ffp-contract=off -Isrc -D_GNU_SOURCE src/mt.c -o mt
     }
@@ -125,6 +125,9 @@ if (Get-Command code -ErrorAction SilentlyContinue) {
     Write-Host ""
     Write-Host "Installing VS Code extension..." -ForegroundColor Cyan
     Push-Location "$TmpDir\magnesium\lsp\magnesium-vscode"
+    # Windows PowerShell 5.1 would stop at the first line that one of these programs
+    # writes to its hidden error output, such as a notice from npm.
+    $ErrorActionPreference = "Continue"
     npm install 2>$null
     npx tsc 2>$null
     if (Get-Command vsce -ErrorAction SilentlyContinue) {
@@ -134,12 +137,15 @@ if (Get-Command code -ErrorAction SilentlyContinue) {
     }
     $vsix = Get-ChildItem "*.vsix" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($vsix) {
+        # Before version 3.9.0 the extension had another ID, and both cannot run at once.
+        code --uninstall-extension temporary.magnesium-vscode 2>$null | Out-Null
         code --install-extension $vsix.FullName
         Write-Host "VS Code extension installed!" -ForegroundColor Green
     } else {
         Write-Host "Could not package VS Code extension automatically." -ForegroundColor Yellow
         Write-Host "To install manually: open VS Code > Extensions > ... > Install from VSIX" -ForegroundColor Yellow
     }
+    $ErrorActionPreference = "Stop"
     Pop-Location
 } else {
     Write-Host ""

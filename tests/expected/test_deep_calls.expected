@@ -1,0 +1,44 @@
+40504500
+0
+32004000	45150	1275	0
+[1, 2, 3]
+0
+null	Stack overflow: more than 10000 calls are running at once.
+49975003
+error[RuntimeError]: Stack overflow: more than 10000 calls are running at once.
+  --> tests/test_deep_calls.mg:32:26
+   |
+32 | fn endless(n) return 1 + endless(n + 1) end
+   |                          ^^^^^^^
+   = hint: A function that calls itself needs a case that stops calling.
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  ... 9970 more calls
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at endless (tests/test_deep_calls.mg:32:26)
+  at <script> (tests/test_deep_calls.mg:36:7)

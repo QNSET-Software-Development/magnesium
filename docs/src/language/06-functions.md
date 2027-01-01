@@ -141,7 +141,7 @@ countdown(5)  // 5 4 3 2 1 Blast off!
 
 ![Flow is concerned](../assets/images/FlowAngry.png)
 
-Always include a base case (`n <= 0` above). Without it, the function calls itself until the program stops with a stack overflow error, after 255 nested calls.
+Always include a base case (`n <= 0` above). Without it, the function calls itself until the program stops with a stack overflow error, after 10,000 nested calls.
 
 ## Functions as Values
 

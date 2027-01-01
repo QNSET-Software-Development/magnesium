@@ -11,7 +11,7 @@ void mg_runtime_error_simple(VM *vm, const char *message) {
 }
 
 void *mg_get_native_userdata(VM *vm) {
-    return vm ? vm->calling_native_userdata : NULL;
+    return vm && vm->calling_native ? vm->calling_native->userdata : NULL;
 }
 
 int vm_frame_count(VM *vm) {

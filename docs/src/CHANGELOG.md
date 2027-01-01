@@ -1,5 +1,165 @@
 # Changelog
 
+## v1.3.2 - 2027-01-01
+
+1.3.2 makes programs faster, most of all those that make many small dicts, arrays or strings, and lowers their memory use. Strings can be compared and sorted, and calls can nest 10,000 deep. Several mistakes that used to pass silently are now errors, and `!strict` files no longer reject much code that is correct. `magnesium` can format scripts, run tests and run what is typed line by line. The language server follows the scopes of the language and the files that a script imports, finds every use of a name, warns about likely mistakes and offers fixes. The bytecode format is now 1.19, so `.mgc` files built by 1.3.1 must be rebuilt.
+
+### Compatibility
+
+- `.mgc` files built by 1.3.1 are rejected, with a message that names both formats, and must be rebuilt: the bytecode format is now 1.19 (magic `0x4D470113`).
+- Native code must be recompiled. The header of every object shrank from 24 to 8 bytes (`Obj.next` and `Obj.alloc_size` are gone), `ObjString`, `ObjDict` and `CallFrame` have a new layout, and several fields of `VM` and `SavedVMContext` changed. The text of a string, the items of an array and the entries of a dict can now lie inside the object itself, so native code must never free or resize them.
+- Giving a struct more values than it has fields, as in `Point(1, 2, 3)` for a struct with two, is a runtime error. The extra values used to be dropped.
+- `len`, `push`, `array.push` and `task.run` stop with an error when they get the wrong kind of value, as in `push(5, 1)`. They used to ignore it, and `len(5)` gave `null`. `array.len`, `string.len` and `dict.len` did one or the other, depending on how many results the call was assigned to.
+- The same name twice in a parameter list, an enum, a struct or a struct literal is a compile error. The last one used to win.
+- An index that is not a whole number is out of range: `a[1.5]` is `null`, `a[1.5]?` and `array.get(a, 1.5)` fail with an `IndexError`, and `a[1.5] = x` is a runtime error. Such an index used to round towards 0. In the same way, positions and counts given to the library, as in `string.sub(s, 1, 2.5)`, and the bounds of `math.random` have to be whole numbers.
+- A range that starts or ends past 9007199254740991 (2^53 - 1) is a runtime error, since adding 1 there does not always give the next number. `0..math.huge` still counts until the loop is left. A `step` too small to change numbers as large as the range's is an error too.
+- Adding a key to a dict inside a `for` loop over that dict is a runtime error. Changing values and deleting keys is fine. To add keys, loop over `dict.keys(d)`.
+- In a `!strict` file, using a name that an imported file does not export or that a library module does not have is a compile error, and so is passing wrong arguments to an imported function. Imports used to count as `any` there. A file that assigns such a name itself, as in `geo.extra = 1`, can use it. When only another file does that, use `geo[name]` with the name in a variable.
+- `-0` prints as `0`. The value itself still has its sign: `1 / -0.0` is `-inf`.
+- The message for comparing wrong types is now "This comparison needs two numbers or two strings, but got ...".
+- `magnesium fmt`, `test`, `repl` and `help` are commands. A script with such a name runs with its path, as in `magnesium ./test`. Without arguments, `magnesium` starts the interactive mode on a terminal instead of printing its usage.
+- On Windows, paths are UTF-8 in both directions, so `fs.cwd()` and `os.getenv()` return UTF-8. A path that is not valid UTF-8 is still read in the system code page.
+- A runtime error in more than 31 nested calls shows the last 20 and the first 10 of them.
+
+### Language
+
+- `<`, `<=`, `>` and `>=` compare two strings, byte by byte. Comparing a string with a number is still an error.
+- `array.sort(arr, before?)` sorts an array in place. It sorts numbers or strings, or anything else with a function that says which of two items goes first. Equal items keep their order.
+- Calls can nest 10,000 deep on every platform, instead of 255.
+- `T?` is a type for `T` or `null`, as in `next: Node?`. In a data shape, a field of such a type can be missing.
+- `geo.Point` is a type that the imported file `geo` exports. `Point` alone means the same when the file itself has no such type.
+- The name of an enum is a type, and so are `array`, `dict`, `function` and `error`.
+
+### Command line
+
+- `magnesium` without a script, or `magnesium repl`, runs what is typed line by line and shows the value of each expression. Entries can use everything that earlier ones declared: variables, functions, structs, enums and imports. Ctrl+C stops an entry that is running.
+- `magnesium fmt` indents scripts, or every script in a folder. `--check` only names the files that are not formatted, for CI.
+- `magnesium test` runs the `test_*.mg` files of a folder. A test passes when it ends without an error, or when it prints the text of its `.expected` file.
+- `magnesium --help` lists every command and option.
+
+### Fixes
+
+- `magnesium --check` and the language server reported an error at every `export` of a file, since it cannot run by itself, and nothing else about the file. They now check it as the module it is.
+- In a `!strict` file, text with a value in it, as in `_"n: {n}"`, was rejected with "Undefined variable '__builtin_tostring'".
+- In a `!strict` file, `[]`, `&< >` and dict literals for a data shape were often rejected although they fit, as in `return []` from a function that returns `[number]`. The items of a literal are now checked one by one wherever its type is known, and the error points at the item that is wrong.
+- In a `!strict` file, a struct, a `type` or an `extern` declared inside a function or another block was not known there, so creating the struct gave "Undefined variable". Neither was a method that such a block adds to a struct.
+- In a `!strict` file, a struct or a `type` that names itself, or one declared further down, did not know the fields of that type, so using them gave an error such as "File has no field 'size'". Types can now name each other in any order.
+- In a `!strict` file, a variable without a written type was taken to hold the value of the last assignment above, even when that assignment stands in a branch, a loop or a function. Correct code was rejected, such as `let best = null` followed by a loop that sets `best` to a number. The variable now counts as `any` from that branch, loop or function on, when the new value has another type.
+- In a `!strict` file, `a, b = b, a` mixed up the types of the variables when they differ, and so did `let a, b = b, a` in an inner block. Correct code after it was then rejected.
+- In a `!strict` file, `Err("Kind", "message", "hint")` was rejected because of its hint, `error()` because it has no message, and `print` where a function type such as `fn(string): null` is written.
+- In a `!strict` file, `return null, Err(...)` was rejected in a function with a return type, although that is how a function fails.
+- In a `!strict` file, the items of a variable that starts as `[]` or `&< >` could not be used, and a list or dict without a written type only took items of the types it started with. Correct code was rejected, such as `let user = &< age = 5 >` followed by `user.name = "Ada"`. Such items now count as `any`.
+- In a `!strict` file, a value that can be one of two types, such as an item of `[1, get()]`, was taken to have the first type when the other one is not known.
+- In a `!strict` file, a struct or `type` from an imported file could not be used as a written type: its fields were not known.
+- In a `!strict` file, reading `p["x"]` from a struct was rejected, and so were `let n: number` without a value, calling a method that was stored in a variable, and giving a method or a function inside another function a new value.
+- A `!strict` script of less than 1 KB with updates nested inside each other, as in `x[fn() x[...] += 1 end] += 1`, could keep the type checker busy for minutes. That was a risk for hosts that compile scripts they do not trust, since no time limit applies before a script runs.
+- `for i in 0.1..2` started at `0.09999999999999998`. A range now starts at exactly the number given.
+- Formatting moved all code after a function type inside another type, as in `&<string, fn(): null>`, one level to the right.
+- In Windows PowerShell 5.1, the installer stopped before installing the VS Code extension when npm printed a notice.
+- About 10,000 nested lookups, as in `d<d<d<...`, overflowed the C stack and ended the process, in a sandbox too. They now give the usual error for code nested too deep.
+- The time to compile grew with the square of the length of a line, and of the number of brackets that were never closed. A table of 32,000 small dicts on one line took over 12 seconds and now takes 0.2.
+- A script that ended inside a string, right after a backslash, was read past its end.
+- `for i in 9007199254740992..9007199254740996` never ended.
+- A `for` loop over a dict could end early and miss keys when its body deleted some and added others.
+- `math.random(1, 1 / 0)` gave `inf`, and `math.random(0 / 0)` gave `nan`.
+- A struct declared inside a function could write to freed memory when the calls before it had just filled the stack. The function then went on with a wrong value.
+- `--timeout`, a host's deadline and `vm.cancel` did not stop tasks that queue each other with `task.run`, or other short functions that native code calls one after another. Such calls now count as ticks, like any other call.
+- A damaged `.mgc` file whose script claimed to capture variables crashed the VM. It is now refused, like any other damaged file.
+- `export let a, b = 1, 2` exported only `a`.
+- `export fn Point.scale(self, by)` compiled, but importing the file failed with "Undefined variable 'scale'". A method comes with its struct, so `export` before it now changes nothing.
+- On Windows, a file whose name has characters outside the system code page could not be opened, imported, or created under its right name.
+- On Windows, importing one module as `"once"` and as `"ONCE"` loaded it twice.
+
+### Performance
+
+Compared with 1.3.1, the 16 benchmarks take 14% fewer CPU cycles on average on Windows and 10% fewer on Linux, without the time to launch. Two are slightly slower: `closure_loop` takes 3% more on Windows and `fallible_lookup` 3% more on Linux. Nine programs that are not benchmarks, among them a graph search, an LRU cache and a quicksort, take 7 to 77% fewer on Windows, 38% on average.
+
+- Dicts with up to 8 entries need no hash table and keep the entries they are made with in one block of memory. Making a dict with one entry and reading it is over 5 times as fast.
+- An array literal of up to 32 items is one block of memory. A list of 1.5 million one-item arrays is built in less than half the time and takes 78 MB instead of 209 MB.
+- Strings take 40 bytes instead of 64, and joining two short ones copies them instead of keeping both. A dict with 300,000 text keys takes 31 MB instead of 57 MB.
+- Turning a number into text is about 6 times as fast, with the same result.
+- Arithmetic and comparisons on numbers no longer check the types of their operands first.
+- Reading and setting a global takes the same short time however many globals there are.
+- Making a closure is cheaper: a program that makes many of them takes 61% fewer cycles.
+- Calls, coroutine switches, and loops whose body ends with an `if` do less work.
+- The garbage collector frees short-lived objects sooner, looks only at the changed items of large arrays and dicts, gives unused memory back to the system, and interrupts a program less often while it builds a large structure.
+
+### Benchmarks
+
+The 16 benchmarks did not change. How many times faster than Lua 5.4 and CPython 1.3.2 is, from source / from bytecode, with the time to launch the program included. Windows has CPython 3.12 and Linux 3.14:
+
+| Benchmark | Lua, Windows | CPython, Windows | Lua, Linux | CPython, Linux |
+| --- | --- | --- | --- | --- |
+| `arith_loop` | 1.61 / 1.60 | 7.72 / 7.85 | 1.76 / 1.82 | 7.44 / 7.74 |
+| `array_loop` | 1.60 / 1.61 | 4.68 / 4.65 | 2.07 / 2.10 | 5.18 / 5.28 |
+| `binary_trees` | 2.99 / 3.19 | 11.39 / 9.63 | 2.94 / 3.12 | 8.67 / 8.50 |
+| `call_loop` | 1.44 / 1.44 | 5.45 / 5.50 | 1.41 / 1.53 | 4.14 / 4.18 |
+| `closure_loop` | 1.36 / 1.43 | 3.72 / 3.91 | 1.74 / 1.76 | 3.49 / 3.47 |
+| `control_flow` | 1.13 / 1.14 | 4.23 / 4.29 | 1.35 / 1.32 | 4.28 / 4.15 |
+| `coroutine_switch` | 7.96 / 8.56 | 2.05 / 2.18 | 2.01 / 1.93 | 1.92 / 1.80 |
+| `dict_bench` | 2.68 / 2.74 | 2.13 / 2.18 | 3.01 / 3.15 | 1.85 / 2.54 |
+| `fallible_lookup` | 1.34 / 1.42 | 4.00 / 5.03 | 1.75 / 1.72 | 5.58 / 5.51 |
+| `fib35` | 2.06 / 2.00 | 4.02 / 3.94 | 2.17 / 2.13 | 3.59 / 3.58 |
+| `gc_alloc` | 1.60 / 1.62 | 2.69 / 2.75 | 2.39 / 2.39 | 2.68 / 2.74 |
+| `mandelbrot` | 1.35 / 1.27 | 7.56 / 5.03 | 1.59 / 1.79 | 5.85 / 6.63 |
+| `native_len` | 2.59 / 2.76 | 4.44 / 6.44 | 4.18 / 4.24 | 5.50 / 5.47 |
+| `object_fields` | 1.41 / 1.41 | 3.00 / 2.99 | 1.83 / 1.78 | 2.42 / 2.37 |
+| `sieve` | 1.47 / 1.71 | 3.34 / 2.60 | 1.83 / 1.83 | 2.83 / 2.76 |
+| `string_concat` | 3.64 / 3.68 | 2.15 / 2.16 | 3.93 / 3.70 | 2.44 / 2.24 |
+
+On average, from source, Magnesium is 1.95 times as fast as Lua on Windows and 2.12 times on Linux, and 4.03 and 3.83 times as fast as CPython. It wins all 128 comparisons. The closest is `control_flow` against Lua on Windows, at 1.13 from source and 1.14 from bytecode.
+
+The table compares the fastest of 30 runs, from two rounds of 15. Earlier versions gave medians, but other programs were running this time, and they can only make a run slower. With medians Magnesium also wins all 128 comparisons, and the averages are 2.06 and 2.15 against Lua and 4.30 and 3.63 against CPython.
+
+Starting the program is part of these times: 25 to 45 ms for Magnesium, a few milliseconds less for Lua and 55 to 100 ms for CPython on Windows, and 5, 5 and 14 ms on Linux. Timed without it, Magnesium is faster in all 16 benchmarks on both systems. Its smallest lead is then the one over CPython in `string_concat` on Linux, about 1.2 times.
+
+### Language server
+
+- Rename, go to definition, hover, completion, signature help and the outline follow the scopes of the language, and keep working while code is half typed. They used to compare the text of single lines.
+- Rename changes only the names that refer to the same declaration. It used to change every equal word in the file, including other variables, comments and the text of strings. It handles variables, parameters, functions, structs, enums, type aliases, import aliases, fields, methods and enum members, also inside interpolated strings.
+- Renaming something that a file exports, or a member of its structs and enums, changes every file in the open folder that uses it.
+- A rename that would change what the code means is refused, with the reason: the new name is taken or hides one that is in use, the host provides the name, or a use of it cannot be told for certain, as in `geo[key]`.
+- For a name from an imported file, such as `geo.area`, hover, go to definition, signature help and completion show what that file declares, including changes that are not saved yet. Go to definition on the path of an import opens the file.
+- Errors in a document are updated when a file that it imports changes in the editor.
+- Completion after a `.` offers the fields and methods of a struct, the members of an enum, the exports of a module, the keys of a dict and what a caught error has. Inside `Point { }` it offers the fields that are not set yet, after `@` the globals and after `:` the types, also those of imported files. Elsewhere it offers the names that can be used at the cursor.
+- Find all references lists every place in the open folder that uses a name, also for library functions, and the uses in the open file are highlighted at the cursor.
+- Quick fixes correct a misspelled name or a word from another language, such as `function` or `else if`, remove an unused import or code that never runs, and mark an unused variable as intended.
+- The symbol search of the editor finds functions, structs, enums and top-level variables in the open folder.
+- A selection can be formatted by itself, and an editor can ask whether a name can be renamed before it asks for the new one.
+- Go to definition and hover also know parameters, loop variables, caught errors, every name of `let a, b`, methods, fields and enum members.
+- Signature help covers every built-in and library function instead of 25, marks the parameter being written, and works over several lines.
+- The outline nests fields, enum members and the declarations inside functions.
+- A request is read correctly whatever the order of its parts. Renaming something to `character` or `uri` could fail in an editor that sends the new name first.
+- A cancelled request is answered once. The server used to send an error as a second answer.
+
+### Warnings
+
+A file without errors can now have warnings, in the editor and from `magnesium --check`, which still succeeds. `!nocheck` turns them off. They are about:
+
+- a name that a module or the library does not have, with the closest one it has,
+- a call that passes more or fewer values than the function takes, or more than the struct has fields,
+- a variable, function or import that nothing uses, unless its name starts with `_`,
+- code after `return`, `break` or `continue`.
+
+### VS Code extension 3.9.0
+
+- A run button in the title bar of the editor, and the commands **Run File**, **Run Tests** and **Start Interactive Mode**. They start `magnesium` in the terminal panel.
+- Snippets for functions, methods, structs, enums, conditions, loops, `try` and imports.
+- The publisher is `qnset`, so the extension has a new ID, and VS Code keeps an older version as a second extension. `mt install extension` removes it, and otherwise the new version offers to.
+- CI compiles and packages the extension.
+
+### Versions
+
+- The interpreter, `mt`, the language server, `magnesium.pc` and the Rust, C++ and C# bindings are version 1.3.2. The VS Code extension is version 3.9.0.
+
+### Validation
+
+- On Windows with LLVM-MinGW clang 22, on Windows with clang and Microsoft's libraries, and on Linux with GCC 15.2: the source and CLI suite 171 of 171, the malformed-bytecode suite 17 of 17 and the native C API tests passed. The source suite and native tests also passed with AddressSanitizer and UndefinedBehaviorSanitizer.
+- Rust: 205 tests passed. C++: 67 of 67. C#: 67 of 67.
+- 47,000 damaged `.mgc` files in the loader and 15,000 damaged source files in the language server caused no memory error.
+- 1,000 random renames in projects of several files left every program printing the same as before.
+- Version 3.9.0 of the extension runs in VS Code 1.151.
+
 ## v1.3.1 - 2026-12-20
 
 1.3.1 fixes bugs in 1.3.0 and adds no new syntax. The most serious one gave wrong values when a function returned several variables in another order than it declared them, and another let a lookup in a small dict run forever. It also fixes crashes on import circles, deeply nested code, coroutines inside coroutines and `?` in a deferred call, lets a function hold any number of loops, keeps dicts used as queues small, no longer lets a closure use the freed memory of a coroutine, and removes four cases where the time grew with the square of the size. Ordinary programs run about 18 to 23% faster (see Performance), and the benchmarks are fairer to Lua and CPython (see Benchmarks). The bytecode format is now 1.18, so `.mgc` files built by 1.3.0 must be rebuilt.

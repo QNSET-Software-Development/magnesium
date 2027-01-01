@@ -160,7 +160,7 @@ Some errors are not values at all. They stop the program with a message, a trace
 
 - calling `error(message)`, or `assert(condition, message)` with a false condition;
 - operations on the wrong kinds of values, such as `"n" + 1`, calling a number, or setting a field on an array;
-- too many nested calls (`Stack overflow: more than 256 calls are running at once.`);
+- too many nested calls (`Stack overflow: more than 10000 calls are running at once.`);
 - a deadline or memory limit set by the host application.
 
 ```text

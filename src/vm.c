@@ -15,20 +15,20 @@
 #include <time.h>
 #include <errno.h>
 #include <float.h>
-#include <sys/stat.h>
 #include <limits.h>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "magnesium.h"
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
-  #include <direct.h>
-  #define mg_getcwd _getcwd
 #else
   #include <dlfcn.h>
   #include <unistd.h>
-  #define mg_getcwd getcwd
 #endif
 
 /* Forward declaration for gc_free_all */
@@ -40,14 +40,10 @@ static Value native_task_run(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_create(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_resume(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_yield(VM *vm, int arg_count, Value *args);
-static Value native_coroutine_yield(VM *vm, int arg_count, Value *args);
 static Value native_coroutine_status(VM *vm, int arg_count, Value *args);
 static inline void ensure_stack(VM *vm, int needed);
 static void close_upvalues(VM *vm, Value *last);
 static void free_context_slots(VM *vm);
-static inline bool dict_get_cached_at(VM *vm, ObjDict *dict, ObjString *key,
-                                      uint32_t slot, Value *out);
-static inline bool dict_get_cached(VM *vm, ObjDict *dict, ObjString *key, Value *out);
 static inline bool dict_get_field(ObjDict *dict, ObjString *key, Value *out);
 
 /* Calls and loop back edges check for vm.cancel and an expired deadline once
@@ -125,12 +121,24 @@ static MG_NOINLINE Value invoke_native_with_stable_args(
     return result;
 }
 
+/* Records that `native` is running, and returns the one that called it, if
+   any. From here on, C code of the host or the library can hold new objects in
+   variables the collector cannot see. */
+static inline ObjNative *enter_native(VM *vm, ObjNative *native) {
+    ObjNative *outer = vm->calling_native;
+    if (__builtin_expect(!outer, 1)) vm->native_from = vm->young_count;
+    vm->calling_native = native;
+    return outer;
+}
+
 static inline Value invoke_native(VM *vm, ObjNative *native,
                                   int arg_count, Value *args) {
-    if (__builtin_expect(!native->copy_args || arg_count == 0, 1)) {
-        return native->function(vm, arg_count, args);
-    }
-    return invoke_native_with_stable_args(vm, native, arg_count, args);
+    ObjNative *outer = enter_native(vm, native);
+    Value result = __builtin_expect(!native->copy_args || arg_count == 0, 1)
+        ? native->function(vm, arg_count, args)
+        : invoke_native_with_stable_args(vm, native, arg_count, args);
+    vm->calling_native = outer;
+    return result;
 }
 
 /* ========================================================================
@@ -186,6 +194,36 @@ static bool numeric_to_int(Value value, int *out) {
     }
     *out = (int)number;
     return true;
+}
+
+/* Whether `number` is an index into `count` items, which *index then holds. */
+static MG_ALWAYS_INLINE bool index_from_double(double number, int count, int *index) {
+#if defined(__SSE2__)
+    /* Out of range this gives INT_MIN, where a cast in C is undefined. */
+    int whole = _mm_cvttsd_si32(_mm_set_sd(number));
+    *index = whole;
+    return (uint32_t)whole < (uint32_t)count && (double)whole == number;
+#else
+    if (!(number >= 0.0 && number < (double)count)) return false;
+    *index = (int)number;
+    return (double)*index == number;
+#endif
+}
+
+/* A position or a count, which has to be a whole number. */
+static bool whole_to_int(Value value, int *out) {
+    return numeric_to_int(value, out) && (double)*out == AS_NUMBER(value);
+}
+
+/* The order of two strings, byte by byte: below 0, 0 or above 0. */
+static int compare_strings(VM *vm, ObjString *a, ObjString *b) {
+    if (a == b) return 0;
+    const char *a_chars = string_chars(vm, a);
+    const char *b_chars = string_chars(vm, b);
+    int shorter = a->length < b->length ? a->length : b->length;
+    int order = memcmp(a_chars, b_chars, (size_t)shorter);
+    if (order != 0) return order;
+    return a->length < b->length ? -1 : a->length > b->length;
 }
 
 static inline int32_t int32_mod_nonzero(int32_t a, int32_t b) {
@@ -349,20 +387,32 @@ static bool memory_limit_refuses(VM *vm, size_t bytes) {
 
 static bool require_args(VM *vm, const char *name, int got, int min, int max);
 static bool require_string(VM *vm, const char *name, Value value, ObjString **out);
+static bool require_array(VM *vm, const char *name, Value value, ObjArray **out);
+static void len_type_error(VM *vm, int types, Value value);
 
 static Value native_len(VM *vm, int arg_count, Value *args) {
-    (void)vm;
-    if (arg_count != 1) return NULL_VAL;
+    if (!require_args(vm, "len", arg_count, 1, 1)) return NULL_VAL;
     if (IS_STRING(args[0])) return NUMBER_VAL(AS_STRING(args[0])->length);
     if (IS_ARRAY(args[0])) return NUMBER_VAL(AS_ARRAY(args[0])->count);
     if (IS_DICT(args[0])) return NUMBER_VAL(AS_DICT(args[0])->count);
+    len_type_error(vm, MG_LEN_ANY, args[0]);
+    return NULL_VAL;
+}
+
+static Value push_value(VM *vm, const char *name, int arg_count, Value *args) {
+    ObjArray *array;
+    if (!require_args(vm, name, arg_count, 2, 2) ||
+        !require_array(vm, name, args[0], &array)) return NULL_VAL;
+    array_push(vm, array, args[1]);
     return NULL_VAL;
 }
 
 static Value native_push(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 2 || !IS_ARRAY(args[0])) return NULL_VAL;
-    array_push(vm, AS_ARRAY(args[0]), args[1]);
-    return NULL_VAL;
+    return push_value(vm, "push", arg_count, args);
+}
+
+static Value native_array_push(VM *vm, int arg_count, Value *args) {
+    return push_value(vm, "array.push", arg_count, args);
 }
 
 static Value native_type(VM *vm, int arg_count, Value *args) {
@@ -383,72 +433,31 @@ static Value formatted_string(VM *vm, Value value) {
     return OBJ_VAL(take_text(vm, text, (int)length));
 }
 
-static Value value_to_string(VM *vm, Value value) {
-    char buf[64];
+/* The text of a small whole number, which is kept for the next time. */
+static ObjString *small_number_text(VM *vm, uint32_t number) {
+    if (!vm->int_str_cache) {
+        vm->int_str_cache = (ObjString **)calloc(INT_STR_CACHE_SIZE, sizeof(ObjString *));
+        vm->int_str_cache_used = (uint32_t *)calloc(INT_STR_CACHE_SIZE, sizeof(uint32_t));
+        if (!vm->int_str_cache || !vm->int_str_cache_used) mg_fatal("Out of memory.");
+    }
+    ObjString *text = vm->int_str_cache[number];
+    if (text) return text;
+    text = number_text(vm, number);
+    vm->int_str_cache[number] = text;
+    vm->int_str_cache_used[vm->int_str_cache_used_count++] = number;
+    return text;
+}
 
+static Value value_to_string(VM *vm, Value value) {
     if (IS_NULL(value)) return OBJ_VAL(copy_string(vm, "null", 4));
     if (IS_BOOL(value)) return OBJ_VAL(copy_string(vm, AS_BOOL(value) ? "true" : "false",
                                                  AS_BOOL(value) ? 4 : 5));
-    if (IS_INT(value)) {
-        int32_t num = AS_INT(value);
-        if ((uint32_t)num < INT_STR_CACHE_SIZE) {
-            if (vm->int_str_cache == NULL) {
-                vm->int_str_cache = (ObjString **)calloc(
-                    INT_STR_CACHE_SIZE, sizeof(ObjString *));
-            }
+    if (IS_NUMERIC(value)) {
+        double number = AS_NUMBER(value);
+        if (number >= 0 && number < INT_STR_CACHE_SIZE && (double)(int)number == number) {
+            return OBJ_VAL(small_number_text(vm, (uint32_t)number));
         }
-        if ((uint32_t)num < INT_STR_CACHE_SIZE &&
-            vm->int_str_cache != NULL) {
-            ObjString *cached = vm->int_str_cache[num];
-            if (cached != NULL) return OBJ_VAL(cached);
-            uint32_t whole = (uint32_t)num;
-            char tmp[16];
-            int len = 0;
-            do {
-                tmp[len++] = (char)('0' + (whole % 10));
-                whole /= 10;
-            } while (whole != 0);
-            int pos = 0;
-            for (int i = 0; i < len; i++) {
-                buf[pos++] = tmp[len - i - 1];
-            }
-            ObjString *s = copy_string(vm, buf, pos);
-            if (vm->int_str_cache_used_count >= vm->int_str_cache_used_capacity) {
-                int old_capacity = vm->int_str_cache_used_capacity;
-                int new_capacity = old_capacity < 16 ? 16 : old_capacity * 2;
-                uint32_t *used = (uint32_t *)realloc(
-                    vm->int_str_cache_used,
-                    sizeof(uint32_t) * (size_t)new_capacity);
-                if (used) {
-                    vm->int_str_cache_used = used;
-                    vm->int_str_cache_used_capacity = new_capacity;
-                }
-            }
-            if (vm->int_str_cache_used_count < vm->int_str_cache_used_capacity) {
-                vm->int_str_cache[num] = s;
-                vm->int_str_cache_used[vm->int_str_cache_used_count++] = (uint32_t)num;
-            }
-            return OBJ_VAL(s);
-        }
-        uint32_t whole = num < 0 ? (uint32_t)(-(int64_t)num) : (uint32_t)num;
-        char tmp[16];
-        int len = 0;
-        do {
-            tmp[len++] = (char)('0' + (whole % 10));
-            whole /= 10;
-        } while (whole != 0);
-        int pos = 0;
-        if (num < 0) buf[pos++] = '-';
-        for (int i = 0; i < len; i++) {
-            buf[pos++] = tmp[len - i - 1];
-        }
-        return OBJ_VAL(new_text(vm, buf, pos));
-    }
-    if (IS_NUMBER(value)) {
-        int len = format_number(buf, sizeof(buf), AS_NUMBER(value));
-        if (len > 0 && (size_t)len < sizeof(buf)) {
-            return OBJ_VAL(new_text(vm, buf, len));
-        }
+        return OBJ_VAL(number_text(vm, number));
     }
     if (IS_STRING(value)) return value;
     return formatted_string(vm, value);
@@ -529,14 +538,26 @@ static MG_NOINLINE void argument_type_error(VM *vm, const char *name, const char
     vm_runtime_error(vm, "%s() needs %s, but got %s.", name, wanted, what);
 }
 
+/* What a function argument has to be, for the errors above: built-in
+   functions cannot run as a task or a coroutine. */
+static const char *wanted_function(Value value) {
+    return IS_NATIVE(value) ? "a function made with 'fn'" : "a function";
+}
+
+static const char whole_number_hint[] =
+    "Use math.floor(x) or math.round(x) to get a whole number.";
+
 /* An index or count argument as an int; `role` names it in the error
    ("start", "index", "count"). */
 static bool require_index(VM *vm, const char *name, const char *role, Value value, int *out) {
-    if (numeric_to_int(value, out)) return true;
+    if (whole_to_int(value, out)) return true;
     char what[128];
     describe_value(vm, value, what, sizeof(what));
     if (!IS_NUMERIC(value)) {
         vm_runtime_error(vm, "%s() needs a number for the %s, but got %s.", name, role, what);
+    } else if (numeric_to_int(value, out)) {
+        vm_runtime_error_hint(vm, whole_number_hint, "%s() needs a whole number for the %s, but "
+                                                     "got %s.", name, role, what);
     } else {
         vm_runtime_error(vm, "%s() got %s for the %s, which is out of range.", name, what, role);
     }
@@ -701,15 +722,27 @@ static MG_NOINLINE void operand_type_error(VM *vm, bool comparison,
         hint = "null comes from a missing dict key, a variable never given a value, or a "
                "function that returns nothing.";
     } else if (text) {
-        hint = comparison ? "Strings can be compared with == and !=."
+        hint = comparison ? "A string can only be compared with another string."
                           : "To join text, turn the other value into a string with "
                             "tostring(x).";
     }
     if (comparison) {
-        vm_runtime_error_hint(vm, hint, "This comparison needs numbers, but got %s.", both);
+        vm_runtime_error_hint(vm, hint, "This comparison needs two numbers or two strings, but "
+                                        "got %s.", both);
     } else {
         vm_runtime_error_hint(vm, hint, "Arithmetic needs numbers, but got %s.", both);
     }
+}
+
+/* left < right, or left <= right, when they are not two numbers. Returns 1
+   or 0, or -1 after an error. */
+static MG_NOINLINE int compare_operands(VM *vm, Value left, Value right, bool or_equal) {
+    if (IS_STRING(left) && IS_STRING(right)) {
+        int order = compare_strings(vm, AS_STRING(left), AS_STRING(right));
+        return or_equal ? order <= 0 : order < 0;
+    }
+    operand_type_error(vm, true, left, right);
+    return -1;
 }
 
 /* --- Errors raised by the dispatch loop, kept out of it so the loop stays
@@ -731,6 +764,17 @@ static MG_NOINLINE void call_arity_error(VM *vm, ObjFunction *fn, int arg_count)
                           arg_count < fn->arity ? "Pass one value for each parameter." : NULL,
                           "%s takes %d argument%s, but this call passes %d.", name, fn->arity,
                           fn->arity == 1 ? "" : "s", arg_count);
+}
+
+static const char *struct_field_names(ObjStruct *klass, char *hint, size_t size);
+
+static MG_NOINLINE void struct_arity_error(VM *vm, ObjStruct *klass, int arg_count) {
+    char hint[160];
+    vm_runtime_error_hint(vm, struct_field_names(klass, hint, sizeof(hint)),
+                          "%s has %d field%s, but this call passes %d value%s.",
+                          klass->name->chars, klass->field_count,
+                          klass->field_count == 1 ? "" : "s", arg_count,
+                          arg_count == 1 ? "" : "s");
 }
 
 static MG_NOINLINE void native_arity_error(VM *vm, ObjNative *native, int arg_count) {
@@ -816,10 +860,14 @@ static MG_NOINLINE void method_missing_error(VM *vm, Value self, ObjString *name
                           what);
 }
 
-static MG_NOINLINE void len_type_error(VM *vm, Value value) {
-    char what[128];
-    describe_value(vm, value, what, sizeof(what));
-    vm_runtime_error(vm, "len() needs a string, array or dict, but got %s.", what);
+/* `types` are the MG_LEN types that the call measures. */
+static MG_NOINLINE void len_type_error(VM *vm, int types, Value value) {
+    switch (types) {
+        case MG_LEN_STRING: argument_type_error(vm, "string.len", "a string", value); break;
+        case MG_LEN_ARRAY: argument_type_error(vm, "array.len", "an array", value); break;
+        case MG_LEN_DICT: argument_type_error(vm, "dict.len", "a dict", value); break;
+        default: argument_type_error(vm, "len", "a string, array or dict", value); break;
+    }
 }
 
 static MG_NOINLINE void negate_type_error(VM *vm, Value value) {
@@ -837,8 +885,11 @@ static MG_NOINLINE void index_type_error(VM *vm, Value index) {
 static MG_NOINLINE void index_range_error(VM *vm, Value index) {
     char what[128];
     describe_value(vm, index, what, sizeof(what));
-    vm_runtime_error_hint(vm, "Indexes start at 0; setting an index past the end grows the "
-                              "array.",
+    double number = AS_NUMBER(index);
+    bool fraction = number > 0 && isfinite(number) && number != floor(number);
+    vm_runtime_error_hint(vm, fraction ? whole_number_hint
+                                       : "Indexes start at 0; setting an index past the end "
+                                         "grows the array.",
                           "An array index must be a whole number of 0 or more, but got %s.",
                           what);
 }
@@ -848,6 +899,17 @@ static MG_NOINLINE void index_set_type_error(VM *vm, Value object) {
     describe_value(vm, object, what, sizeof(what));
     vm_runtime_error_hint(vm, "Only arrays and dicts can be changed by index.",
                           "Cannot set an index on %s.", what);
+}
+
+/* A hint that lists the fields of `klass`, or NULL when it has none. */
+static const char *struct_field_names(ObjStruct *klass, char *hint, size_t size) {
+    MgNameList names;
+    mg_names_begin(&names);
+    for (int i = 0; i < klass->field_count; i++) {
+        ObjString *field = klass->field_names[i];
+        if (field) mg_names_add(&names, field->chars, field->length);
+    }
+    return mg_names_hint(&names, "field", "fields", hint, size);
 }
 
 /* The hint for a field `klass` lacks: the closest field name, or the list
@@ -864,13 +926,7 @@ static const char *struct_field_hint(ObjStruct *klass, ObjString *name, char *hi
         snprintf(hint, size, "The closest field is '%.*s'.", suggestion.best_length, suggestion.best);
         return hint;
     }
-    MgNameList names;
-    mg_names_begin(&names);
-    for (int i = 0; i < klass->field_count; i++) {
-        ObjString *field = klass->field_names[i];
-        if (field) mg_names_add(&names, field->chars, field->length);
-    }
-    return mg_names_hint(&names, "field", "fields", hint, size);
+    return struct_field_names(klass, hint, size);
 }
 
 static MG_NOINLINE void struct_field_error(VM *vm, ObjStruct *klass, ObjString *name) {
@@ -910,6 +966,11 @@ static Value argument_type_value(VM *vm, const char *name, const char *wanted, V
 static MG_NOINLINE Value index_range_value(VM *vm, Value index, int count, bool string) {
     char number[48];
     format_number(number, sizeof(number), AS_NUMBER(index));
+    if (isfinite(AS_NUMBER(index)) && AS_NUMBER(index) != floor(AS_NUMBER(index))) {
+        return make_errorf_value(vm, "IndexError", whole_number_hint,
+                                 "%s index must be a whole number, but got %s.",
+                                 string ? "A string" : "An array", number);
+    }
     char hint[64];
     if (count == 0) snprintf(hint, sizeof(hint), "The %s is empty.", string ? "string" : "array");
     else if (count == 1) snprintf(hint, sizeof(hint), "The only index is 0.");
@@ -985,6 +1046,42 @@ static MG_NOINLINE void range_bounds_error(VM *vm, Value start, Value end) {
     char what[128];
     describe_value(vm, IS_NUMERIC(start) ? end : start, what, sizeof(what));
     vm_runtime_error(vm, "A range needs a number at each end, but got %s.", what);
+}
+
+/* The largest number up to which every whole number exists: past it, adding
+   1 does not always give the next one. */
+#define MAX_WHOLE 9007199254740991.0
+
+/* A plain range counts by adding 1. An endless range, up to infinity, is
+   fine: it is left with break long before the numbers run out. */
+static bool range_can_count(double start, double end) {
+    return fabs(start) <= MAX_WHOLE && (end <= MAX_WHOLE || end == HUGE_VAL);
+}
+
+/* A plain range counts from one before its start, which loses digits of a
+   start such as 0.1. For those, FORPREP makes the first test itself: `jump`
+   is the jump after it, to the FORLOOP. Returns where the code goes on. */
+static MG_NOINLINE Instruction *range_fraction_start(Value *regs, Instruction *jump) {
+    Instruction *loop = jump + 1 + GET_sBx(*jump);
+    double start = AS_NUMBER(regs[0]);
+    double end = AS_NUMBER(regs[1]);
+    regs[0] = NUMBER_VAL(start);
+    regs[1] = NUMBER_VAL(end);
+    bool runs = GET_OPCODE(*loop) == OP_FORLOOP_INC ? start <= end : start < end;
+    return runs ? jump + 1 : loop + 1;
+}
+
+static MG_NOINLINE void range_size_error(VM *vm, double start, double end) {
+    char number[48];
+    format_number(number, sizeof(number), fabs(start) <= MAX_WHOLE ? end : start);
+    vm_runtime_error_hint(vm, "Past 9007199254740991, adding 1 does not always give the next "
+                              "number. A loop without an end is written with 'loop'.",
+                          "A range cannot count with the number %s.", number);
+}
+
+static MG_NOINLINE void dict_grew_error(VM *vm) {
+    vm_runtime_error_hint(vm, "Loop over dict.keys(d) instead, or add the keys after the loop.",
+                          "A key was added to a dict while a for loop was going through it.");
 }
 
 static MG_NOINLINE void iterate_type_error(VM *vm, Value value) {
@@ -1284,9 +1381,25 @@ static Value native_math_random(VM *vm, int arg_count, Value *args) {
     if (!require_number(vm, "math.random", args[arg_count - 1], &hi)) return NULL_VAL;
     double lo = 1.0;
     if (arg_count == 2 && !require_number(vm, "math.random", args[0], &lo)) return NULL_VAL;
+    /* NaN and the infinities are not whole either. */
+    for (int i = 0; i < arg_count; i++) {
+        double bound = AS_NUMBER(args[i]);
+        if (bound == floor(bound) && isfinite(bound)) continue;
+        char what[128];
+        describe_value(vm, args[i], what, sizeof(what));
+        vm_runtime_error_hint(vm, "For a fraction, use math.random() without bounds, which gives "
+                                  "a number from 0 up to 1.",
+                              "math.random() needs whole numbers for its bounds, but got %s.",
+                              what);
+        return NULL_VAL;
+    }
     if (hi < lo) {
         vm_runtime_error(vm, "math.random() needs the upper bound to be at least the lower "
                              "bound.");
+        return NULL_VAL;
+    }
+    if (!isfinite(hi - lo)) {
+        vm_runtime_error(vm, "math.random() got bounds that are too far apart.");
         return NULL_VAL;
     }
     return NUMBER_AUTO_VAL(floor(r * (hi - lo + 1.0)) + lo);
@@ -1541,9 +1654,9 @@ static Value native_string_char(VM *vm, int arg_count, Value *args) {
     }
     for (int i = 0; i < arg_count; i++) {
         int byte;
-        if (!numeric_to_int(args[i], &byte) || byte < 0 || byte > 255) {
+        if (!whole_to_int(args[i], &byte) || byte < 0 || byte > 255) {
             free(out);
-            argument_type_error(vm, "string.char", "byte values from 0 to 255", args[i]);
+            argument_type_error(vm, "string.char", "whole numbers from 0 to 255", args[i]);
             return NULL_VAL;
         }
         out[i] = (char)byte;
@@ -1727,7 +1840,7 @@ static Value native_string_at(VM *vm, int arg_count, Value *args) {
     }
     ObjString *s = AS_STRING(args[0]);
     int index;
-    if (!numeric_to_int(args[1], &index)) return index_range_value(vm, args[1], s->length, true);
+    if (!whole_to_int(args[1], &index)) return index_range_value(vm, args[1], s->length, true);
     if (index < 0) index = s->length + index;
     if (index < 0 || index >= s->length) return index_range_value(vm, args[1], s->length, true);
     return OBJ_VAL(copy_string(vm, string_byte_at(vm, s, index), 1));
@@ -1775,11 +1888,12 @@ static Value native_array_insert(VM *vm, int arg_count, Value *args) {
     if (index < 1) index = 1;
     if (index > append_index) index = append_index;
     array_push(vm, array, NULL_VAL);
+    if (index != append_index) gc_slots_moved(vm, (Obj *)array);
     for (int i = array->count - 1; i > index - 1; i--) {
         array->items[i] = array->items[i - 1];
     }
     array->items[index - 1] = value;
-    gc_write_barrier(vm, (Obj *)array, value);
+    gc_write_barrier_slot(vm, (Obj *)array, array->count, index - 1, value);
     return NULL_VAL;
 }
 
@@ -1794,6 +1908,7 @@ static Value native_array_remove(VM *vm, int arg_count, Value *args) {
     }
     if (index < 1 || index > array->count) return NULL_VAL;
     Value value = array->items[index - 1];
+    if (index != array->count) gc_slots_moved(vm, (Obj *)array);
     for (int i = index - 1; i < array->count - 1; i++) {
         array->items[i] = array->items[i + 1];
     }
@@ -1811,7 +1926,7 @@ static Value native_array_get(VM *vm, int arg_count, Value *args) {
     }
     ObjArray *array = AS_ARRAY(args[0]);
     int index;
-    if (!numeric_to_int(args[1], &index)) {
+    if (!whole_to_int(args[1], &index)) {
         return index_range_value(vm, args[1], array->count, false);
     }
     if (index < 0) index = array->count + index;
@@ -1880,6 +1995,142 @@ static Value native_array_extend(VM *vm, int arg_count, Value *args) {
         array_push(vm, array, other->items[i]);
     }
     return args[0];
+}
+
+typedef struct {
+    VM *vm;
+    enum { SORT_NUMBERS, SORT_STRINGS, SORT_BY_CALL } by;
+    Value before;    /* the function for SORT_BY_CALL */
+    bool failed;     /* a call of it failed, with the error set */
+} Sort;
+
+static bool sort_before(Sort *sort, Value a, Value b) {
+    if (sort->by == SORT_NUMBERS) {
+        double x = AS_NUMBER(a);
+        double y = AS_NUMBER(b);
+        return x < y || (y != y && x == x);  /* nan goes last */
+    }
+    if (sort->by == SORT_STRINGS) {
+        return compare_strings(sort->vm, AS_STRING(a), AS_STRING(b)) < 0;
+    }
+    if (sort->failed) return false;
+    Value args[2] = {a, b};
+    Value result = NULL_VAL;
+    if (vm_call(sort->vm, sort->before, 2, args, &result, 1, NULL) != INTERPRET_OK) {
+        sort->failed = true;
+        return false;
+    }
+    if (!IS_BOOL(result)) {
+        char what[128];
+        describe_value(sort->vm, result, what, sizeof(what));
+        vm_runtime_error_hint(sort->vm, "It is called with two items and returns true when the "
+                                        "first one goes before the second.",
+                              "The function given to array.sort() must return true or false, but "
+                              "it returned %s.", what);
+        sort->failed = true;
+        return false;
+    }
+    return AS_BOOL(result);
+}
+
+/* A stable merge sort. While the function runs, every item is in `items` or
+   `scratch`, where the caller has rooted it. */
+static void sort_values(Sort *sort, Value *items, Value *scratch, size_t count) {
+    const size_t run = 8;
+    for (size_t start = 0; start < count; start += run) {
+        size_t end = start + run < count ? start + run : count;
+        for (size_t i = start + 1; i < end; i++) {
+            Value item = items[i];
+            size_t to = i;
+            while (to > start && sort_before(sort, item, items[to - 1])) to--;
+            memmove(&items[to + 1], &items[to], sizeof(Value) * (i - to));
+            items[to] = item;
+        }
+    }
+    Value *from = items;
+    Value *into = scratch;
+    for (size_t width = run; width < count && !sort->failed; width *= 2) {
+        for (size_t start = 0; start < count; start += 2 * width) {
+            size_t middle = start + width < count ? start + width : count;
+            size_t end = start + 2 * width < count ? start + 2 * width : count;
+            size_t left = start;
+            size_t right = middle;
+            size_t out = start;
+            /* Two halves that are in order already are only copied. */
+            if (middle < end && sort_before(sort, from[middle], from[middle - 1])) {
+                while (left < middle && right < end) {
+                    into[out++] = sort_before(sort, from[right], from[left]) ? from[right++]
+                                                                             : from[left++];
+                }
+            }
+            memcpy(&into[out], &from[left], sizeof(Value) * (middle - left));
+            out += middle - left;
+            memcpy(&into[out], &from[right], sizeof(Value) * (end - right));
+        }
+        Value *swap = from;
+        from = into;
+        into = swap;
+    }
+    if (from != items) memcpy(items, from, sizeof(Value) * count);
+}
+
+static Value native_array_sort(VM *vm, int arg_count, Value *args) {
+    ObjArray *array;
+    if (!require_args(vm, "array.sort", arg_count, 1, 2) ||
+        !require_array(vm, "array.sort", args[0], &array)) return NULL_VAL;
+    Sort sort = {vm, SORT_BY_CALL, NULL_VAL, false};
+    int count = array->count;
+    if (arg_count == 2) {
+        if (!IS_CLOSURE(args[1]) && !IS_NATIVE(args[1])) {
+            argument_type_error(vm, "array.sort", "a function that compares two items", args[1]);
+            return NULL_VAL;
+        }
+        sort.before = args[1];
+    } else {
+        sort.by = count > 0 && IS_STRING(array->items[0]) ? SORT_STRINGS : SORT_NUMBERS;
+        for (int i = 0; i < count; i++) {
+            Value item = array->items[i];
+            if (sort.by == SORT_STRINGS ? IS_STRING(item) : IS_NUMERIC(item)) continue;
+            char what[128];
+            describe_value(vm, item, what, sizeof(what));
+            vm_runtime_error_hint(vm, "To sort other items, pass a function: array.sort(items, "
+                                      "fn(a, b) return a.age < b.age end).",
+                                  "array.sort() needs all numbers or all strings, but item %d "
+                                  "is %s.", i, what);
+            return NULL_VAL;
+        }
+    }
+    if (count < 2) return args[0];
+
+    size_t size = sizeof(Value) * (size_t)count;
+    if (memory_limit_refuses(vm, 2 * size)) return NULL_VAL;
+    Value *items = (Value *)malloc(2 * size);
+    if (!items) {
+        vm_runtime_error(vm, "array.sort() ran out of memory.");
+        return NULL_VAL;
+    }
+    Value *scratch = items + count;
+    memcpy(items, array->items, size);
+    memcpy(scratch, array->items, size);
+    NativeArgRoot items_root = {items, count, vm->native_arg_roots};
+    NativeArgRoot scratch_root = {scratch, count, &items_root};
+    vm->native_arg_roots = &scratch_root;
+    Value sorted = OBJ_VAL(array);
+    sort_values(&sort, items, scratch, (size_t)count);
+    if (!sort.failed && array->count != count) {
+        vm_runtime_error(vm, "The function given to array.sort() changed the length of the "
+                             "array.");
+        sort.failed = true;
+    }
+    if (!sort.failed) {
+        for (int i = 0; i < count; i++) {
+            array->items[i] = items[i];
+            gc_write_barrier(vm, (Obj *)array, items[i]);
+        }
+    }
+    vm->native_arg_roots = items_root.previous;
+    free(items);
+    return sort.failed ? NULL_VAL : sorted;
 }
 
 static Value native_array_slice(VM *vm, int arg_count, Value *args) {
@@ -1990,7 +2241,7 @@ static Value native_dict_require(VM *vm, int arg_count, Value *args) {
         if (dict_get_value(AS_DICT(args[0]), args[1], &value)) return value;
         return missing_key_value(vm, args[1]);
     }
-    if (dict_get_cached(vm, AS_DICT(args[0]), AS_STRING(args[1]), &value)) return value;
+    if (dict_get_field(AS_DICT(args[0]), AS_STRING(args[1]), &value)) return value;
     return missing_key_value(vm, args[1]);
 }
 
@@ -2006,18 +2257,7 @@ static Value native_dict_clear(VM *vm, int arg_count, Value *args) {
     if (!require_args(vm, "dict.clear", arg_count, 1, 1) ||
         !require_dict(vm, "dict.clear", args[0], &dict) ||
         !require_writable_dict(vm, "dict.clear", dict)) return NULL_VAL;
-    if (dict->capacity > 0 && dict->indices != NULL) {
-        memset(dict->indices, 0, sizeof(int32_t) * dict->capacity);
-    }
-    for (int i = 0; i < dict->entry_count; i++) {
-        dict->entries[i].key = DICT_DELETED_KEY;
-        dict->entries[i].hash = 0;
-        dict->entries[i].value = NULL_VAL;
-    }
-    dict->count = 0;
-    dict->entry_count = 0;
-    dict->version++;
-    dict_forget_recent(dict);
+    dict_clear(dict);
     return NULL_VAL;
 }
 
@@ -2025,7 +2265,7 @@ static Value native_dict_clone(VM *vm, int arg_count, Value *args) {
     ObjDict *dict;
     if (!require_args(vm, "dict.clone", arg_count, 1, 1) ||
         !require_dict(vm, "dict.clone", args[0], &dict)) return NULL_VAL;
-    ObjDict *out = new_dict(vm);
+    ObjDict *out = new_dict_with_room(vm, dict->count);
     vm_push(vm, OBJ_VAL(out));
     for (int i = 0; i < dict->entry_count; i++) {
         DictEntry *entry = &dict->entries[i];
@@ -2070,9 +2310,18 @@ static Value native_os_getenv(VM *vm, int arg_count, Value *args) {
     ObjString *name;
     if (!require_args(vm, "os.getenv", arg_count, 1, 1) ||
         !require_string(vm, "os.getenv", args[0], &name)) return NULL_VAL;
+#ifdef _WIN32
+    wchar_t *wide_name = mg_to_wide(string_chars(vm, name));
+    const wchar_t *wide = wide_name ? _wgetenv(wide_name) : NULL;
+    char *value = wide ? mg_from_wide(wide) : NULL;
+    free(wide_name);
+    if (!value) return NULL_VAL;
+    return OBJ_VAL(take_string(vm, value, (int)strlen(value)));
+#else
     const char *value = getenv(string_chars(vm, name));
     if (!value) return NULL_VAL;
     return OBJ_VAL(copy_string(vm, value, (int)strlen(value)));
+#endif
 }
 
 static Value native_process_platform(VM *vm, int arg_count, Value *args) {
@@ -2102,7 +2351,7 @@ static bool path_ends_with(const char *path, const char *suffix) {
    heap string naming the file (NULL if even that could not be allocated). */
 static bool read_file_buffer(const char *path, char **out, size_t *out_len,
                              char **error) {
-    FILE *file = fopen(path, "rb");
+    FILE *file = mg_fopen(path, "rb");
     if (!file) {
         *error = mg_format("Cannot open '%s'.", path);
         return false;
@@ -2148,7 +2397,7 @@ static bool read_file_buffer(const char *path, char **out, size_t *out_len,
 /* Writes or appends `data`; reports failures like read_file_buffer. */
 static bool write_file_buffer(const char *path, const char *data, size_t len,
                               bool append, char **error) {
-    FILE *file = fopen(path, append ? "ab" : "wb");
+    FILE *file = mg_fopen(path, append ? "ab" : "wb");
     if (!file) {
         *error = mg_format("Cannot open '%s' for writing.", path);
         return false;
@@ -2221,8 +2470,7 @@ static Value native_fs_exists(VM *vm, int arg_count, Value *args) {
         return arity_error_value(vm, "fs.exists", 1, 1, arg_count, "fs.exists(path)");
     }
     if (!IS_STRING(args[0])) return argument_type_value(vm, "fs.exists", "a path string", args[0]);
-    struct stat info;
-    return BOOL_VAL(stat(string_chars(vm, AS_STRING(args[0])), &info) == 0);
+    return BOOL_VAL(mg_file_exists(string_chars(vm, AS_STRING(args[0])), false));
 }
 
 static Value native_fs_remove(VM *vm, int arg_count, Value *args) {
@@ -2233,7 +2481,7 @@ static Value native_fs_remove(VM *vm, int arg_count, Value *args) {
     }
     if (!IS_STRING(args[0])) return argument_type_value(vm, "fs.remove", "a path string", args[0]);
     const char *path = string_chars(vm, AS_STRING(args[0]));
-    if (remove(path) != 0) {
+    if (mg_remove(path) != 0) {
         return make_errorf_value(vm, "IOError", "Check that the file exists and is not read-only.",
                                  "Cannot remove '%s'.", path);
     }
@@ -2250,7 +2498,7 @@ static Value native_fs_rename(VM *vm, int arg_count, Value *args) {
     if (!IS_STRING(args[1])) return argument_type_value(vm, "fs.rename", "a path string", args[1]);
     const char *from = string_chars(vm, AS_STRING(args[0]));
     const char *to = string_chars(vm, AS_STRING(args[1]));
-    if (rename(from, to) != 0) {
+    if (mg_rename(from, to) != 0) {
         return make_errorf_value(vm, "IOError",
                                  "Check that it exists and that the new path can be written.",
                                  "Cannot rename '%s'.", from);
@@ -2396,9 +2644,6 @@ static bool vm_task_detach_child(ObjVMTask *task, VM *child) {
     return cancelled;
 }
 
-/* Runs the task's script in a fresh VM on this thread. A failure is
-   described by new heap strings in *kind, *message and *hint (NULL where
-   there is nothing to say, or when memory ran out). */
 /* The error vm.join reports for a child that passed its memory limit. */
 static void describe_child_memory_error(ObjVMTask *task, char **kind,
                                         char **message, char **hint) {
@@ -2408,6 +2653,9 @@ static void describe_child_memory_error(ObjVMTask *task, char **kind,
     *hint = mg_format("Make the script use less memory, or ask the host for a larger limit.");
 }
 
+/* Runs the task's script in a fresh VM on this thread. A failure is
+   described by new heap strings in *kind, *message and *hint (NULL where
+   there is nothing to say, or when memory ran out). */
 static void run_isolated_path(ObjVMTask *task, int *result,
                               char **kind, char **message, char **hint) {
     const char *path = task->path;
@@ -3102,7 +3350,7 @@ static void install_stdlib(VM *vm) {
     ObjDict *array_table = define_std_table(vm, "array");
     define_native_field(vm, array_table, "new", native_array_new, 0);
     define_native_field(vm, array_table, "len", native_array_len, 1);
-    define_native_field(vm, array_table, "push", native_push, 2);
+    define_native_field(vm, array_table, "push", native_array_push, 2);
     define_native_field(vm, array_table, "pop", native_array_pop, 1);
     define_native_field(vm, array_table, "insert", native_array_insert, -1);
     define_native_field(vm, array_table, "remove", native_array_remove, -1);
@@ -3115,6 +3363,7 @@ static void install_stdlib(VM *vm) {
     define_native_field(vm, array_table, "last", native_array_last, 1);
     define_native_field(vm, array_table, "extend", native_array_extend, 2);
     define_native_field(vm, array_table, "slice", native_array_slice, -1);
+    define_native_field(vm, array_table, "sort", native_array_sort, -1);
 
     ObjDict *dict_table = define_std_table(vm, "dict");
     define_native_field(vm, dict_table, "new", native_dict_new, 0);
@@ -3189,7 +3438,7 @@ static Value native___ffi_bind(VM *vm, int arg_count, Value *args) {
     ObjString *name_string = AS_STRING(args[0]);
     const char *name = string_chars(vm, name_string);
     int arity;
-    if (!numeric_to_int(args[1], &arity) || (arity != 1 && arity != 2)) {
+    if (!whole_to_int(args[1], &arity) || (arity != 1 && arity != 2)) {
         vm_runtime_error(vm, "An extern function must take 1 or 2 parameters.");
         return NULL_VAL;
     }
@@ -3224,7 +3473,11 @@ static Value native___ffi_bind(VM *vm, int arg_count, Value *args) {
 }
 
 static Value native_task_run(VM *vm, int arg_count, Value *args) {
-    if (arg_count != 1 || !IS_CLOSURE(args[0])) return NULL_VAL;
+    if (!require_args(vm, "task.run", arg_count, 1, 1)) return NULL_VAL;
+    if (!IS_CLOSURE(args[0])) {
+        argument_type_error(vm, "task.run", wanted_function(args[0]), args[0]);
+        return NULL_VAL;
+    }
 
     if (vm->task_queue.count >= vm->task_queue.capacity) {
         int old_capacity = vm->task_queue.capacity;
@@ -3256,6 +3509,8 @@ void vm_init(VM *vm) {
     memset(vm, 0, sizeof(*vm));
     vm_clear_error(vm);
     vm->frame_count = 0;
+    vm->frames = (CallFrame *)mg_xmalloc(sizeof(CallFrame) * FRAMES_INIT_SIZE);
+    vm->frame_capacity = FRAMES_INIT_SIZE;
     vm->stack = (Value *)malloc(sizeof(Value) * STACK_INIT_SIZE);
     if (!vm->stack) {
         mg_fatal("Out of memory allocating VM stack.");
@@ -3267,10 +3522,8 @@ void vm_init(VM *vm) {
     vm->stack_capacity = STACK_INIT_SIZE;
     vm->stack_top = 0;
     table_init(&vm->globals);
-    memset(vm->global_ic, 0, sizeof(vm->global_ic));
     memset(vm->field_ic, 0, sizeof(vm->field_ic));
     memset(vm->method_ic, 0, sizeof(vm->method_ic));
-    memset(vm->dict_ic, 0, sizeof(vm->dict_ic));
     table_init(&vm->strings);
     vm->open_upvalues = NULL;
     vm->host_roots = NULL;
@@ -3288,7 +3541,6 @@ void vm_init(VM *vm) {
     vm->deadline_ms = 0;
     vm->interrupt_counter = INTERRUPT_CHECK_INTERVAL;
     vm->interrupt_period = INTERRUPT_CHECK_INTERVAL;
-    vm->strings_interned_since_minor = 0;
     random_seed_state(vm, MG_DEFAULT_RANDOM_SEED);
     vm->upvalue_cache = NULL;
     vm->upvalue_cache_capacity = 0;
@@ -3298,23 +3550,28 @@ void vm_init(VM *vm) {
     vm->vm_tasks.items = NULL;
     vm->vm_tasks.count = 0;
     vm->vm_tasks.capacity = 0;
-    vm->closure_free_list = NULL;
-    vm->upvalue_free_list = NULL;
-    vm->closure_free_list_count = 0;
-    vm->upvalue_free_list_count = 0;
     vm->int_str_cache = NULL;
     vm->int_str_cache_used = NULL;
     vm->int_str_cache_used_count = 0;
-    vm->int_str_cache_used_capacity = 0;
-    vm->young_objects = NULL;
-    vm->old_objects = NULL;
+    vm->young = NULL;
+    vm->young_count = 0;
+    vm->young_capacity = 0;
+    vm->host_from = 0;
+    vm->host_to = 0;
+    vm->native_from = 0;
+    vm->calling_native = NULL;
+    vm->large_objects = NULL;
     vm->bytes_allocated = 0;
     vm->young_bytes = 0;
-    vm->next_gc = 1024 * 1024;
-    vm->nursery_limit = GC_NURSERY_BYTES;
+    vm->next_gc = GC_MIN_GROWTH_BYTES;
+    vm->nursery_limit = GC_NURSERY_MIN_BYTES;
+    vm->nursery_max = GC_NURSERY_BYTES;
     vm->remembered_set = NULL;
     vm->remembered_count = 0;
     vm->remembered_capacity = 0;
+    vm->remembered_slots = NULL;
+    vm->remembered_slot_count = 0;
+    vm->remembered_slot_capacity = 0;
     vm->gray_stack = NULL;
     vm->gray_count = 0;
     vm->gray_capacity = 0;
@@ -3365,6 +3622,7 @@ void vm_free(VM *vm) {
     table_free(&vm->globals);
     table_free(&vm->strings);
     free(vm->stack);
+    free(vm->frames);
     free(vm->upvalue_cache);
     free(vm->task_queue.items);
     free(vm->vm_tasks.items);
@@ -3492,11 +3750,23 @@ static const char *trace_function_name(VM *vm, ObjFunction *fn) {
     return string_chars(vm, fn->name);
 }
 
+/* The interactive session whose entry is running, or NULL. Its entries are
+   named after their number, so that an error can show their source. */
+static MG_THREAD_LOCAL MgSession *running_session = NULL;
+#define SESSION_ENTRY_NAME "<entry %d>"
+
 /* The text of line `line` of the file at `path`, or NULL. Only for printing
    an error, so a file that is gone or changed only loses the snippet. */
 static char *read_source_line(const char *path, int line) {
     if (!path || !path[0] || line <= 0) return NULL;
-    FILE *file = fopen(path, "rb");
+    int number = 0;
+    const char *entry = running_session && sscanf(path, SESSION_ENTRY_NAME, &number) == 1
+                            ? mg_session_source(running_session, number) : NULL;
+    if (entry) {
+        for (; line > 1 && *entry; line--) entry += strcspn(entry, "\n") + 1;
+        return mg_format("%.*s", (int)strcspn(entry, "\r\n"), entry);
+    }
+    FILE *file = mg_fopen(path, "rb");
     if (!file) return NULL;
     int current = 1;
     int c;
@@ -3551,6 +3821,10 @@ static MG_NOINLINE void print_runtime_error(VM *vm) {
     free(source_line);
 }
 
+/* The calls a long trace shows. */
+#define TRACE_LAST_CALLS 20
+#define TRACE_FIRST_CALLS 10
+
 /* Records a runtime error of `kind` at the instruction running now, with
    its trace, and prints it unless the VM keeps errors quiet. Takes over
    `message`. */
@@ -3566,6 +3840,16 @@ static MG_NOINLINE void report_runtime_error(VM *vm, const char *kind, const cha
 
     char *trace = NULL;
     for (int i = vm->frame_count - 1; i >= 0; i--) {
+        /* Deep recursion: the last calls and the first ones are enough. */
+        int skipped = vm->frame_count - TRACE_LAST_CALLS - TRACE_FIRST_CALLS;
+        if (skipped > 1 && i == TRACE_FIRST_CALLS + skipped - 1) {
+            char *longer = mg_format("%s  ... %d more calls\n", trace ? trace : "", skipped);
+            if (longer) {
+                free(trace);
+                trace = longer;
+            }
+            i = TRACE_FIRST_CALLS - 1;
+        }
         CallFrame *frame = &vm->frames[i];
         ObjFunction *fn = frame->closure->function;
         int line, column, length;
@@ -3656,13 +3940,14 @@ void vm_set_memory_limit(VM *vm, size_t max_bytes) {
     if (!vm) return;
     vm->memory_limit = max_bytes;
     vm->memory_limit_crossed = max_bytes != 0 && vm->bytes_allocated > max_bytes;
-    /* A full collection keeps what was allocated since the last minor one,
-       so a nursery of at most an eighth of the limit keeps that from
-       reading as live memory. */
+    /* A collection can keep what native code made since the last one, so a
+       nursery of at most an eighth of the limit keeps that from reading as
+       live memory. */
     size_t nursery = max_bytes / 8;
     if (max_bytes == 0 || nursery > GC_NURSERY_BYTES) nursery = GC_NURSERY_BYTES;
     if (nursery < (size_t)64 * 1024) nursery = (size_t)64 * 1024;
-    vm->nursery_limit = nursery;
+    vm->nursery_max = nursery;
+    vm->nursery_limit = gc_nursery_limit(vm);
 }
 
 void vm_clear_memory_limit(VM *vm) {
@@ -3783,6 +4068,36 @@ static inline void ensure_stack(VM *vm, int needed) {
     }
 }
 
+/* Makes room for another call. Returns false, with the error set, when too
+   many are running already. */
+static MG_NOINLINE bool grow_frames(VM *vm) {
+    if (vm->frame_count >= MAX_CALL_FRAMES) {
+        stack_overflow_error(vm);
+        return false;
+    }
+    int capacity = vm->frame_capacity * 2;
+    if (capacity > MAX_CALL_FRAMES) capacity = MAX_CALL_FRAMES;
+    ObjCoroutine *co = vm->current_coroutine;
+    bool owned = co && co->frames == vm->frames;
+    vm->frames = (CallFrame *)mg_xrealloc(vm->frames, sizeof(CallFrame) * (size_t)capacity);
+    if (owned) {
+        co->frames = vm->frames;
+        co->frame_capacity = capacity;
+        vm_track_allocation(vm, sizeof(CallFrame) * (size_t)(capacity - vm->frame_capacity));
+    }
+    vm->frame_capacity = capacity;
+    return true;
+}
+
+/* The entry of a global, or NULL. A name keeps the index of its entry, which
+   is right until the table grows. The index is always in range, since the
+   table never shrinks, and it is never empty, since the library is in it. */
+static inline TableEntry *global_entry(VM *vm, ObjString *name) {
+    TableEntry *entry = &vm->globals.entries[name->global_slot];
+    if (__builtin_expect(entry->key == name, 1)) return entry;
+    return table_find_global(&vm->globals, name);
+}
+
 static inline void clear_stack_range(VM *vm, int from, int to) {
     if (from < 0) from = 0;
     if (to > vm->stack_capacity) to = vm->stack_capacity;
@@ -3792,47 +4107,35 @@ static inline void clear_stack_range(VM *vm, int from, int to) {
 }
 
 
-static MG_NOINLINE bool dict_get_searched(ObjDict *dict, ObjString *key, Value *out) {
-    if (__builtin_expect(dict->count == 0 || dict->capacity == 0, 0)) return false;
-
-    uint32_t key_hash = string_hash(key);
-    uint32_t index = key_hash & (dict->capacity - 1);
-    for (;;) {
-        int32_t slot = dict->indices[index];
-        if (slot == 0) return false;
-        if (slot > 0) {
-            DictEntry *entry = &dict->entries[slot - 1];
-            if (entry->hash == key_hash && IS_STRING(entry->key) &&
-                strings_equal(AS_STRING(entry->key), key)) {
-                dict_remember(dict, AS_STRING(entry->key), entry->value);
-                *out = entry->value;
-                return true;
-            }
-        }
-        index = (index + 1) & (dict->capacity - 1);
-    }
-}
-
-/* The key is nearly always the very string the dict holds, in the first place
-   to look, so that is tried before the full search. */
+/* The key is nearly always the very string the dict holds, so that is tried
+   before the full search. */
 static MG_NOINLINE bool dict_get_field_slow(ObjDict *dict, ObjString *key, Value *out) {
-    if (__builtin_expect(key->hash != 0 && dict->capacity != 0, 1)) {
-        int32_t slot = dict->indices[key->hash & (uint32_t)(dict->capacity - 1)];
-        if (slot > 0) {
-            DictEntry *entry = &dict->entries[slot - 1];
-            if (entry->key == OBJ_VAL(key)) {
-                dict_remember(dict, key, entry->value);
-                *out = entry->value;
-                return true;
+    DictEntry *entry = NULL;
+    if (dict->capacity == 0) {
+        for (int i = 0; i < dict->entry_count; i++) {
+            if (dict->entries[i].key == OBJ_VAL(key)) {
+                entry = &dict->entries[i];
+                break;
             }
         }
+    } else if (key->hash != 0) {
+        int32_t slot = dict_index(dict)[key->hash & (uint32_t)(dict->capacity - 1)];
+        if (slot > 0 && dict->entries[slot - 1].key == OBJ_VAL(key)) {
+            entry = &dict->entries[slot - 1];
+        }
     }
-    return dict_get_searched(dict, key, out);
+    if (!entry) entry = dict_find_entry(dict, key);
+    if (!entry) return false;
+    dict_remember(dict, (int)(entry - dict->entries));
+    *out = entry->value;
+    return true;
 }
 
 static MG_ALWAYS_INLINE const Value *dict_recent_value(const ObjDict *dict, const ObjString *key) {
-    if (__builtin_expect(dict->recent_keys[0] == key, 1)) return &dict->recent_values[0];
-    if (__builtin_expect(dict->recent_keys[1] == key, 1)) return &dict->recent_values[1];
+    const DictEntry *entry = &dict->entries[dict->recent[0]];
+    if (__builtin_expect(entry->key == OBJ_VAL(key), 1)) return &entry->value;
+    entry = &dict->entries[dict->recent[1]];
+    if (__builtin_expect(entry->key == OBJ_VAL(key), 1)) return &entry->value;
     return NULL;
 }
 
@@ -3845,55 +4148,6 @@ static MG_ALWAYS_INLINE bool dict_get_field(ObjDict *dict, ObjString *key, Value
         return true;
     }
     return dict_get_field_slow(dict, key, out);
-}
-
-static MG_NOINLINE bool dict_get_cached_at_slow(VM *vm, ObjDict *dict,
-                                                 ObjString *key,
-                                                 uint32_t cache_slot,
-                                                 Value *out) {
-    if (__builtin_expect(dict->count == 0 || dict->capacity == 0, 0)) return false;
-    DictICEntry *ic = &vm->dict_ic[cache_slot];
-    uint32_t key_hash = string_hash(key);
-    uint32_t index = key_hash & (dict->capacity - 1);
-    for (;;) {
-        int32_t entry_slot = dict->indices[index];
-        if (entry_slot == 0) return false;
-        if (entry_slot > 0) {
-            DictEntry *entry = &dict->entries[entry_slot - 1];
-            if (entry->hash == key_hash && IS_STRING(entry->key) &&
-                strings_equal(AS_STRING(entry->key), key)) {
-                ic->dict = dict;
-                ic->key = key;
-                ic->version = dict->version;
-                ic->entry = entry;
-                ic->index = (int)index;
-                *out = entry->value;
-                return true;
-            }
-        }
-        index = (index + 1) & (dict->capacity - 1);
-    }
-}
-
-static MG_ALWAYS_INLINE bool dict_get_cached_at(VM *vm, ObjDict *dict,
-                                                 ObjString *key,
-                                                 uint32_t slot, Value *out) {
-    DictICEntry *ic = &vm->dict_ic[slot];
-    if (__builtin_expect(ic->dict == dict && ic->key == key &&
-                         ic->version == dict->version &&
-                         ic->entry != NULL, 1)) {
-        DictEntry *entry = ic->entry;
-        if (__builtin_expect(entry->key == OBJ_VAL(key), 1)) {
-            *out = entry->value;
-            return true;
-        }
-    }
-    return dict_get_cached_at_slow(vm, dict, key, slot, out);
-}
-
-static inline bool dict_get_cached(VM *vm, ObjDict *dict, ObjString *key, Value *out) {
-    uint32_t slot = (((uint32_t)(uintptr_t)dict >> 4) ^ key->hash) & (DICT_IC_SIZE - 1);
-    return dict_get_cached_at(vm, dict, key, slot, out);
 }
 
 typedef enum {
@@ -3962,15 +4216,6 @@ propagate:
     return LOCAL_FIELD_UPDATE_PROPAGATE;
 }
 
-static void coroutine_reserve_frames(VM *vm, ObjCoroutine *co, int needed) {
-    if (__builtin_expect(co->frame_capacity >= needed, 1)) return;
-    int capacity = needed < 2 ? 2 : needed * 2;
-    if (capacity > MAX_CALL_FRAMES) capacity = MAX_CALL_FRAMES;
-    co->frames = (CallFrame *)mg_xrealloc(co->frames, sizeof(CallFrame) * (size_t)capacity);
-    vm_track_allocation(vm, sizeof(CallFrame) * (size_t)(capacity - co->frame_capacity));
-    co->frame_capacity = capacity;
-}
-
 /* Room for what runs while a coroutine or a host call has the VM: the saved
    context, and the values a coroutine gives. They are too large for the C
    stack, where nested calls would add up, so they are kept for reuse. */
@@ -3986,13 +4231,25 @@ typedef struct ContextSlot {
     /* The caller's settings while a coroutine runs. */
     bool suppress_error_output;
     bool collect_returns;
+    /* The stack and frames of a host call, kept for the next one. */
+    Value *stack;
+    int stack_capacity;
+    CallFrame *frames;
+    int frame_capacity;
     struct ContextSlot *next_free;
 } ContextSlot;
 
 static ContextSlot *take_context_slot(VM *vm) {
     ContextSlot *slot = vm->free_contexts;
-    if (slot) vm->free_contexts = slot->next_free;
-    else slot = (ContextSlot *)mg_xmalloc(sizeof(ContextSlot));
+    if (slot) {
+        vm->free_contexts = slot->next_free;
+    } else {
+        slot = (ContextSlot *)mg_xmalloc(sizeof(ContextSlot));
+        slot->stack = NULL;
+        slot->stack_capacity = 0;
+        slot->frames = NULL;
+        slot->frame_capacity = 0;
+    }
     slot->produced_count = 0;
     slot->in_loop = false;
     return slot;
@@ -4006,18 +4263,15 @@ static void give_back_context_slot(VM *vm, ContextSlot *slot) {
 static void free_context_slots(VM *vm) {
     while (vm->free_contexts) {
         ContextSlot *next = vm->free_contexts->next_free;
+        free(vm->free_contexts->stack);
+        free(vm->free_contexts->frames);
         free(vm->free_contexts);
         vm->free_contexts = next;
     }
 }
 
-/* Most switches move one frame and at most one value, for which a call to
-   memcpy costs more than the copy. */
-static inline void copy_frames(CallFrame *to, const CallFrame *from, int count) {
-    if (count > 0) to[0] = from[0];
-    if (count > 1) memcpy(to + 1, from + 1, sizeof(CallFrame) * (size_t)(count - 1));
-}
-
+/* Most switches move at most one value, for which a call to memcpy costs more
+   than the copy. */
 static inline void copy_values(Value *to, const Value *from, int count) {
     if (count > 0) to[0] = from[0];
     if (count > 1) memcpy(to + 1, from + 1, sizeof(Value) * (size_t)(count - 1));
@@ -4029,7 +4283,8 @@ static inline void save_calls(VM *vm, SavedVMContext *ctx) {
     ctx->stack_capacity = vm->stack_capacity;
     ctx->stack_size = vm->stack_size;
     ctx->stack_top = vm->stack_top;
-    copy_frames(ctx->frames, vm->frames, vm->frame_count);
+    ctx->frames = vm->frames;
+    ctx->frame_capacity = vm->frame_capacity;
     ctx->frame_count = vm->frame_count;
     ctx->open_upvalues = vm->open_upvalues;
     ctx->current_coroutine = vm->current_coroutine;
@@ -4041,7 +4296,8 @@ static inline void restore_calls(VM *vm, const SavedVMContext *ctx) {
     vm->stack_capacity = ctx->stack_capacity;
     vm->stack_size = ctx->stack_size;
     vm->stack_top = ctx->stack_top;
-    copy_frames(vm->frames, ctx->frames, ctx->frame_count);
+    vm->frames = ctx->frames;
+    vm->frame_capacity = ctx->frame_capacity;
     vm->frame_count = ctx->frame_count;
     vm->open_upvalues = ctx->open_upvalues;
     vm->current_coroutine = ctx->current_coroutine;
@@ -4067,18 +4323,23 @@ static void restore_vm_context(VM *vm, SavedVMContext *ctx) {
     copy_values(vm->native_return_values, ctx->native_return_values, vm->native_return_count);
 }
 
-static void load_coroutine_context(VM *vm, ObjCoroutine *co) {
+/* Returns the frame the coroutine goes on in. */
+static inline CallFrame *load_coroutine_context(VM *vm, ObjCoroutine *co) {
+    CallFrame *running = &co->frames[co->frame_count - 1];
     vm->stack = co->stack;
     vm->stack_capacity = co->stack_capacity;
     vm->stack_size = co->stack_size;
     vm->stack_top = co->stack_top;
-    copy_frames(vm->frames, co->frames, co->frame_count);
+    vm->frames = co->frames;
+    vm->frame_capacity = co->frame_capacity;
     vm->frame_count = co->frame_count;
+    co->frame_count = 0;  /* while it runs, its calls are the VM's */
     vm->open_upvalues = co->open_upvalues;
     vm->current_coroutine = co;
     vm->yield_requested = false;
     vm->yield_count = 0;
     vm->native_return_count = 0;
+    return running;
 }
 
 static void save_coroutine_context(VM *vm, ObjCoroutine *co) {
@@ -4086,8 +4347,8 @@ static void save_coroutine_context(VM *vm, ObjCoroutine *co) {
     co->stack_capacity = vm->stack_capacity;
     co->stack_size = vm->stack_size;
     co->stack_top = vm->stack_top;
-    coroutine_reserve_frames(vm, co, vm->frame_count);
-    copy_frames(co->frames, vm->frames, vm->frame_count);
+    co->frames = vm->frames;
+    co->frame_capacity = vm->frame_capacity;
     co->frame_count = vm->frame_count;
     co->open_upvalues = vm->open_upvalues;
     if (((Obj *)co)->is_old) {
@@ -4101,7 +4362,11 @@ static void save_coroutine_context(VM *vm, ObjCoroutine *co) {
 static void start_coroutine_context(VM *vm, ObjCoroutine *co) {
     ObjFunction *function = co->closure->function;
     int reg_need = function->reg_count > 0 ? function->reg_count : MAX_REGISTERS;
-    coroutine_reserve_frames(vm, co, 1);
+    if (co->frame_capacity == 0) {
+        co->frame_capacity = 2;
+        co->frames = (CallFrame *)mg_xmalloc(sizeof(CallFrame) * 2);
+        vm_track_allocation(vm, sizeof(CallFrame) * 2);
+    }
     co->stack[0] = OBJ_VAL(co->closure);
     co->stack_size = reg_need;
     co->stack_top = reg_need;
@@ -4110,8 +4375,7 @@ static void start_coroutine_context(VM *vm, ObjCoroutine *co) {
     co->frames[0].closure = co->closure;
     co->frames[0].ip = function->chunk.code;
     co->frames[0].slots = co->stack;
-    co->frames[0].call_dest = 0;
-    co->frames[0].expected_returns = 1;
+    co->frames[0].expected_returns = BOTTOM_FRAME;
     co->frames[0].caller_stack_top = 0;
 }
 
@@ -4131,7 +4395,7 @@ static Value native_coroutine_create(VM *vm, int arg_count, Value *args) {
                                  "coroutine.create(fn() ... end)");
     }
     if (!IS_CLOSURE(args[0])) {
-        return argument_type_value(vm, "coroutine.create", "a function", args[0]);
+        return argument_type_value(vm, "coroutine.create", wanted_function(args[0]), args[0]);
     }
     ObjCoroutine *co = new_coroutine(vm, AS_CLOSURE(args[0]));
     return OBJ_VAL(co);
@@ -4167,18 +4431,20 @@ static const char coroutine_depth_message[] =
     "More than %d coroutines are running inside each other.";
 
 /* Gives the VM to a new or suspended coroutine, once the caller's context is in
-   `slot`. stop_coroutine() is the other half. */
-static inline void start_coroutine(VM *vm, ObjCoroutine *co, ContextSlot *slot,
-                                   bool suppress_errors) {
+   `slot`, and returns the frame it goes on in. stop_coroutine() is the other
+   half. */
+static inline CallFrame *start_coroutine(VM *vm, ObjCoroutine *co, ContextSlot *slot,
+                                         bool suppress_errors) {
     if (co->state == COROUTINE_NEW) start_coroutine_context(vm, co);
     vm->saved_contexts = &slot->saved;
     vm->coroutine_depth++;
     co->state = COROUTINE_RUNNING;
-    load_coroutine_context(vm, co);
+    CallFrame *running = load_coroutine_context(vm, co);
     slot->suppress_error_output = vm->suppress_error_output;
     slot->collect_returns = vm->collect_returns;
     if (suppress_errors) vm->suppress_error_output = true;
     vm->collect_returns = false;
+    return running;
 }
 
 /* Keeps the running coroutine's context for its next resume, or ends it. The
@@ -4245,8 +4511,8 @@ static inline ObjCoroutine *coroutine_to_enter(VM *vm, int arg_count, const Valu
     return can_run && vm->coroutine_depth < MG_MAX_COROUTINE_DEPTH ? co : NULL;
 }
 
-static MG_NOINLINE void enter_coroutine(VM *vm, ObjCoroutine *co, int result_base,
-                                        int results_wanted) {
+static MG_NOINLINE CallFrame *enter_coroutine(VM *vm, ObjCoroutine *co, int result_base,
+                                              int results_wanted) {
     ContextSlot *slot = take_context_slot(vm);
     slot->in_loop = true;
     slot->result_base = result_base;
@@ -4256,7 +4522,7 @@ static MG_NOINLINE void enter_coroutine(VM *vm, ObjCoroutine *co, int result_bas
     slot->saved.yield_count = 0;
     slot->saved.native_return_count = 0;
     save_calls(vm, &slot->saved);
-    start_coroutine(vm, co, slot, true);
+    return start_coroutine(vm, co, slot, true);
 }
 
 /* The context the running coroutine was entered from, if the same dispatch
@@ -4267,11 +4533,14 @@ static inline ContextSlot *entered_in_loop(VM *vm) {
 }
 
 /* Goes back from a coroutine entered in the loop, and gives the caller the
-   `count` values it yielded or returned, or true for none. */
-static MG_NOINLINE void leave_coroutine(VM *vm, ContextSlot *slot, CoroutineState state,
-                                        const Value *values, int count) {
+   `count` values it yielded or returned, or true for none. Like
+   enter_coroutine(), it returns the frame to go on in, so that the loop does
+   not wait for the pointers it has just stored in the VM. */
+static MG_NOINLINE CallFrame *leave_coroutine(VM *vm, ContextSlot *slot, CoroutineState state,
+                                              const Value *values, int count) {
     int wanted = slot->results_wanted;
-    Value *results = slot->saved.frames[slot->saved.frame_count - 1].slots + slot->result_base;
+    CallFrame *caller = &slot->saved.frames[slot->saved.frame_count - 1];
+    Value *results = caller->slots + slot->result_base;
     for (int i = 0; i < wanted; i++) {
         results[i] = i < count ? values[i] : NULL_VAL;
     }
@@ -4281,6 +4550,7 @@ static MG_NOINLINE void leave_coroutine(VM *vm, ContextSlot *slot, CoroutineStat
     vm->yield_requested = false;
     vm->yield_count = 0;
     give_back_context_slot(vm, slot);
+    return caller;
 }
 
 /* The same for one that failed: the caller gets null and the error. */
@@ -4335,12 +4605,52 @@ static Value native_coroutine_resume(VM *vm, int arg_count, Value *args) {
     return coroutine_failure_value(vm, coroutine_error);
 }
 
-static inline double number_mod(double a, double b) {
-    return fmod(a, b);
+/* The remainder when `value` is a whole number from 1 to INT32_MAX, which can be
+   divided, and `divisor` is above 0. It is false for anything else, also for a
+   value that is not a double: that is a NaN, which converts to no such number. */
+static MG_ALWAYS_INLINE bool quick_remainder(Value value, int divisor, int32_t *remainder) {
+    double number = AS_DOUBLE(value);
+#if defined(__SSE2__)
+    /* Out of range this gives INT_MIN, where a cast in C is undefined. */
+    int32_t whole = _mm_cvttsd_si32(_mm_set_sd(number));
+#else
+    int32_t whole = number >= 1 && number <= (double)INT32_MAX ? (int32_t)number : 0;
+#endif
+    if (__builtin_expect(whole <= 0, 0)) return false;
+    if (__builtin_expect((double)whole != number, 0)) return false;
+#if defined(__SIZEOF_INT128__) && __SIZEOF_INT128__ >= 16
+    if (__builtin_expect((uint32_t)divisor - 1 < 16, 1)) {
+        uint64_t low = fastmod_reciprocal[divisor] * (uint64_t)(uint32_t)whole;
+        *remainder = (int32_t)(((unsigned __int128)low * (uint32_t)divisor) >> 64);
+        return true;
+    }
+#endif
+    if (divisor <= 0) return false;
+    *remainder = whole % divisor;
+    return true;
 }
 
 static inline double number_mod_i(double a, int b) {
+    int32_t remainder;
+    if (quick_remainder(NUMBER_VAL(a), b, &remainder)) return (double)remainder;
     return fmod(a, (double)b);
+}
+
+/* fmod works bit by bit, so whole numbers are divided when both are exact. A
+   zero keeps its sign in fmod, and is left to it. */
+static inline double number_mod(double a, double b) {
+    if (a >= 1.0 && a <= 9007199254740992.0 && b >= 1.0 && b <= 9007199254740992.0) {
+        int64_t whole = (int64_t)a;
+        int64_t divisor = (int64_t)b;
+        if ((double)whole == a && (double)divisor == b) {
+            /* Many CPUs divide 32 bits much faster than 64. */
+            if (((whole | divisor) >> 32) == 0) {
+                return (double)((uint32_t)whole % (uint32_t)divisor);
+            }
+            return (double)(whole % divisor);
+        }
+    }
+    return fmod(a, b);
 }
 
 static inline Value int_or_number(long long value) {
@@ -4444,6 +4754,19 @@ static MG_NOINLINE int range_step_prepare(VM *vm, Value *regs) {
         regs[4] = NULL_VAL;
         return (by > 0 ? first < last : first > last) || (inclusive && first == last);
     }
+    /* The step must be at least the distance between two numbers of this
+       size, or some steps would not move. */
+    double largest = isinf(last) || fabs(first) > fabs(last) ? fabs(first) : fabs(last);
+    if (last != last || !isfinite(first) || largest - nextafter(largest, 0) > fabs(by)) {
+        char number[48];
+        char step_text[48];
+        format_number(number, sizeof(number), !isfinite(first) || largest == fabs(first) ? first
+                                                                                        : last);
+        format_number(step_text, sizeof(step_text), by);
+        vm_runtime_error(vm, "A range cannot count with the number %s in steps of %s.", number,
+                         step_text);
+        return -1;
+    }
     double count = range_step_count(first, last, by, inclusive);
     if (!(count >= 1.0)) return 0;
     regs[0] = NUMBER_VAL(first);
@@ -4482,6 +4805,13 @@ static MG_NOINLINE int range_step_advance(VM *vm, Value *regs) {
     return 1;
 }
 
+/* == for two registers that are not both doubles. */
+static MG_ALWAYS_INLINE bool registers_equal(Value a, Value b) {
+    if (a == b) return !IS_NAN_NUMBER(a);
+    return ((IS_NUMERIC(a) && IS_NUMERIC(b)) || (IS_STRING(a) && IS_STRING(b))) &&
+           values_equal(a, b);
+}
+
 static MG_ALWAYS_INLINE bool numeric_multiply_values(Value left, Value right,
                                                       Value *result) {
     if (__builtin_expect(IS_NUMBER(left) && IS_NUMBER(right), 1)) {
@@ -4504,8 +4834,9 @@ static MG_ALWAYS_INLINE bool numeric_sum_greater(Value left, Value right,
                                                   int immediate,
                                                   bool inclusive,
                                                   bool *result) {
-    if (__builtin_expect(IS_NUMBER(left) && IS_NUMBER(right), 1)) {
-        double sum = AS_DOUBLE(left) + AS_DOUBLE(right);
+    double sum_of_doubles = AS_DOUBLE(left) + AS_DOUBLE(right);
+    if (__builtin_expect(sum_of_doubles == sum_of_doubles, 1)) {
+        double sum = sum_of_doubles;
         *result = inclusive ? sum >= (double)immediate
                             : sum > (double)immediate;
         return true;
@@ -4657,7 +4988,10 @@ static bool run_hook(VM *vm) {
         vm->frame_count
     };
     vm->hook_running = true;
+    static ObjNative hook_caller;  /* stands for the host's hook */
+    ObjNative *outer = enter_native(vm, vm->calling_native ? vm->calling_native : &hook_caller);
     bool keep_going = vm->hook(vm, &info, vm->hook_userdata);
+    vm->calling_native = outer;
     vm->hook_running = false;
     if (!keep_going && vm->last_error_message[0] == '\0') {
         vm_raise_error(vm, "HookError", "Stopped by the host's hook.");
@@ -4775,12 +5109,10 @@ static InterpretResult run_dispatch_loop(VM *vm) {
     #define K(i)        k[i]
 
     #define SAVE_FRAME()   do { frame->ip = ip; } while(0)
-    #define LOAD_FRAME()   do { frame = &vm->frames[vm->frame_count-1]; \
+    #define LOAD_FRAME()   GO_ON_IN_FRAME(&vm->frames[vm->frame_count-1])
+    #define GO_ON_IN_FRAME(running) do { frame = (running); \
                                 slots = frame->slots; ip = frame->ip; \
                                 k = frame->closure->function->chunk.constants; } while(0)
-    /* Calls and loop back edges count down, and every
-       INTERRUPT_CHECK_INTERVAL of them look for vm.cancel or an expired
-       deadline, so the hot paths never read the clock. */
     /* GETFIELD_PROP and the *LOCAL_FIELD_PROP updates are followed by the
        TESTERRJMP that guards the `?` error path. On success they skip it and
        the error path themselves, so the pair costs one dispatch; on failure
@@ -4790,6 +5122,23 @@ static InterpretResult run_dispatch_loop(VM *vm) {
     #define SKIP_ERROR_TEST() (ip += 1 + MG_FUSED_ERROR_PATH_WORDS)
     #define FAIL_TO_ERROR_TEST(error_value) (R(GET_AsBx_A(*ip)) = (error_value))
 
+    /* Every value that is not a double is a NaN when it is read as one, and a
+       calculation with a NaN gives a NaN. So a result that is a number shows
+       that its operands were doubles, and a comparison that is ordered shows
+       it too. Anything else is left to the code that follows. */
+    #define STORE_IF_NUMBER(reg, calculation) do { \
+        double calculated = (calculation); \
+        if (__builtin_expect(calculated == calculated, 1)) { \
+            R(reg) = NUMBER_VAL(calculated); \
+            DISPATCH(); \
+        } \
+    } while(0)
+    #define ORDERED_DOUBLES(a, b) \
+        __builtin_expect(!__builtin_isunordered(AS_DOUBLE(a), AS_DOUBLE(b)), 1)
+
+    /* Calls and loop back edges count down, and every
+       INTERRUPT_CHECK_INTERVAL of them look for vm.cancel or an expired
+       deadline, so the hot paths never read the clock. */
     #define CHECK_INTERRUPT() do { \
         if (__builtin_expect(--interrupt_counter <= 0, 0)) { \
             SAVE_FRAME(); \
@@ -4832,7 +5181,7 @@ static InterpretResult run_dispatch_loop(VM *vm) {
     }                                                                                    \
     if (_ret_count == 1) {                                                               \
         Value _result = R(_first);                                                       \
-        int _call_dest = frame->call_dest;                                               \
+        Value *_dest = slots;                                                            \
         int _expected = frame->expected_returns;                                         \
         frame = &vm->frames[vm->frame_count - 1];                                        \
         slots = frame->slots;                                                            \
@@ -4840,9 +5189,9 @@ static InterpretResult run_dispatch_loop(VM *vm) {
         k = frame->closure->function->chunk.constants;                                   \
         vm->stack_top = _return_caller_top;                                              \
         if (_expected > 0) {                                                             \
-            slots[_call_dest] = _result;                                                 \
+            _dest[0] = _result;                                                          \
             for (int _i = 1; _i < _expected; _i++) {                                     \
-                slots[_call_dest + _i] = NULL_VAL;                                       \
+                _dest[_i] = NULL_VAL;                                                    \
             }                                                                            \
         }                                                                                \
         DISPATCH();                                                                      \
@@ -4852,16 +5201,16 @@ static InterpretResult run_dispatch_loop(VM *vm) {
         _ret_vals[_i] = R(_first + _i);                                                   \
     }                                                                                    \
     {                                                                                    \
-        int _call_dest = frame->call_dest;                                               \
+        Value *_dest = slots;                                                            \
         int _expected = frame->expected_returns;                                         \
         LOAD_FRAME();                                                                    \
         vm->stack_top = _return_caller_top;                                              \
         int _write_count = (_ret_count < _expected) ? _ret_count : _expected;            \
         for (int _i = 0; _i < _write_count; _i++) {                                      \
-            R(_call_dest + _i) = _ret_vals[_i];                                          \
+            _dest[_i] = _ret_vals[_i];                                                   \
         }                                                                                \
         for (int _i = _write_count; _i < _expected; _i++) {                              \
-            R(_call_dest + _i) = NULL_VAL;                                               \
+            _dest[_i] = NULL_VAL;                                                        \
         }                                                                                \
     }                                                                                    \
     DISPATCH();                                                                          \
@@ -4972,24 +5321,13 @@ LBL_MOVE: {
 LBL_GETGLOBAL: {
     Instruction inst = READ_INST();
     ObjString *name = AS_STRING(K(GET_Bx(inst)));
-    /* Check inline cache first (O(1) pointer comparison) */
-    uint32_t ic_slot = ((uint32_t)(uintptr_t)name) >> 4 & (GLOBAL_IC_SIZE - 1);
-    GlobalICEntry *ic = &vm->global_ic[ic_slot];
-    if (ic->name == name) {
-        R(GET_A(inst)) = ic->value;
-        DISPATCH();
-    }
-    /* IC miss: fall back to hash table */
-    Value value;
-    if (!table_get(&vm->globals, name, &value)) {
+    TableEntry *entry = global_entry(vm, name);
+    if (__builtin_expect(!entry, 0)) {
         SAVE_FRAME();
         undefined_global_error(vm, name);
         return INTERPRET_RUNTIME_ERROR;
     }
-    /* Populate IC */
-    ic->name = name;
-    ic->value = value;
-    R(GET_A(inst)) = value;
+    R(GET_A(inst)) = entry->value;
     DISPATCH();
 }
 
@@ -4999,12 +5337,9 @@ LBL_GETGLOBAL: {
 LBL_SETGLOBAL: {
     Instruction inst = READ_INST();
     ObjString *name = AS_STRING(K(GET_Bx(inst)));
-    Value val = R(GET_A(inst));
-    table_set(&vm->globals, name, val);
-    /* Update inline cache */
-    uint32_t ic_slot = ((uint32_t)(uintptr_t)name) >> 4 & (GLOBAL_IC_SIZE - 1);
-    vm->global_ic[ic_slot].name = name;
-    vm->global_ic[ic_slot].value = val;
+    TableEntry *entry = global_entry(vm, name);
+    if (__builtin_expect(entry != NULL, 1)) entry->value = R(GET_A(inst));
+    else table_set(&vm->globals, name, R(GET_A(inst)));
     DISPATCH();
 }
 
@@ -5037,9 +5372,8 @@ LBL_ADD: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
-        R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) + AS_DOUBLE(vc));
-    } else if (IS_INT(vb) && IS_INT(vc)) {
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(vb) + AS_DOUBLE(vc));
+    if (IS_INT(vb) && IS_INT(vc)) {
         R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) + AS_NUMBER(vc));
@@ -5064,9 +5398,8 @@ op_name: {                                                                 \
     Instruction inst = READ_INST();                                        \
     Value vb = R(GET_B(inst));                                             \
     Value vc = R(GET_C(inst));                                             \
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {     \
-        R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator AS_DOUBLE(vc)); \
-    } else if (IS_INT(vb) && IS_INT(vc)) {                   \
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(vb) operator AS_DOUBLE(vc));    \
+    if (IS_INT(vb) && IS_INT(vc)) {                   \
         R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)AS_INT(vc)); \
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator AS_NUMBER(vc)); \
@@ -5083,9 +5416,8 @@ op_name: {                                                                 \
     Instruction inst = READ_INST();                                        \
     Value vb = R(GET_B(inst));                                             \
     Value vc = R(GET_C(inst));                                             \
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {             \
-        R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator AS_DOUBLE(vc)); \
-    } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(vb) operator AS_DOUBLE(vc));    \
+    if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator AS_NUMBER(vc)); \
     } else {                                                               \
         SAVE_FRAME();                                                      \
@@ -5107,6 +5439,7 @@ LBL_MUL: {
     Value left = R(GET_B(inst));
     Value right = R(GET_C(inst));
     Value product;
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(left) * AS_DOUBLE(right));
     if (!numeric_multiply_values(left, right, &product)) {
         SAVE_FRAME();
         operand_type_error(vm, false, left, right);
@@ -5126,10 +5459,10 @@ BINARY_NUM_OP(LBL_DIV, /)
 LBL_MOD: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst)), vc = R(GET_C(inst));
-    if (IS_INT(vb) && IS_INT(vc) && AS_INT(vc) != 0) {
+    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
+        R(GET_A(inst)) = NUMBER_VAL(number_mod(AS_DOUBLE(vb), AS_DOUBLE(vc)));
+    } else if (IS_INT(vb) && IS_INT(vc) && AS_INT(vc) != 0) {
         R(GET_A(inst)) = INT_VAL(int32_mod_nonzero(AS_INT(vb), AS_INT(vc)));
-    } else if (IS_NUMBER(vb) && IS_NUMBER(vc)) {
-        R(GET_A(inst)) = NUMBER_VAL(number_mod(AS_NUMBER(vb), AS_NUMBER(vc)));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         R(GET_A(inst)) = NUMBER_VAL(number_mod(AS_NUMBER(vb), AS_NUMBER(vc)));
     } else {
@@ -5166,9 +5499,8 @@ op_name: {                                                                 \
     Instruction inst = READ_INST();                                        \
     Value vb = R(GET_B(inst));                                             \
     Value vc = K(GET_C(inst));                                             \
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {     \
-        R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator AS_DOUBLE(vc)); \
-    } else if (IS_INT(vb) && IS_INT(vc)) {                   \
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(vb) operator AS_DOUBLE(vc));    \
+    if (IS_INT(vb) && IS_INT(vc)) {                   \
         R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)AS_INT(vc)); \
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator AS_NUMBER(vc)); \
@@ -5187,9 +5519,8 @@ op_name: {                                                                 \
     Instruction inst = READ_INST();                                        \
     Value vb = R(GET_B(inst));                                             \
     Value vc = K(GET_C(inst));                                             \
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {             \
-        R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator AS_DOUBLE(vc)); \
-    } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(vb) operator AS_DOUBLE(vc));    \
+    if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {                         \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator AS_NUMBER(vc)); \
     } else {                                                               \
         SAVE_FRAME();                                                      \
@@ -5240,9 +5571,8 @@ op_name: {                                                                \
     Instruction inst = READ_INST();                                       \
     Value vb = R(GET_B(inst));                                            \
     int imm = GET_sC(inst);                                                \
-    if (__builtin_expect(IS_NUMBER(vb), 1)) {                     \
-        R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator (double)imm); \
-    } else if (IS_INT(vb)) {                                \
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(vb) operator (double)imm);     \
+    if (IS_INT(vb)) {                                \
         R(GET_A(inst)) = int_or_number((long long)AS_INT(vb) operator (long long)imm); \
     } else if (IS_NUMERIC(vb)) {                                          \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator (double)imm);  \
@@ -5258,9 +5588,8 @@ op_name: {                                                                \
 op_name: {                                                                \
     Instruction inst = READ_INST();                                       \
     Value vb = R(GET_B(inst));                                            \
-    if (__builtin_expect(IS_NUMBER(vb), 1)) {                             \
-        R(GET_A(inst)) = NUMBER_VAL(AS_DOUBLE(vb) operator (double)GET_sC(inst)); \
-    } else if (IS_NUMERIC(vb)) {                                          \
+    STORE_IF_NUMBER(GET_A(inst), AS_DOUBLE(vb) operator (double)GET_sC(inst)); \
+    if (IS_NUMERIC(vb)) {                                          \
         R(GET_A(inst)) = NUMBER_VAL(AS_NUMBER(vb) operator (double)GET_sC(inst)); \
     } else {                                                              \
         SAVE_FRAME();                                                     \
@@ -5286,9 +5615,8 @@ LBL_MULI: {
     int dest = (int)GET_A(inst);
     Value value = R(GET_B(inst));
     int immediate = GET_sC(inst);
-    if (__builtin_expect(IS_NUMBER(value), 1)) {
-        R(dest) = NUMBER_VAL(AS_DOUBLE(value) * (double)immediate);
-    } else if (IS_INT(value)) {
+    STORE_IF_NUMBER(dest, AS_DOUBLE(value) * (double)immediate);
+    if (IS_INT(value)) {
         R(dest) = int_or_number((long long)AS_INT(value) *
                                 (long long)immediate);
     } else if (IS_NUMERIC(value)) {
@@ -5311,10 +5639,13 @@ LBL_MODI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
     int imm = GET_sC(inst);
-    if (__builtin_expect(IS_INT(vb) && imm != 0, 1)) {
+    int32_t remainder;
+    if (__builtin_expect(quick_remainder(vb, imm, &remainder), 1)) {
+        R(GET_A(inst)) = NUMBER_VAL((double)remainder);
+        DISPATCH();
+    }
+    if (IS_INT(vb) && imm != 0) {
         R(GET_A(inst)) = INT_VAL(int32_mod_immediate_nonzero(AS_INT(vb), imm));
-    } else if (__builtin_expect(IS_NUMBER(vb), 1)) {
-        R(GET_A(inst)) = NUMBER_VAL(number_mod_i(AS_DOUBLE(vb), GET_sC(inst)));
     } else if (IS_NUMERIC(vb)) {
         R(GET_A(inst)) = NUMBER_VAL(number_mod_i(AS_NUMBER(vb), GET_sC(inst)));
     } else {
@@ -5339,10 +5670,10 @@ LBL_EQ: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
-    bool equal = vb == vc ? !IS_NAN_NUMBER(vb) :
-        (((IS_NUMERIC(vb) && IS_NUMERIC(vc)) || (IS_STRING(vb) && IS_STRING(vc))) &&
-         values_equal(vb, vc));
-    STORE_COMPARISON_RESULT(inst, equal);
+    if (ORDERED_DOUBLES(vb, vc)) {
+        STORE_COMPARISON_RESULT(inst, AS_DOUBLE(vb) == AS_DOUBLE(vc));
+    }
+    STORE_COMPARISON_RESULT(inst, registers_equal(vb, vc));
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5352,10 +5683,10 @@ LBL_NEQ: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
-    bool equal = vb == vc ? !IS_NAN_NUMBER(vb) :
-        (((IS_NUMERIC(vb) && IS_NUMERIC(vc)) || (IS_STRING(vb) && IS_STRING(vc))) &&
-         values_equal(vb, vc));
-    STORE_COMPARISON_RESULT(inst, !equal);
+    if (ORDERED_DOUBLES(vb, vc)) {
+        STORE_COMPARISON_RESULT(inst, AS_DOUBLE(vb) != AS_DOUBLE(vc));
+    }
+    STORE_COMPARISON_RESULT(inst, !registers_equal(vb, vc));
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5366,14 +5697,15 @@ LBL_LT: {
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
     bool less;
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
+    if (ORDERED_DOUBLES(vb, vc)) {
         less = AS_DOUBLE(vb) < AS_DOUBLE(vc);
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         less = AS_NUMBER(vb) < AS_NUMBER(vc);
     } else {
         SAVE_FRAME();
-        operand_type_error(vm, true, vb, vc);
-        return INTERPRET_RUNTIME_ERROR;
+        int holds = compare_operands(vm, vb, vc, false);
+        if (holds < 0) return INTERPRET_RUNTIME_ERROR;
+        less = holds;
     }
     STORE_COMPARISON_RESULT(inst, less);
 }
@@ -5386,14 +5718,15 @@ LBL_LE: {
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
     bool less_equal;
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
+    if (ORDERED_DOUBLES(vb, vc)) {
         less_equal = AS_DOUBLE(vb) <= AS_DOUBLE(vc);
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         less_equal = AS_NUMBER(vb) <= AS_NUMBER(vc);
     } else {
         SAVE_FRAME();
-        operand_type_error(vm, true, vb, vc);
-        return INTERPRET_RUNTIME_ERROR;
+        int holds = compare_operands(vm, vb, vc, true);
+        if (holds < 0) return INTERPRET_RUNTIME_ERROR;
+        less_equal = holds;
     }
     STORE_COMPARISON_RESULT(inst, less_equal);
 }
@@ -5404,8 +5737,8 @@ LBL_LE: {
 LBL_EQI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    R(GET_A(inst)) = BOOL_VAL(IS_INT(vb) ? AS_INT(vb) == GET_sC(inst) :
-        (IS_NUMBER(vb) && AS_DOUBLE(vb) == (double)GET_sC(inst)));
+    int imm = GET_sC(inst);
+    R(GET_A(inst)) = BOOL_VAL(vb == INT_VAL(imm) || AS_DOUBLE(vb) == (double)imm);
     DISPATCH();
 }
 
@@ -5415,8 +5748,8 @@ LBL_EQI: {
 LBL_NEQI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    R(GET_A(inst)) = BOOL_VAL(IS_INT(vb) ? AS_INT(vb) != GET_sC(inst) :
-        (!IS_NUMBER(vb) || AS_DOUBLE(vb) != (double)GET_sC(inst)));
+    int imm = GET_sC(inst);
+    R(GET_A(inst)) = BOOL_VAL(vb != INT_VAL(imm) && AS_DOUBLE(vb) != (double)imm);
     DISPATCH();
 }
 
@@ -5426,10 +5759,12 @@ LBL_NEQI: {
 LBL_LTI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (ORDERED_DOUBLES(vb, vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) < (double)GET_sC(inst));
     } else if (IS_INT(vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) < GET_sC(inst));
+    } else if (IS_NUMBER(vb)) {
+        R(GET_A(inst)) = FALSE_VAL;
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5444,10 +5779,12 @@ LBL_LTI: {
 LBL_LEI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (ORDERED_DOUBLES(vb, vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) <= (double)GET_sC(inst));
     } else if (IS_INT(vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) <= GET_sC(inst));
+    } else if (IS_NUMBER(vb)) {
+        R(GET_A(inst)) = FALSE_VAL;
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5462,10 +5799,12 @@ LBL_LEI: {
 LBL_GTI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (ORDERED_DOUBLES(vb, vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) > (double)GET_sC(inst));
     } else if (IS_INT(vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) > GET_sC(inst));
+    } else if (IS_NUMBER(vb)) {
+        R(GET_A(inst)) = FALSE_VAL;
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5480,10 +5819,12 @@ LBL_GTI: {
 LBL_GEI: {
     Instruction inst = READ_INST();
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(vb), 1)) {
+    if (ORDERED_DOUBLES(vb, vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_DOUBLE(vb) >= (double)GET_sC(inst));
     } else if (IS_INT(vb)) {
         R(GET_A(inst)) = BOOL_VAL(AS_INT(vb) >= GET_sC(inst));
+    } else if (IS_NUMBER(vb)) {
+        R(GET_A(inst)) = FALSE_VAL;
     } else {
         SAVE_FRAME();
         operand_type_error(vm, true, vb, INT_VAL(GET_sC(inst)));
@@ -5509,8 +5850,8 @@ LBL_GEI: {
 LBL_EQI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    INLINE_TEST_RESULT(IS_INT(value) ? AS_INT(value) == GET_sB(inst) :
-        (IS_NUMBER(value) && AS_DOUBLE(value) == (double)GET_sB(inst)));
+    int imm = GET_sB(inst);
+    INLINE_TEST_RESULT(value == INT_VAL(imm) || AS_DOUBLE(value) == (double)imm);
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5519,8 +5860,8 @@ LBL_EQI_TEST: {
 LBL_NEQI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    INLINE_TEST_RESULT(IS_INT(value) ? AS_INT(value) != GET_sB(inst) :
-        (!IS_NUMBER(value) || AS_DOUBLE(value) != (double)GET_sB(inst)));
+    int imm = GET_sB(inst);
+    INLINE_TEST_RESULT(value != INT_VAL(imm) && AS_DOUBLE(value) != (double)imm);
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5529,12 +5870,13 @@ LBL_NEQI_TEST: {
 LBL_LTI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_NUMBER(value), 1)) {
+    if (ORDERED_DOUBLES(value, value)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) < (double)GET_sB(inst));
     }
     if (IS_INT(value)) {
         INLINE_TEST_RESULT(AS_INT(value) < GET_sB(inst));
     }
+    if (IS_NUMBER(value)) INLINE_TEST_RESULT(false);
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
     return INTERPRET_RUNTIME_ERROR;
@@ -5546,12 +5888,13 @@ LBL_LTI_TEST: {
 LBL_LEI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_NUMBER(value), 1)) {
+    if (ORDERED_DOUBLES(value, value)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) <= (double)GET_sB(inst));
     }
     if (IS_INT(value)) {
         INLINE_TEST_RESULT(AS_INT(value) <= GET_sB(inst));
     }
+    if (IS_NUMBER(value)) INLINE_TEST_RESULT(false);
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
     return INTERPRET_RUNTIME_ERROR;
@@ -5563,12 +5906,13 @@ LBL_LEI_TEST: {
 LBL_GTI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_NUMBER(value), 1)) {
+    if (ORDERED_DOUBLES(value, value)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) > (double)GET_sB(inst));
     }
     if (IS_INT(value)) {
         INLINE_TEST_RESULT(AS_INT(value) > GET_sB(inst));
     }
+    if (IS_NUMBER(value)) INLINE_TEST_RESULT(false);
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
     return INTERPRET_RUNTIME_ERROR;
@@ -5580,12 +5924,13 @@ LBL_GTI_TEST: {
 LBL_GEI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
-    if (__builtin_expect(IS_NUMBER(value), 1)) {
+    if (ORDERED_DOUBLES(value, value)) {
         INLINE_TEST_RESULT(AS_DOUBLE(value) >= (double)GET_sB(inst));
     }
     if (IS_INT(value)) {
         INLINE_TEST_RESULT(AS_INT(value) >= GET_sB(inst));
     }
+    if (IS_NUMBER(value)) INLINE_TEST_RESULT(false);
     SAVE_FRAME();
     operand_type_error(vm, true, value, INT_VAL(GET_sB(inst)));
     return INTERPRET_RUNTIME_ERROR;
@@ -5598,13 +5943,13 @@ LBL_MODI_EQI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
     int divisor = GET_sB(inst);
-    if (__builtin_expect(IS_INT(value) && divisor != 0, 1)) {
+    int32_t remainder;
+    if (__builtin_expect(quick_remainder(value, divisor, &remainder), 1)) {
+        INLINE_TEST_RESULT(remainder == GET_sC(inst));
+    }
+    if (IS_INT(value) && divisor != 0) {
         INLINE_TEST_RESULT(
             int32_mod_immediate_nonzero(AS_INT(value), divisor) == GET_sC(inst));
-    }
-    if (__builtin_expect(IS_NUMBER(value), 1)) {
-        double mod = number_mod_i(AS_DOUBLE(value), divisor);
-        INLINE_TEST_RESULT(mod == (double)GET_sC(inst));
     }
     if (IS_NUMERIC(value)) {
         double mod = number_mod_i(AS_NUMBER(value), divisor);
@@ -5622,13 +5967,13 @@ LBL_MODI_NEQI_TEST: {
     Instruction inst = READ_INST();
     Value value = R(GET_A(inst));
     int divisor = GET_sB(inst);
-    if (__builtin_expect(IS_INT(value) && divisor != 0, 1)) {
+    int32_t remainder;
+    if (__builtin_expect(quick_remainder(value, divisor, &remainder), 1)) {
+        INLINE_TEST_RESULT(remainder != GET_sC(inst));
+    }
+    if (IS_INT(value) && divisor != 0) {
         INLINE_TEST_RESULT(
             int32_mod_immediate_nonzero(AS_INT(value), divisor) != GET_sC(inst));
-    }
-    if (__builtin_expect(IS_NUMBER(value), 1)) {
-        double mod = number_mod_i(AS_DOUBLE(value), divisor);
-        INLINE_TEST_RESULT(mod != (double)GET_sC(inst));
     }
     if (IS_NUMERIC(value)) {
         double mod = number_mod_i(AS_NUMBER(value), divisor);
@@ -5646,10 +5991,10 @@ LBL_EQ_TEST: {
     Instruction inst = READ_INST();
     Value va = R(GET_A(inst));
     Value vb = R(GET_B(inst));
-    bool equal = va == vb ? !IS_NAN_NUMBER(va) :
-        (((IS_NUMERIC(va) && IS_NUMERIC(vb)) || (IS_STRING(va) && IS_STRING(vb))) &&
-         values_equal(va, vb));
-    INLINE_TEST_RESULT(equal);
+    if (ORDERED_DOUBLES(va, vb)) {
+        INLINE_TEST_RESULT(AS_DOUBLE(va) == AS_DOUBLE(vb));
+    }
+    INLINE_TEST_RESULT(registers_equal(va, vb));
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5659,10 +6004,10 @@ LBL_NEQ_TEST: {
     Instruction inst = READ_INST();
     Value va = R(GET_A(inst));
     Value vb = R(GET_B(inst));
-    bool equal = va == vb ? !IS_NAN_NUMBER(va) :
-        (((IS_NUMERIC(va) && IS_NUMERIC(vb)) || (IS_STRING(va) && IS_STRING(vb))) &&
-         values_equal(va, vb));
-    INLINE_TEST_RESULT(!equal);
+    if (ORDERED_DOUBLES(va, vb)) {
+        INLINE_TEST_RESULT(AS_DOUBLE(va) != AS_DOUBLE(vb));
+    }
+    INLINE_TEST_RESULT(!registers_equal(va, vb));
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5672,15 +6017,16 @@ LBL_LT_TEST: {
     Instruction inst = READ_INST();
     Value va = R(GET_A(inst));
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(va) && IS_NUMBER(vb), 1)) {
+    if (ORDERED_DOUBLES(va, vb)) {
         INLINE_TEST_RESULT(AS_DOUBLE(va) < AS_DOUBLE(vb));
     }
     if (IS_NUMERIC(va) && IS_NUMERIC(vb)) {
         INLINE_TEST_RESULT(AS_NUMBER(va) < AS_NUMBER(vb));
     }
     SAVE_FRAME();
-    operand_type_error(vm, true, va, vb);
-    return INTERPRET_RUNTIME_ERROR;
+    int holds = compare_operands(vm, va, vb, false);
+    if (holds < 0) return INTERPRET_RUNTIME_ERROR;
+    INLINE_TEST_RESULT(holds);
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -5690,15 +6036,16 @@ LBL_LE_TEST: {
     Instruction inst = READ_INST();
     Value va = R(GET_A(inst));
     Value vb = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(va) && IS_NUMBER(vb), 1)) {
+    if (ORDERED_DOUBLES(va, vb)) {
         INLINE_TEST_RESULT(AS_DOUBLE(va) <= AS_DOUBLE(vb));
     }
     if (IS_NUMERIC(va) && IS_NUMERIC(vb)) {
         INLINE_TEST_RESULT(AS_NUMBER(va) <= AS_NUMBER(vb));
     }
     SAVE_FRAME();
-    operand_type_error(vm, true, va, vb);
-    return INTERPRET_RUNTIME_ERROR;
+    int holds = compare_operands(vm, va, vb, true);
+    if (holds < 0) return INTERPRET_RUNTIME_ERROR;
+    INLINE_TEST_RESULT(holds);
 }
 
 /* --- Logical --- */
@@ -5774,15 +6121,6 @@ LBL_TOSTRING: {
         R(GET_A(inst)) = val;
         DISPATCH();
     }
-    if (IS_INT(val)) {
-        int32_t num = AS_INT(val);
-        if ((uint32_t)num < INT_STR_CACHE_SIZE &&
-            vm->int_str_cache != NULL &&
-            vm->int_str_cache[num] != NULL) {
-            R(GET_A(inst)) = OBJ_VAL(vm->int_str_cache[num]);
-            DISPATCH();
-        }
-    }
     SAVE_FRAME();
     R(GET_A(inst)) = value_to_string(vm, val);
     if (vm->last_error_message[0] != '\0') return INTERPRET_RUNTIME_ERROR;
@@ -5796,14 +6134,17 @@ LBL_TOSTRING: {
 LBL_LEN: {
     Instruction inst = READ_INST();
     Value value = R(GET_B(inst));
-    if (IS_STRING(value)) {
-        R(GET_A(inst)) = INT_VAL(AS_STRING(value)->length);
-    } else if (IS_ARRAY(value)) {
-        R(GET_A(inst)) = INT_VAL(AS_ARRAY(value)->count);
-    } else if (IS_DICT(value)) {
-        R(GET_A(inst)) = INT_VAL(AS_DICT(value)->count);
+    int types = GET_C(inst);
+    if (IS_STRING(value) && (types & MG_LEN_STRING)) {
+        R(GET_A(inst)) = NUMBER_VAL((double)AS_STRING(value)->length);
+    } else if (IS_ARRAY(value) && (types & MG_LEN_ARRAY)) {
+        R(GET_A(inst)) = NUMBER_VAL((double)AS_ARRAY(value)->count);
+    } else if (IS_DICT(value) && (types & MG_LEN_DICT)) {
+        R(GET_A(inst)) = NUMBER_VAL((double)AS_DICT(value)->count);
     } else {
-        R(GET_A(inst)) = NULL_VAL;
+        SAVE_FRAME();
+        len_type_error(vm, types, value);
+        return INTERPRET_RUNTIME_ERROR;
     }
     DISPATCH();
 }
@@ -5867,50 +6208,18 @@ LBL_FORPREP: {
     int a = GET_A(inst);
     Value iter = R(a);
     Value limit = R(a + 1);
-    if (__builtin_expect(IS_INT(iter) && IS_INT(limit), 1)) {
-        /* The counter starts one below the start, which needs a double
-           below the lowest int. */
-        if (__builtin_expect(AS_INT(iter) == INT32_MIN, 0)) {
-            R(a) = NUMBER_VAL((double)INT32_MIN - 1.0);
-            R(a + 1) = NUMBER_VAL((double)AS_INT(limit));
+    if (__builtin_expect(IS_NUMERIC(iter) && IS_NUMERIC(limit), 1)) {
+        if (__builtin_expect(!range_can_count(AS_NUMBER(iter), AS_NUMBER(limit)), 0)) {
+            SAVE_FRAME();
+            range_size_error(vm, AS_NUMBER(iter), AS_NUMBER(limit));
+            return INTERPRET_RUNTIME_ERROR;
+        }
+        double before = AS_NUMBER(iter) - 1.0;
+        if (__builtin_expect(before + 1.0 != AS_NUMBER(iter), 0)) {
+            ip = range_fraction_start(&R(a), ip);
             DISPATCH();
         }
-        R(a) = INT_VAL(AS_INT(iter) - 1);
-    } else if (__builtin_expect(IS_NUMBER(iter) && IS_NUMBER(limit), 1) ||
-               (IS_NUMERIC(iter) && IS_NUMERIC(limit))) {
-        double iter_num = AS_NUMBER(iter);
-        double limit_num = AS_NUMBER(limit);
-        if (iter_num >= (double)INT32_MIN + 1.0 && iter_num <= (double)INT32_MAX &&
-            limit_num >= (double)INT32_MIN && limit_num <= (double)INT32_MAX) {
-            int32_t iter_int = (int32_t)iter_num;
-            int32_t limit_int = (int32_t)limit_num;
-            if ((double)iter_int == iter_num && (double)limit_int == limit_num) {
-                R(a) = INT_VAL(iter_int - 1);
-                R(a + 1) = INT_VAL(limit_int);
-                DISPATCH();
-            }
-        }
-        R(a) = NUMBER_VAL(iter_num - 1.0);
-        R(a + 1) = NUMBER_VAL(limit_num);
-    } else {
-        SAVE_FRAME();
-        range_bounds_error(vm, R(a), R(a + 1));
-        return INTERPRET_RUNTIME_ERROR;
-    }
-    DISPATCH();
-}
-
-#if !defined(__GNUC__) && !defined(__clang__)
-    case OP_FORPREP_NUM:
-#endif
-LBL_FORPREP_NUM: {
-    CHECK_INTERRUPT();
-    Instruction inst = READ_INST();
-    int a = GET_A(inst);
-    Value iter = R(a);
-    Value limit = R(a + 1);
-    if (__builtin_expect(IS_NUMERIC(iter) && IS_NUMERIC(limit), 1)) {
-        R(a) = NUMBER_VAL(AS_NUMBER(iter) - 1.0);
+        R(a) = NUMBER_VAL(before);
         R(a + 1) = NUMBER_VAL(AS_NUMBER(limit));
     } else {
         SAVE_FRAME();
@@ -5926,26 +6235,14 @@ LBL_FORPREP_NUM: {
 LBL_FORLOOP: {
     Instruction inst = READ_INST();
     int a = GET_AsBx_A(inst);
-    Value iter_val = R(a);
-    Value limit_val = R(a + 1);
-    if (__builtin_expect(IS_INT(iter_val) && IS_INT(limit_val), 1)) {
-        int64_t next = (int64_t)AS_INT(iter_val) + 1;
-        if (next < AS_INT(limit_val)) {
-            R(a) = INT_VAL((int32_t)next);
-            CHECK_INTERRUPT();
-            ip += GET_AsBx_sBx(inst);
-            DISPATCH();
-        }
+    double next = AS_DOUBLE(R(a)) + 1.0;
+    if (__builtin_expect(next < AS_DOUBLE(R(a + 1)), 1)) {
+        R(a) = NUMBER_VAL(next);
+        CHECK_INTERRUPT();
+        ip += GET_AsBx_sBx(inst);
         DISPATCH();
     }
-    if (__builtin_expect(IS_NUMBER(iter_val) && IS_NUMBER(limit_val), 1)) {
-        double next = AS_DOUBLE(iter_val) + 1.0;
-        if (next < AS_DOUBLE(limit_val)) {
-            R(a) = NUMBER_VAL(next);
-            goto range_loop_back;
-        }
-        DISPATCH();
-    }
+    if (IS_NUMBER(R(a))) DISPATCH();
     SAVE_FRAME();
     int go = range_loop_advance(vm, &R(a), false);
     if (go < 0) return INTERPRET_RUNTIME_ERROR;
@@ -5959,26 +6256,14 @@ LBL_FORLOOP: {
 LBL_FORLOOP_INC: {
     Instruction inst = READ_INST();
     int a = GET_AsBx_A(inst);
-    Value iter_val = R(a);
-    Value limit_val = R(a + 1);
-    if (__builtin_expect(IS_INT(iter_val) && IS_INT(limit_val), 1)) {
-        int64_t next = (int64_t)AS_INT(iter_val) + 1;
-        if (next <= AS_INT(limit_val)) {
-            R(a) = INT_VAL((int32_t)next);
-            CHECK_INTERRUPT();
-            ip += GET_AsBx_sBx(inst);
-            DISPATCH();
-        }
+    double next = AS_DOUBLE(R(a)) + 1.0;
+    if (__builtin_expect(next <= AS_DOUBLE(R(a + 1)), 1)) {
+        R(a) = NUMBER_VAL(next);
+        CHECK_INTERRUPT();
+        ip += GET_AsBx_sBx(inst);
         DISPATCH();
     }
-    if (__builtin_expect(IS_NUMBER(iter_val) && IS_NUMBER(limit_val), 1)) {
-        double next = AS_DOUBLE(iter_val) + 1.0;
-        if (next <= AS_DOUBLE(limit_val)) {
-            R(a) = NUMBER_VAL(next);
-            goto range_loop_back;
-        }
-        DISPATCH();
-    }
+    if (IS_NUMBER(R(a))) DISPATCH();
     SAVE_FRAME();
     int go = range_loop_advance(vm, &R(a), true);
     if (go < 0) return INTERPRET_RUNTIME_ERROR;
@@ -5987,51 +6272,13 @@ LBL_FORLOOP_INC: {
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
-    case OP_FORLOOP_NUM:
+    case OP_JMP_FORLOOP:
 #endif
-LBL_FORLOOP_NUM: {
-    Instruction inst = READ_INST();
-    int a = GET_AsBx_A(inst);
-    Value iter_val = R(a);
-    if (__builtin_expect(IS_NUMBER(iter_val), 1)) {
-        double next = AS_DOUBLE(iter_val) + 1.0;
-        if (next < AS_DOUBLE(R(a + 1))) {
-            R(a) = NUMBER_VAL(next);
-            CHECK_INTERRUPT();
-            ip += GET_AsBx_sBx(inst);
-            DISPATCH();
-        }
-        DISPATCH();
-    }
-    SAVE_FRAME();
-    int go = range_loop_advance(vm, &R(a), false);
-    if (go < 0) return INTERPRET_RUNTIME_ERROR;
-    if (go) goto range_loop_back;
-    DISPATCH();
-}
-
-#if !defined(__GNUC__) && !defined(__clang__)
-    case OP_FORLOOP_INC_NUM:
-#endif
-LBL_FORLOOP_INC_NUM: {
-    Instruction inst = READ_INST();
-    int a = GET_AsBx_A(inst);
-    Value iter_val = R(a);
-    if (__builtin_expect(IS_NUMBER(iter_val), 1)) {
-        double next = AS_DOUBLE(iter_val) + 1.0;
-        if (next <= AS_DOUBLE(R(a + 1))) {
-            R(a) = NUMBER_VAL(next);
-            CHECK_INTERRUPT();
-            ip += GET_AsBx_sBx(inst);
-            DISPATCH();
-        }
-        DISPATCH();
-    }
-    SAVE_FRAME();
-    int go = range_loop_advance(vm, &R(a), true);
-    if (go < 0) return INTERPRET_RUNTIME_ERROR;
-    if (go) goto range_loop_back;
-    DISPATCH();
+LBL_JMP_FORLOOP: {
+    /* It ends in the FORLOOP's own code, so that the two stay the same. */
+    ip += 1 + GET_sBx(*ip);
+    if (GET_OPCODE(*ip) == OP_FORLOOP) goto LBL_FORLOOP;
+    goto LBL_FORLOOP_INC;
 }
 
 #if !defined(__GNUC__) && !defined(__clang__)
@@ -6115,22 +6362,21 @@ LBL_CLOSURE: {
         call_arity_error(vm, call_fn__, call_arg_count__);                      \
         return INTERPRET_RUNTIME_ERROR;                                         \
     }                                                                           \
-    if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {              \
+    if (__builtin_expect(vm->frame_count >= vm->frame_capacity, 0)) {           \
         SAVE_FRAME();                                                           \
-        stack_overflow_error(vm);                                               \
-        return INTERPRET_RUNTIME_ERROR;                                         \
+        if (!grow_frames(vm)) return INTERPRET_RUNTIME_ERROR;                   \
+        frame = &vm->frames[vm->frame_count - 1];                               \
     }                                                                           \
-    int call_reg_need__ = call_fn__->reg_count > 0 ? call_fn__->reg_count : MAX_REGISTERS; \
-    int call_needed__ = (int)(slots - vm->stack) + call_base__ + call_reg_need__; \
+    int call_needed__ = (int)(slots - vm->stack) + call_base__ + call_fn__->reg_count; \
     if (__builtin_expect(vm->stack_capacity < call_needed__, 0)) {              \
         SAVE_FRAME();                                                           \
         ensure_stack(vm, call_needed__);                                        \
         slots = frame->slots;                                                   \
     }                                                                           \
     frame->ip = ip;                                                             \
-    CallFrame *call_new_frame__ = &vm->frames[vm->frame_count++];               \
+    CallFrame *call_new_frame__ = frame + 1;                                    \
+    vm->frame_count++;                                                          \
     call_new_frame__->closure = call_closure__;                                 \
-    call_new_frame__->call_dest = call_base__;                                  \
     call_new_frame__->expected_returns = call_expected__;                       \
     call_new_frame__->caller_stack_top = vm->stack_top;                         \
     frame = call_new_frame__;                                                  \
@@ -6156,10 +6402,7 @@ LBL_CLOSURE: {
             return INTERPRET_RUNTIME_ERROR;                                     \
         }                                                                       \
         vm->native_return_count = 0;                                             \
-        void *previous_userdata__ = vm->calling_native_userdata;                \
-        vm->calling_native_userdata = native__->userdata;                        \
         Value result__ = invoke_native(vm, native__, slow_arg_count__, &slots[slow_base__ + 1]); \
-        vm->calling_native_userdata = previous_userdata__;                      \
         if (vm->last_error_message[0] != '\0') return INTERPRET_RUNTIME_ERROR;   \
         frame = &vm->frames[vm->frame_count - 1];                               \
         slots = frame->slots;                                                   \
@@ -6201,8 +6444,12 @@ LBL_CLOSURE: {
     }                                                                           \
     if (IS_STRUCT(slow_callee__)) {                                             \
         ObjStruct *klass__ = AS_STRUCT_OBJ(slow_callee__);                      \
+        if (__builtin_expect(slow_arg_count__ > klass__->field_count, 0)) {     \
+            struct_arity_error(vm, klass__, slow_arg_count__);                  \
+            return INTERPRET_RUNTIME_ERROR;                                     \
+        }                                                                       \
         ObjInstance *inst_obj__ = new_instance(vm, klass__);                    \
-        for (int i__ = 0; i__ < slow_arg_count__ && i__ < klass__->field_count; i__++) { \
+        for (int i__ = 0; i__ < slow_arg_count__; i__++) {                      \
             inst_obj__->fields[i__] = slots[slow_base__ + 1 + i__];             \
         }                                                                       \
         STORE_SINGLE_RESULT(slow_base__, 1, OBJ_VAL(inst_obj__));               \
@@ -6224,66 +6471,17 @@ LBL_CALLG: {
     int expected = 1;
     ObjString *name = AS_STRING(K(GET_C(inst)));
 
-    uint32_t ic_slot = ((uint32_t)(uintptr_t)name) >> 4 & (GLOBAL_IC_SIZE - 1);
-    GlobalICEntry *ic = &vm->global_ic[ic_slot];
-    Value callee;
-    if (__builtin_expect(ic->name == name, 1)) {
-        callee = ic->value;
-    } else {
-        if (!table_get(&vm->globals, name, &callee)) {
-            SAVE_FRAME();
-            undefined_global_error(vm, name);
-            return INTERPRET_RUNTIME_ERROR;
-        }
-        ic->name = name;
-        ic->value = callee;
+    TableEntry *entry = global_entry(vm, name);
+    if (__builtin_expect(!entry, 0)) {
+        SAVE_FRAME();
+        undefined_global_error(vm, name);
+        return INTERPRET_RUNTIME_ERROR;
     }
+    Value callee = entry->value;
     R(base) = callee;
 
     if (__builtin_expect(IS_CLOSURE(callee), 1)) {
-        ObjClosure *closure = AS_CLOSURE(callee);
-        ObjFunction *fn = closure->function;
-        CHECK_INTERRUPT();
-
-        if (__builtin_expect(fn->arity != arg_count, 0)) {
-            SAVE_FRAME();
-            call_arity_error(vm, fn, arg_count);
-            return INTERPRET_RUNTIME_ERROR;
-        }
-        if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {
-            SAVE_FRAME();
-            stack_overflow_error(vm);
-            return INTERPRET_RUNTIME_ERROR;
-        }
-
-        int reg_need = fn->reg_count > 0 ? fn->reg_count : MAX_REGISTERS;
-        int needed = (int)(slots - vm->stack) + base + reg_need;
-        if (__builtin_expect(vm->stack_capacity < needed, 0)) {
-            SAVE_FRAME();
-            ensure_stack(vm, needed);
-            slots = frame->slots;
-        }
-        frame->ip = ip;
-
-        CallFrame *new_frame = &vm->frames[vm->frame_count++];
-        new_frame->closure = closure;
-        new_frame->call_dest = base;
-        new_frame->expected_returns = expected;
-        new_frame->caller_stack_top = vm->stack_top;
-
-        frame = new_frame;
-        slots = slots + base;
-        ip = fn->chunk.code;
-        k = fn->chunk.constants;
-
-        frame->ip = ip;
-        frame->slots = slots;
-
-        { int new_top = (int)(slots - vm->stack) + reg_need;
-          if (new_top > vm->stack_top) vm->stack_top = new_top;
-          if (new_top > vm->stack_size) vm->stack_size = new_top; }
-
-        DISPATCH();
+        CALL_CLOSURE_FAST(AS_CLOSURE(callee), base, arg_count, expected);
     }
 
     SAVE_FRAME();
@@ -6296,10 +6494,7 @@ LBL_CALLG: {
         }
         SWITCH_IN_LOOP(native, base, arg_count, expected);
         vm->native_return_count = 0;
-        void *previous_userdata = vm->calling_native_userdata;
-        vm->calling_native_userdata = native->userdata;
         Value result = invoke_native(vm, native, arg_count, &slots[base + 1]);
-        vm->calling_native_userdata = previous_userdata;
         if (vm->last_error_message[0] != '\0') return INTERPRET_RUNTIME_ERROR;
         frame = &vm->frames[vm->frame_count - 1];
         slots = frame->slots;
@@ -6344,8 +6539,12 @@ LBL_CALLG: {
 
     if (IS_STRUCT(callee)) {
         ObjStruct *klass = AS_STRUCT_OBJ(callee);
+        if (__builtin_expect(arg_count > klass->field_count, 0)) {
+            struct_arity_error(vm, klass, arg_count);
+            return INTERPRET_RUNTIME_ERROR;
+        }
         ObjInstance *inst_obj = new_instance(vm, klass);
-        for (int i = 0; i < arg_count && i < klass->field_count; i++) {
+        for (int i = 0; i < arg_count; i++) {
             inst_obj->fields[i] = slots[base + 1 + i];
         }
         STORE_SINGLE_RESULT(base, expected, OBJ_VAL(inst_obj));
@@ -6360,42 +6559,7 @@ LBL_CALLG: {
 #define MCALL_DISPATCH_BODY(base, arg_count, expected) do {                       \
     Value callee = R(base);                                                        \
     if (__builtin_expect(IS_CLOSURE(callee), 1)) {                                 \
-        ObjClosure *closure = AS_CLOSURE(callee);                                  \
-        ObjFunction *fn = closure->function;                                       \
-        CHECK_INTERRUPT();                                                         \
-        if (__builtin_expect(fn->arity != arg_count, 0)) {                         \
-            SAVE_FRAME();                                                          \
-            call_arity_error(vm, fn, arg_count);                                   \
-            return INTERPRET_RUNTIME_ERROR;                                        \
-        }                                                                          \
-        if (__builtin_expect(vm->frame_count >= MAX_CALL_FRAMES, 0)) {             \
-            SAVE_FRAME();                                                          \
-            stack_overflow_error(vm);                                              \
-            return INTERPRET_RUNTIME_ERROR;                                        \
-        }                                                                          \
-        int reg_need = fn->reg_count > 0 ? fn->reg_count : MAX_REGISTERS;          \
-        int needed = (int)(slots - vm->stack) + base + reg_need;                   \
-        if (__builtin_expect(vm->stack_capacity < needed, 0)) {                    \
-            SAVE_FRAME();                                                          \
-            ensure_stack(vm, needed);                                              \
-            slots = frame->slots;                                                  \
-        }                                                                          \
-        frame->ip = ip;                                                            \
-        CallFrame *new_frame = &vm->frames[vm->frame_count++];                     \
-        new_frame->closure = closure;                                              \
-        new_frame->call_dest = base;                                               \
-        new_frame->expected_returns = expected;                                    \
-        new_frame->caller_stack_top = vm->stack_top;                               \
-        frame = new_frame;                                                         \
-        slots = slots + base;                                                      \
-        ip = fn->chunk.code;                                                       \
-        k = fn->chunk.constants;                                                   \
-        frame->ip = ip;                                                            \
-        frame->slots = slots;                                                      \
-        { int new_top = (int)(slots - vm->stack) + reg_need;                       \
-          if (new_top > vm->stack_top) vm->stack_top = new_top;                    \
-          if (new_top > vm->stack_size) vm->stack_size = new_top; }                \
-        DISPATCH();                                                                \
+        CALL_CLOSURE_FAST(AS_CLOSURE(callee), base, arg_count, expected);          \
     }                                                                              \
     SAVE_FRAME();                                                                  \
     if (IS_NATIVE(callee)) {                                                       \
@@ -6406,10 +6570,7 @@ LBL_CALLG: {
         }                                                                          \
         SWITCH_IN_LOOP(native, base, arg_count, expected);                         \
         vm->native_return_count = 0;                                               \
-        void *previous_userdata = vm->calling_native_userdata;                     \
-        vm->calling_native_userdata = native->userdata;                            \
         Value result = invoke_native(vm, native, arg_count, &slots[base + 1]);     \
-        vm->calling_native_userdata = previous_userdata;                           \
         if (vm->last_error_message[0] != '\0') return INTERPRET_RUNTIME_ERROR;     \
         frame = &vm->frames[vm->frame_count - 1];                                  \
         slots = frame->slots;                                                      \
@@ -6452,8 +6613,12 @@ LBL_CALLG: {
     }                                                                              \
     if (IS_STRUCT(callee)) {                                                       \
         ObjStruct *klass = AS_STRUCT_OBJ(callee);                                  \
+        if (__builtin_expect(arg_count > klass->field_count, 0)) {                 \
+            struct_arity_error(vm, klass, arg_count);                              \
+            return INTERPRET_RUNTIME_ERROR;                                        \
+        }                                                                          \
         ObjInstance *inst_obj = new_instance(vm, klass);                           \
-        for (int i = 0; i < arg_count && i < klass->field_count; i++) {            \
+        for (int i = 0; i < arg_count; i++) {                                      \
             inst_obj->fields[i] = slots[base + 1 + i];                             \
         }                                                                          \
         STORE_SINGLE_RESULT(base, expected, OBJ_VAL(inst_obj));                    \
@@ -6582,8 +6747,9 @@ LBL_ADDUP: {
     Value *loc = upvalue->location;
     Value vb = *loc;
     Value vc = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
-        *loc = NUMBER_VAL(AS_DOUBLE(vb) + AS_DOUBLE(vc));
+    double sum = AS_DOUBLE(vb) + AS_DOUBLE(vc);
+    if (__builtin_expect(sum == sum, 1)) {
+        *loc = NUMBER_VAL(sum);
         DISPATCH();   /* a number needs no write barrier */
     } else if (IS_INT(vb) && IS_INT(vc)) {
         *loc = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
@@ -6614,9 +6780,8 @@ LBL_ADDLOCAL: {
     int target = GET_A(inst);
     Value vb = R(target);
     Value vc = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
-        R(target) = NUMBER_VAL(AS_DOUBLE(vb) + AS_DOUBLE(vc));
-    } else if (IS_INT(vb) && IS_INT(vc)) {
+    STORE_IF_NUMBER(target, AS_DOUBLE(vb) + AS_DOUBLE(vc));
+    if (IS_INT(vb) && IS_INT(vc)) {
         R(target) = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         R(target) = NUMBER_VAL(AS_NUMBER(vb) + AS_NUMBER(vc));
@@ -6643,9 +6808,8 @@ LBL_SUBLOCAL: {
     int target = GET_A(inst);
     Value vb = R(target);
     Value vc = R(GET_B(inst));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc), 1)) {
-        R(target) = NUMBER_VAL(AS_DOUBLE(vb) - AS_DOUBLE(vc));
-    } else if (IS_INT(vb) && IS_INT(vc)) {
+    STORE_IF_NUMBER(target, AS_DOUBLE(vb) - AS_DOUBLE(vc));
+    if (IS_INT(vb) && IS_INT(vc)) {
         R(target) = int_or_number((long long)AS_INT(vb) - (long long)AS_INT(vc));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc)) {
         R(target) = NUMBER_VAL(AS_NUMBER(vb) - AS_NUMBER(vc));
@@ -6670,8 +6834,9 @@ label: {                                                                        
         const Value *recent = dict_recent_value(dict, name);                             \
         if (__builtin_expect(recent != NULL, 1)) {                                       \
             rhs = *recent;                                                               \
-            if (__builtin_expect(IS_NUMBER(lhs) && IS_NUMBER(rhs), 1)) {                 \
-                R(target) = NUMBER_VAL(AS_DOUBLE(lhs) operator AS_DOUBLE(rhs));          \
+            double updated = AS_DOUBLE(lhs) operator AS_DOUBLE(rhs);                     \
+            if (__builtin_expect(updated == updated, 1)) {                               \
+                R(target) = NUMBER_VAL(updated);                                         \
                 SKIP_ERROR_TEST();                                                       \
                 DISPATCH();                             \
             }                                                                            \
@@ -6686,8 +6851,9 @@ label: {                                                                        
         FieldICEntry *ic = &vm->field_ic[cache_slot];                                   \
         if (__builtin_expect(ic->klass == klass && ic->name == name, 1)) {              \
             rhs = instance->fields[ic->index];                                          \
-            if (__builtin_expect(IS_NUMBER(lhs) && IS_NUMBER(rhs), 1)) {                \
-                R(target) = NUMBER_VAL(AS_DOUBLE(lhs) operator AS_DOUBLE(rhs));          \
+            double updated = AS_DOUBLE(lhs) operator AS_DOUBLE(rhs);                     \
+            if (__builtin_expect(updated == updated, 1)) {                               \
+                R(target) = NUMBER_VAL(updated);                                         \
                 SKIP_ERROR_TEST();                                                       \
                 DISPATCH();                             \
             }                                                                            \
@@ -6740,7 +6906,7 @@ label: {                                                                       \
         length = AS_DICT(value)->count;                                        \
     } else {                                                                   \
         SAVE_FRAME();                                                          \
-        len_type_error(vm, value);                                             \
+        len_type_error(vm, MG_LEN_ANY, value);                                 \
         return INTERPRET_RUNTIME_ERROR;                                        \
     }                                                                          \
     Value lhs = R(target);                                                     \
@@ -6777,6 +6943,7 @@ label: {                                                                  \
     Value vt = R(target);                                                  \
     Value vs = R(GET_B(inst));                                             \
     int imm = GET_sC(inst);                                                \
+    STORE_IF_NUMBER(target, AS_DOUBLE(vt) op (AS_DOUBLE(vs) * (double)imm)); \
     if (__builtin_expect(IS_INT(vt), 1)) {                                 \
         long long _base = (long long)AS_INT(vt);                           \
         if (__builtin_expect(IS_INT(vs), 1)) {                             \
@@ -6808,6 +6975,7 @@ label: {                                                                  \
     Value vt = R(target);                                                  \
     Value vs = R(GET_B(inst));                                             \
     Value vk = K(GET_C(inst));                                             \
+    STORE_IF_NUMBER(target, AS_DOUBLE(vt) op (AS_DOUBLE(vs) * AS_DOUBLE(vk))); \
     if (__builtin_expect(IS_NUMBER(vt) && IS_NUMBER(vk), 1)) {       \
         double base = AS_DOUBLE(vt);                                       \
         double scale = AS_DOUBLE(vk);                                      \
@@ -6844,6 +7012,7 @@ label: {                                                                  \
     Value vt = R(target);                                                  \
     Value vs = R(GET_B(inst));                                             \
     double divisor = (double)GET_sC(inst);                                 \
+    STORE_IF_NUMBER(target, AS_DOUBLE(vt) op (AS_DOUBLE(vs) / divisor));   \
     if (__builtin_expect(IS_NUMBER(vt), 1)) {                      \
         double base = AS_DOUBLE(vt);                                       \
         if (__builtin_expect(IS_INT(vs), 1)) {                             \
@@ -6879,7 +7048,11 @@ label: {                                                                  \
     Value vt = R(target);                                                  \
     Value vs = R(GET_B(inst));                                             \
     int divisor = GET_sC(inst);                                            \
-    if (__builtin_expect(IS_INT(vt) && IS_INT(vs) && divisor != 0, 1)) {  \
+    int32_t remainder;                                                     \
+    if (__builtin_expect(quick_remainder(vs, divisor, &remainder), 1)) {   \
+        STORE_IF_NUMBER(target, AS_DOUBLE(vt) op (double)remainder);       \
+    }                                                                      \
+    if (IS_INT(vt) && IS_INT(vs) && divisor != 0) {                        \
         int32_t mod_result = int32_mod_immediate_nonzero(AS_INT(vs), divisor); \
         R(target) = int_or_number((long long)AS_INT(vt) op (long long)mod_result); \
         DISPATCH();                                                        \
@@ -6975,10 +7148,7 @@ LBL_CALL: {
         }
         SWITCH_IN_LOOP(native, base, arg_count, expected);
         vm->native_return_count = 0;
-        void *previous_userdata = vm->calling_native_userdata;
-        vm->calling_native_userdata = native->userdata;
         Value result = invoke_native(vm, native, arg_count, &slots[base + 1]);
-        vm->calling_native_userdata = previous_userdata;
         if (vm->last_error_message[0] != '\0') return INTERPRET_RUNTIME_ERROR;
         frame = &vm->frames[vm->frame_count - 1];
         slots = frame->slots;
@@ -7022,8 +7192,12 @@ LBL_CALL: {
 
     if (IS_STRUCT(callee)) {
         ObjStruct *klass = AS_STRUCT_OBJ(callee);
+        if (__builtin_expect(arg_count > klass->field_count, 0)) {
+            struct_arity_error(vm, klass, arg_count);
+            return INTERPRET_RUNTIME_ERROR;
+        }
         ObjInstance *inst_obj = new_instance(vm, klass);
-        for (int i = 0; i < arg_count && i < klass->field_count; i++) {
+        for (int i = 0; i < arg_count; i++) {
             inst_obj->fields[i] = slots[base + 1 + i];
         }
         STORE_SINGLE_RESULT(base, expected, OBJ_VAL(inst_obj));
@@ -7044,7 +7218,6 @@ LBL_RETURN: {
     /* Most functions return one value or none, the caller keeps one or none,
        and nothing captured a variable of the function. */
     if (__builtin_expect(GET_B(inst) <= 1 && (unsigned)frame->expected_returns <= 1 &&
-                         vm->frame_count > 1 &&
                          (!vm->open_upvalues || vm->open_upvalues->location < slots), 1)) {
         Value result = GET_B(inst) ? R(GET_A(inst)) : NULL_VAL;
         /* The caller's register for the result, which is free when it keeps
@@ -7076,22 +7249,12 @@ LBL_RETURN: {
 #endif
 LBL_NEWARRAY: {
     Instruction inst = READ_INST();
-    int hint = GET_B(inst);
-    ObjArray *arr = new_array(vm);
-    if (hint > 0) {
-        /* Room for the literal's items, so ARRAY_PUSH does not regrow */
-        int cap = 8;
-        while (cap < hint) cap *= 2;
-        arr->capacity = cap;
-        arr->items = malloc(sizeof(Value) * (size_t)cap);
-        if (!arr->items) {
-            SAVE_FRAME();
-            vm_runtime_error(vm, "Out of memory allocating array.");
-            return INTERPRET_RUNTIME_ERROR;
-        }
-        vm_track_allocation(vm, sizeof(Value) * (size_t)cap);
-        for (int i = 0; i < cap; i++) arr->items[i] = NULL_VAL;
-    }
+    int count = GET_C(inst);
+    int room = count > 0 ? count : (int)GET_B(inst);
+    ObjArray *arr = new_array_with_room(vm, room);
+    arr->count = count;
+    const Value *from = &R(GET_B(inst));
+    for (int i = 0; i < count; i++) arr->items[i] = from[i];
     R(GET_A(inst)) = OBJ_VAL(arr);
     DISPATCH();
 }
@@ -7102,15 +7265,18 @@ LBL_NEWARRAY: {
 LBL_ARRAY_PUSH: {
     Instruction inst = READ_INST();
     Value arr_val = R(GET_A(inst));
-    if (IS_ARRAY(arr_val)) {
-        ObjArray *arr = AS_ARRAY(arr_val);
-        if (__builtin_expect(arr->capacity >= arr->count + 1, 1)) {
-            Value value = R(GET_B(inst));
-            arr->items[arr->count++] = value;
-            gc_write_barrier(vm, (Obj *)arr, value);
-        } else {
-            array_push(vm, arr, R(GET_B(inst)));
-        }
+    if (__builtin_expect(!IS_ARRAY(arr_val), 0)) {
+        SAVE_FRAME();
+        argument_type_error(vm, "push", "an array", arr_val);
+        return INTERPRET_RUNTIME_ERROR;
+    }
+    ObjArray *arr = AS_ARRAY(arr_val);
+    if (__builtin_expect(arr->capacity >= arr->count + 1, 1)) {
+        Value value = R(GET_B(inst));
+        arr->items[arr->count++] = value;
+        gc_write_barrier_slot(vm, (Obj *)arr, arr->count, arr->count - 1, value);
+    } else {
+        array_push(vm, arr, R(GET_B(inst)));
     }
     DISPATCH();
 }
@@ -7126,24 +7292,15 @@ LBL_GETINDEX: {
     if (__builtin_expect(IS_ARRAY(obj), 1)) {
         ObjArray *arr = AS_ARRAY(obj);
         int i;
-        if (__builtin_expect(IS_NUMBER(idx), 1)) {
-            double number = AS_DOUBLE(idx);
-            if (__builtin_expect(number >= 0.0 &&
-                                 number < (double)arr->count, 1)) {
-                R(GET_A(inst)) = arr->items[(int)number];
-                DISPATCH();
-            }
-        } else if (__builtin_expect(IS_INT(idx), 1)) {
-            i = AS_INT(idx);
-            R(GET_A(inst)) =
-                (uint32_t)i < (uint32_t)arr->count ? arr->items[i] : NULL_VAL;
-            DISPATCH();
-        } else {
-            R(GET_A(inst)) = NULL_VAL;
+        if (__builtin_expect(index_from_double(AS_DOUBLE(idx), arr->count, &i), 1)) {
+            R(GET_A(inst)) = arr->items[i];
             DISPATCH();
         }
-        R(GET_A(inst)) = numeric_to_int(idx, &i) && i >= 0 && i < arr->count
-            ? arr->items[i] : NULL_VAL;
+        if (IS_INT(idx) && (uint32_t)AS_INT(idx) < (uint32_t)arr->count) {
+            R(GET_A(inst)) = arr->items[AS_INT(idx)];
+            DISPATCH();
+        }
+        R(GET_A(inst)) = NULL_VAL;
     } else if (IS_DICT(obj) && IS_STRING(idx)) {
         Value val;
         if (dict_get_field(AS_DICT(obj), AS_STRING(idx), &val)) {
@@ -7157,7 +7314,7 @@ LBL_GETINDEX: {
     } else if (IS_STRING(obj) && IS_NUMERIC(idx)) {
         ObjString *str = AS_STRING(obj);
         int i;
-        if (numeric_to_int(idx, &i) && i >= 0 && i < str->length) {
+        if (whole_to_int(idx, &i) && i >= 0 && i < str->length) {
             SAVE_FRAME();
             R(GET_A(inst)) = OBJ_VAL(copy_string(vm, string_byte_at(vm, str, i), 1));
             LOAD_FRAME();
@@ -7183,20 +7340,20 @@ LBL_GETINDEX_TRY: {
 
     if (IS_ARRAY(obj)) {
         int i;
-        if (IS_NUMERIC(idx) && numeric_to_int(idx, &i) && i >= 0 && i < AS_ARRAY(obj)->count) {
+        if (whole_to_int(idx, &i) && i >= 0 && i < AS_ARRAY(obj)->count) {
             result = AS_ARRAY(obj)->items[i];
             ok = true;
         }
     } else if (IS_DICT(obj)) {
         if (IS_STRING(idx)) {
-            ok = dict_get_cached(vm, AS_DICT(obj), AS_STRING(idx), &result);
+            ok = dict_get_field(AS_DICT(obj), AS_STRING(idx), &result);
         } else {
             ok = dict_get_value(AS_DICT(obj), idx, &result);
         }
     } else if (IS_STRING(obj)) {
         ObjString *str = AS_STRING(obj);
         int i;
-        if (IS_NUMERIC(idx) && numeric_to_int(idx, &i) && i >= 0 && i < str->length) {
+        if (whole_to_int(idx, &i) && i >= 0 && i < str->length) {
             SAVE_FRAME();
             result = OBJ_VAL(copy_string(vm, string_byte_at(vm, str, i), 1));
             LOAD_FRAME();
@@ -7230,28 +7387,18 @@ LBL_SETINDEX: {
     if (__builtin_expect(IS_ARRAY(obj), 1)) {
         int i;
         ObjArray *arr = AS_ARRAY(obj);
-        if (__builtin_expect(IS_NUMBER(idx), 1)) {
-            double number = AS_DOUBLE(idx);
-            if (__builtin_expect(number >= 0.0 &&
-                                 number < (double)arr->count, 1)) {
-                i = (int)number;
-                arr->items[i] = val;
-                gc_write_barrier(vm, (Obj *)arr, val);
-                DISPATCH();
-            }
-        } else if (__builtin_expect(IS_INT(idx), 1)) {
-            i = AS_INT(idx);
-            if (__builtin_expect((uint32_t)i < (uint32_t)arr->count, 1)) {
-                arr->items[i] = val;
-                gc_write_barrier(vm, (Obj *)arr, val);
-                DISPATCH();
-            }
-        } else {
+        if (__builtin_expect(index_from_double(AS_DOUBLE(idx), arr->count, &i), 1) ||
+            (IS_INT(idx) && (uint32_t)(i = AS_INT(idx)) < (uint32_t)arr->count)) {
+            arr->items[i] = val;
+            gc_write_barrier_slot(vm, (Obj *)arr, arr->count, i, val);
+            DISPATCH();
+        }
+        if (__builtin_expect(!IS_NUMERIC(idx), 0)) {
             SAVE_FRAME();
             index_type_error(vm, idx);
             return INTERPRET_RUNTIME_ERROR;
         }
-        if (!numeric_to_int(idx, &i) || i < 0) {
+        if (!whole_to_int(idx, &i) || i < 0) {
             SAVE_FRAME();
             index_range_error(vm, idx);
             return INTERPRET_RUNTIME_ERROR;
@@ -7266,7 +7413,7 @@ LBL_SETINDEX: {
             array_push(vm, arr, NULL_VAL);
         }
         arr->items[i] = val;
-        gc_write_barrier(vm, (Obj *)arr, val);
+        gc_write_barrier_slot(vm, (Obj *)arr, arr->count, i, val);
     } else if (IS_DICT(obj)) {
         if (__builtin_expect(AS_DICT(obj)->read_only, 0)) {
             SAVE_FRAME();
@@ -7295,13 +7442,7 @@ LBL_SETINDEX: {
 #endif
 LBL_NEWDICT: {
     Instruction inst = READ_INST();
-    int hint = GET_B(inst);
-    ObjDict *dict = new_dict(vm);
-    if (hint > 0) {
-        int cap = 8;
-        while (cap < hint * 4 / 3) cap *= 2;
-        dict_adjust_capacity(vm, dict, cap);
-    }
+    ObjDict *dict = new_dict_with_room(vm, GET_B(inst));
     R(GET_A(inst)) = OBJ_VAL(dict);
     DISPATCH();
 }
@@ -7359,10 +7500,11 @@ LBL_GETFIELD: {
         Value *field = &(instance)->fields[(field_index)];                        \
         Value amount = math_op == OP_ADD || math_op == OP_SUB                      \
             ? R(GET_C(math)) : NUMBER_VAL((double)GET_sC(math));                  \
-        if (__builtin_expect(IS_NUMBER(*field) && IS_NUMBER(amount), 1)) {         \
-            *field = NUMBER_VAL(math_op == OP_ADD || math_op == OP_ADDI            \
-                ? AS_DOUBLE(*field) + AS_DOUBLE(amount)                           \
-                : AS_DOUBLE(*field) - AS_DOUBLE(amount));                         \
+        double updated = math_op == OP_ADD || math_op == OP_ADDI                  \
+            ? AS_DOUBLE(*field) + AS_DOUBLE(amount)                               \
+            : AS_DOUBLE(*field) - AS_DOUBLE(amount);                              \
+        if (__builtin_expect(updated == updated, 1)) {                            \
+            *field = NUMBER_VAL(updated);                                         \
             ip += (words_to_skip);                                                \
             DISPATCH();                                                          \
         }                                                                         \
@@ -7439,9 +7581,6 @@ LBL_GETFIELD_IDX: {
     field_dest = GET_A(inst);
     goto field_get_generic;
 }
-
-#undef TRY_FUSE_NUMERIC_FIELD_ADD
-#undef TRY_FUSE_NUMERIC_FIELD_ADD_IDX
 
 /* Field reads the fast paths above could not serve: struct fields by name,
    methods, dict keys, error fields and native handle methods. */
@@ -7762,7 +7901,10 @@ LBL_ITER_PREP: {
         iterate_type_error(vm, iterable);
         return INTERPRET_RUNTIME_ERROR;
     }
-    /* R[A] is the position in the iterable, which is in R[A - 1]. */
+    /* R[A] is the position in the iterable, which is in R[A - 1]. R[A - 2]
+       is how many keys a dict had been given when the loop started. */
+    R(GET_A(inst) - 2) =
+        INT_VAL(IS_DICT(iterable) ? (int32_t)AS_DICT(iterable)->keys_added : 0);
     R(GET_A(inst)) = INT_VAL(0);
     DISPATCH();
 }
@@ -7814,6 +7956,11 @@ LBL_ITER_NEXT: {
         R(iter_reg) = INT_VAL(idx + 1);
     } else if (IS_DICT(iterable)) {
         ObjDict *dict = AS_DICT(iterable);
+        if (__builtin_expect(R(iter_reg - 2) != INT_VAL((int32_t)dict->keys_added), 0)) {
+            SAVE_FRAME();
+            dict_grew_error(vm);
+            return INTERPRET_RUNTIME_ERROR;
+        }
         while (idx < dict->entry_count &&
                dict->entries[idx].key == DICT_DELETED_KEY) {
             idx++;
@@ -7842,9 +7989,8 @@ LBL_ADDSUB: {
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
     Value vd = R(GET_Bx(aux));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc) && IS_NUMBER(vd), 1)) {
-        R(a) = NUMBER_VAL(AS_DOUBLE(vb) + AS_DOUBLE(vc) - AS_DOUBLE(vd));
-    } else if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
+    STORE_IF_NUMBER(a, AS_DOUBLE(vb) + AS_DOUBLE(vc) - AS_DOUBLE(vd));
+    if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
         R(a) = int_or_number((long long)AS_INT(vb) + (long long)AS_INT(vc) - (long long)AS_INT(vd));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc) && IS_NUMERIC(vd)) {
         R(a) = NUMBER_VAL(AS_NUMBER(vb) + AS_NUMBER(vc) - AS_NUMBER(vd));
@@ -7866,9 +8012,8 @@ LBL_SUBADD: {
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
     Value vd = R(GET_Bx(aux));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc) && IS_NUMBER(vd), 1)) {
-        R(a) = NUMBER_VAL(AS_DOUBLE(vb) - AS_DOUBLE(vc) + AS_DOUBLE(vd));
-    } else if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
+    STORE_IF_NUMBER(a, AS_DOUBLE(vb) - AS_DOUBLE(vc) + AS_DOUBLE(vd));
+    if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
         R(a) = int_or_number((long long)AS_INT(vb) - (long long)AS_INT(vc) + (long long)AS_INT(vd));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc) && IS_NUMERIC(vd)) {
         R(a) = NUMBER_VAL(AS_NUMBER(vb) - AS_NUMBER(vc) + AS_NUMBER(vd));
@@ -7890,9 +8035,8 @@ LBL_MULADD: {
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
     Value vd = R(GET_Bx(aux));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc) && IS_NUMBER(vd), 1)) {
-        R(a) = NUMBER_VAL(AS_DOUBLE(vb) * AS_DOUBLE(vc) + AS_DOUBLE(vd));
-    } else if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
+    STORE_IF_NUMBER(a, AS_DOUBLE(vb) * AS_DOUBLE(vc) + AS_DOUBLE(vd));
+    if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
         R(a) = int_or_number((long long)AS_INT(vb) * (long long)AS_INT(vc) + (long long)AS_INT(vd));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc) && IS_NUMERIC(vd)) {
         R(a) = NUMBER_VAL(AS_NUMBER(vb) * AS_NUMBER(vc) + AS_NUMBER(vd));
@@ -7914,9 +8058,8 @@ LBL_MULSUB: {
     Value vb = R(GET_B(inst));
     Value vc = R(GET_C(inst));
     Value vd = R(GET_Bx(aux));
-    if (__builtin_expect(IS_NUMBER(vb) && IS_NUMBER(vc) && IS_NUMBER(vd), 1)) {
-        R(a) = NUMBER_VAL(AS_DOUBLE(vb) * AS_DOUBLE(vc) - AS_DOUBLE(vd));
-    } else if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
+    STORE_IF_NUMBER(a, AS_DOUBLE(vb) * AS_DOUBLE(vc) - AS_DOUBLE(vd));
+    if (IS_INT(vb) && IS_INT(vc) && IS_INT(vd)) {
         R(a) = int_or_number((long long)AS_INT(vb) * (long long)AS_INT(vc) - (long long)AS_INT(vd));
     } else if (IS_NUMERIC(vb) && IS_NUMERIC(vc) && IS_NUMERIC(vd)) {
         R(a) = NUMBER_VAL(AS_NUMBER(vb) * AS_NUMBER(vc) - AS_NUMBER(vd));
@@ -7970,9 +8113,11 @@ LBL_SUB_GT_TEST: {
     Value vb = R(GET_B(inst));
     int imm = GET_sC(inst);
     bool result;
-    if (__builtin_expect(IS_NUMBER(va) && IS_NUMBER(vb), 1)) {
-        result = (AS_DOUBLE(va) - AS_DOUBLE(vb)) > (double)imm;
-    } else if (IS_INT(va) && IS_INT(vb)) {
+    double difference = AS_DOUBLE(va) - AS_DOUBLE(vb);
+    if (__builtin_expect(difference == difference, 1)) {
+        INLINE_TEST_RESULT(difference > (double)imm);
+    }
+    if (IS_INT(va) && IS_INT(vb)) {
         result = (long long)AS_INT(va) - (long long)AS_INT(vb) > (long long)imm;
     } else if (IS_NUMERIC(va) && IS_NUMERIC(vb)) {
         result = (AS_NUMBER(va) - AS_NUMBER(vb)) > (double)imm;
@@ -7993,9 +8138,11 @@ LBL_SUB_GE_TEST: {
     Value vb = R(GET_B(inst));
     int imm = GET_sC(inst);
     bool result;
-    if (__builtin_expect(IS_NUMBER(va) && IS_NUMBER(vb), 1)) {
-        result = (AS_DOUBLE(va) - AS_DOUBLE(vb)) >= (double)imm;
-    } else if (IS_INT(va) && IS_INT(vb)) {
+    double difference = AS_DOUBLE(va) - AS_DOUBLE(vb);
+    if (__builtin_expect(difference == difference, 1)) {
+        INLINE_TEST_RESULT(difference >= (double)imm);
+    }
+    if (IS_INT(va) && IS_INT(vb)) {
         result = (long long)AS_INT(va) - (long long)AS_INT(vb) >= (long long)imm;
     } else if (IS_NUMERIC(va) && IS_NUMERIC(vb)) {
         result = (AS_NUMBER(va) - AS_NUMBER(vb)) >= (double)imm;
@@ -8031,7 +8178,10 @@ LBL_CLOSE_UPVAL: {
 LBL_NEWSTRUCT: {
     Instruction inst = READ_INST();
     ObjString *name = AS_STRING(K(GET_Bx(inst)));
+    /* It roots the struct on the stack, which can move the stack. */
+    SAVE_FRAME();
     ObjStruct *s = new_struct(vm, name);
+    LOAD_FRAME();
 
     /* Read field count from next pseudo-instruction */
     Instruction fc_inst = READ_INST();
@@ -8083,14 +8233,14 @@ switch_coroutine: {
         ObjCoroutine *co = coroutine_to_enter(vm, switch_arg_count, args);
         if (co) {
             vm->interrupt_counter = interrupt_counter;
-            enter_coroutine(vm, co, switch_base, switch_expected);
-            LOAD_FRAME();
+            GO_ON_IN_FRAME(enter_coroutine(vm, co, switch_base, switch_expected));
             DISPATCH();
         }
     } else if (entered) {
-        leave_coroutine(vm, entered, COROUTINE_SUSPENDED, args, switch_arg_count);
+        CallFrame *caller = leave_coroutine(vm, entered, COROUTINE_SUSPENDED, args,
+                                            switch_arg_count);
         for (int i = 0; i < switch_expected; i++) R(switch_base + i) = NULL_VAL;
-        LOAD_FRAME();
+        GO_ON_IN_FRAME(caller);
         DISPATCH();
     }
     vm->native_return_count = 0;
@@ -8107,16 +8257,16 @@ coroutine_yielded: {
     ContextSlot *entered = entered_in_loop(vm);
     vm->interrupt_counter = interrupt_counter;
     if (!entered) return INTERPRET_YIELD;
-    leave_coroutine(vm, entered, COROUTINE_SUSPENDED, vm->yield_values, vm->yield_count);
-    LOAD_FRAME();
+    GO_ON_IN_FRAME(leave_coroutine(vm, entered, COROUTINE_SUSPENDED, vm->yield_values,
+                                   vm->yield_count));
     DISPATCH();
 }
 bottom_frame_returned: {
     ContextSlot *entered = entered_in_loop(vm);
     vm->interrupt_counter = interrupt_counter;
     if (!entered) return INTERPRET_OK;
-    leave_coroutine(vm, entered, COROUTINE_DEAD, vm->yield_values, vm->yield_count);
-    LOAD_FRAME();
+    GO_ON_IN_FRAME(leave_coroutine(vm, entered, COROUTINE_DEAD, vm->yield_values,
+                                   vm->yield_count));
     DISPATCH();
 }
 
@@ -8126,11 +8276,8 @@ bottom_frame_returned: {
     #undef K
     #undef SAVE_FRAME
     #undef LOAD_FRAME
+    #undef GO_ON_IN_FRAME
     #undef CHECK_INTERRUPT
-    #undef DISPATCH_OR_RUN_LOOP
-    #undef DISPATCH_RANGE_BODY_OR_NORMAL
-    #undef DISPATCH_OR_RUN_NUMERIC_RANGE_LOOP
-    #undef DISPATCH_OR_RUN_ADJACENT_ARITHMETIC
     #undef STORE_COMPARISON_RESULT
     #undef STORE_SINGLE_RESULT
     #undef STORE_NATIVE_RESULT
@@ -8140,6 +8287,8 @@ bottom_frame_returned: {
 /* Runs the current frame until it returns, yields or fails. An error in a
    coroutine that the loop entered itself goes to the code that resumed it. */
 static InterpretResult vm_execute(VM *vm) {
+    /* What a host made before this run (see protect_unrooted in gc.c). */
+    if (!vm->calling_native) vm->host_to = vm->young_count;
     for (;;) {
         InterpretResult result = run_dispatch_loop(vm);
         if (result != INTERPRET_RUNTIME_ERROR) return result;
@@ -8147,6 +8296,14 @@ static InterpretResult vm_execute(VM *vm) {
         if (!entered) return result;
         leave_failed_coroutine(vm, entered);
     }
+}
+
+/* Runs the function in the first frame as a call that counts, so a deadline or a
+   cancel also stops short functions that C code runs one after another, such as
+   tasks that queue each other. */
+static InterpretResult execute_call(VM *vm) {
+    if (--vm->interrupt_counter <= 0 && vm_tick(vm)) return INTERPRET_RUNTIME_ERROR;
+    return vm_execute(vm);
 }
 
 /* ========================================================================
@@ -8171,7 +8328,6 @@ bool vm_set_global_value(VM *vm, const char *name, Value value) {
     ObjString *key = copy_string(vm, name, (int)strlen(name));
     table_set(&vm->globals, key, value);
     vm_pop(vm);
-    memset(vm->global_ic, 0, sizeof(vm->global_ic));
     return true;
 }
 
@@ -8186,7 +8342,6 @@ void vm_register_native(VM *vm, const char *name, NativeFn function, int arity,
     if (!vm || !name || !function || arity < -1 || arity > 255) return;
     define_native_with_userdata(vm, name, function, arity, userdata,
                                 userdata_finalizer, true);
-    memset(vm->global_ic, 0, sizeof(vm->global_ic));
 }
 
 ObjFFI *vm_register_ffi(VM *vm, const char *name, void *c_func, int arity) {
@@ -8198,7 +8353,6 @@ ObjFFI *vm_register_ffi(VM *vm, const char *name, void *c_func, int arity) {
     table_set(&vm->globals, key, OBJ_VAL(ffi));
     vm_pop(vm);
     vm_pop(vm);
-    memset(vm->global_ic, 0, sizeof(vm->global_ic));
     return ffi;
 }
 
@@ -8317,11 +8471,6 @@ static bool is_absolute_path(const char *path) {
     return false;
 }
 
-static bool is_regular_file(const char *path) {
-    struct stat info;
-    return stat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG;
-}
-
 /* Tries dir/path, then dir/path.mg when allowed. An empty dir means the
    working directory. */
 static bool try_module_candidate(const char *dir, size_t dir_length, const char *path,
@@ -8331,10 +8480,10 @@ static bool try_module_candidate(const char *dir, size_t dir_length, const char 
     int written = snprintf(out, out_size, "%.*s%s%s", (int)dir_length, dir,
                            needs_separator ? "/" : "", path);
     if (written < 0 || (size_t)written >= out_size) return false;
-    if (is_regular_file(out)) return true;
+    if (mg_file_exists(out, true)) return true;
     if (!try_mg_extension || (size_t)written + 3 >= out_size) return false;
     memcpy(out + written, ".mg", 4);
-    return is_regular_file(out);
+    return mg_file_exists(out, true);
 }
 
 /* True when a path has a ".." segment, which could leave a module directory. */
@@ -8428,8 +8577,16 @@ static MG_NOINLINE void report_compile_errors(VM *vm, MgDiagnostic *errors, int 
     }
 }
 
-ObjFunction *vm_compile_named(VM *vm, const char *source, const char *name) {
-    if (!vm || !source) return NULL;
+static bool has_exports(const ASTNode *ast) {
+    for (int i = 0; i < ast->as.block.stmts.count; i++) {
+        if (ast->as.block.stmts.nodes[i]->type == NODE_EXPORT) return true;
+    }
+    return false;
+}
+
+/* Compiles a script or an entry of a session, or with `only_check` any file. */
+static ObjFunction *compile_source(VM *vm, const char *source, const char *name,
+                                   MgSession *session, bool only_check) {
     /* Top-level code always has a name (as with vm_compile), so traces can
        tell it from an anonymous function, which has none. */
     if (!name || !name[0]) name = "<script>";
@@ -8439,13 +8596,22 @@ ObjFunction *vm_compile_named(VM *vm, const char *source, const char *name) {
     ObjFunction *function = NULL;
     bool had_error = false;
     ASTNode *ast = parse(source, &had_error);
-    if (!had_error && mg_typecheck_ast(ast, false)) {
+    if (session) {
+        /* !strict has no effect: the type checker sees one entry only. */
+        if (!had_error) {
+            optimize_ast(ast);
+            function = mg_session_compile(session, ast, name);
+        }
+    } else if (!had_error && mg_typecheck_file(vm, ast, name)) {
         optimize_ast(ast);
-        function = compile_named(vm, ast, name, (int)strlen(name));
+        function = only_check && has_exports(ast)
+                       ? mg_compile_module(vm, ast, name, (int)strlen(name))
+                       : compile_named(vm, ast, name, (int)strlen(name));
     }
-    ast_free(ast);
+    if (!session || !function) ast_free(ast);
     mg_diag_end(&frame);
     if (!frame.outer) {
+        mg_forget_read_modules();
         int count = 0;
         MgDiagnostic *errors = mg_diag_take(&count);
         if (count > 0) {
@@ -8457,11 +8623,42 @@ ObjFunction *vm_compile_named(VM *vm, const char *source, const char *name) {
     return function;
 }
 
+ObjFunction *vm_compile_named(VM *vm, const char *source, const char *name) {
+    return vm && source ? compile_source(vm, source, name, NULL, false) : NULL;
+}
+
+ObjFunction *mg_check_file(VM *vm, const char *source, const char *name) {
+    return compile_source(vm, source, name, NULL, true);
+}
+
+InterpretResult mg_session_run(MgSession *session, const char *source, Value *results,
+                               int max_results, int *result_count) {
+    if (result_count) *result_count = 0;
+    VM *vm = mg_session_vm(session);
+    int number = mg_session_keep_source(session, source);
+    char name[32];
+    snprintf(name, sizeof(name), SESSION_ENTRY_NAME, number);
+    ObjFunction *function = compile_source(vm, mg_session_source(session, number), name, session,
+                                           false);
+    if (!function) return INTERPRET_COMPILE_ERROR;
+    ObjClosure *closure = mg_session_closure(session, function);
+    int count = 0;
+    MgSession *outer = running_session;
+    running_session = session;
+    InterpretResult result = vm_call(vm, OBJ_VAL(closure), 0, NULL, results, max_results, &count);
+    running_session = outer;
+    mg_session_keep_names(session);
+    if (count > max_results) count = max_results;
+    while (count > 0 && IS_NULL(results[count - 1])) count--;
+    if (result_count) *result_count = count;
+    return result;
+}
+
 ObjFunction *vm_compile(VM *vm, const char *source) {
     return vm_compile_named(vm, source, "<script>");
 }
 
-static InterpretResult vm_run_closure(VM *vm, ObjClosure *closure) {
+static InterpretResult vm_run_closure(VM *vm, ObjClosure *closure, bool is_task) {
     ObjFunction *function = closure->function;
     int reg_need = function->reg_count > 0 ? function->reg_count : MAX_REGISTERS;
 
@@ -8475,12 +8672,11 @@ static InterpretResult vm_run_closure(VM *vm, ObjClosure *closure) {
     frame->closure = closure;
     frame->ip = function->chunk.code;
     frame->slots = vm->stack;
-    frame->call_dest = 0;
-    frame->expected_returns = 1;
+    frame->expected_returns = BOTTOM_FRAME;
     frame->caller_stack_top = 0;
     vm->frame_count = 1;
 
-    return vm_execute(vm);
+    return is_task ? execute_call(vm) : vm_execute(vm);
 }
 
 InterpretResult vm_run_function(VM *vm, ObjFunction *function) {
@@ -8494,14 +8690,14 @@ InterpretResult vm_run_function(VM *vm, ObjFunction *function) {
     ObjClosure *closure = new_closure(vm, function);
     vm_pop(vm);
 
-    InterpretResult result = vm_run_closure(vm, closure);
+    InterpretResult result = vm_run_closure(vm, closure, false);
 
     while (result == INTERPRET_OK && vm->task_queue.count > 0) {
         ObjClosure *task = vm->task_queue.items[0];
         memmove(vm->task_queue.items, vm->task_queue.items + 1,
             sizeof(ObjClosure *) * (vm->task_queue.count - 1));
         vm->task_queue.count--;
-        result = vm_run_closure(vm, task);
+        result = vm_run_closure(vm, task, true);
     }
 
     close_upvalues(vm, vm->stack);
@@ -8511,7 +8707,7 @@ InterpretResult vm_run_function(VM *vm, ObjFunction *function) {
     vm->yield_requested = false;
     vm->yield_count = 0;
     vm->native_return_count = 0;
-    vm->calling_native_userdata = NULL;
+    vm->calling_native = NULL;
     clear_stack_range(vm, 0, vm->stack_top);
     vm->stack_size = 0;
     vm->stack_top = 0;
@@ -8528,7 +8724,7 @@ static InterpretResult run_queued_tasks(VM *vm) {
         memmove(vm->task_queue.items, vm->task_queue.items + 1,
                 sizeof(ObjClosure *) * (vm->task_queue.count - 1));
         vm->task_queue.count--;
-        result = vm_run_closure(vm, task);
+        result = vm_run_closure(vm, task, true);
         close_upvalues(vm, vm->stack);
         clear_stack_range(vm, 0, vm->stack_top);
         vm->stack_size = 0;
@@ -8536,7 +8732,7 @@ static InterpretResult run_queued_tasks(VM *vm) {
         vm->frame_count = 0;
     }
     if (result != INTERPRET_OK) vm->task_queue.count = 0;
-    vm->calling_native_userdata = NULL;
+    vm->calling_native = NULL;
     return result;
 }
 
@@ -8565,10 +8761,9 @@ static InterpretResult call_native_from_host(VM *vm, ObjNative *native, int argc
     }
     vm->current_coroutine = NULL;
     vm->native_return_count = 0;
-    void *previous_userdata = vm->calling_native_userdata;
-    vm->calling_native_userdata = native->userdata;
+    ObjNative *outer = enter_native(vm, native);
     Value result = invoke_native_with_stable_args(vm, native, argc, args);
-    vm->calling_native_userdata = previous_userdata;
+    vm->calling_native = outer;
 
     InterpretResult status = INTERPRET_OK;
     if (vm->last_error_message[0] != '\0') {
@@ -8591,6 +8786,10 @@ static InterpretResult call_native_from_host(VM *vm, ObjNative *native, int argc
     }
     return status;
 }
+
+/* Room for the values and the calls of a host call at first. */
+#define HOST_CALL_STACK 1024
+#define HOST_CALL_FRAMES 16
 
 InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
                         Value *results, int max_results, int *result_count) {
@@ -8635,17 +8834,23 @@ InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
        Between runs the VM's own stack is free. */
     ContextSlot *slot = NULL;
     if (nested) {
-        int capacity = reg_need < STACK_INIT_SIZE ? STACK_INIT_SIZE : reg_need;
-        Value *stack = malloc(sizeof(Value) * (size_t)capacity);
-        if (!stack) {
-            vm_runtime_error(vm, "Out of memory starting a host call.");
-            return INTERPRET_RUNTIME_ERROR;
-        }
         slot = take_context_slot(vm);
+        if (slot->stack_capacity < reg_need) {
+            int capacity = reg_need < HOST_CALL_STACK ? HOST_CALL_STACK : reg_need;
+            slot->stack = (Value *)mg_xrealloc(slot->stack, sizeof(Value) * (size_t)capacity);
+            slot->stack_capacity = capacity;
+            for (int i = 0; i < capacity; i++) slot->stack[i] = NULL_VAL;
+        }
+        if (slot->frame_capacity == 0) {
+            slot->frames = (CallFrame *)mg_xmalloc(sizeof(CallFrame) * HOST_CALL_FRAMES);
+            slot->frame_capacity = HOST_CALL_FRAMES;
+        }
         save_vm_context(vm, &slot->saved);
         vm->saved_contexts = &slot->saved;
-        vm->stack = stack;
-        vm->stack_capacity = capacity;
+        vm->stack = slot->stack;
+        vm->stack_capacity = slot->stack_capacity;
+        vm->frames = slot->frames;
+        vm->frame_capacity = slot->frame_capacity;
         vm->open_upvalues = NULL;
         vm->current_coroutine = NULL;
         vm->yield_requested = false;
@@ -8664,15 +8869,14 @@ InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
     frame->closure = closure;
     frame->ip = function->chunk.code;
     frame->slots = vm->stack;
-    frame->call_dest = 0;
-    frame->expected_returns = 1;
+    frame->expected_returns = BOTTOM_FRAME;
     frame->caller_stack_top = 0;
     vm->frame_count = 1;
     vm->yield_count = 0;
 
     bool previous_collect = vm->collect_returns;
     vm->collect_returns = true;
-    InterpretResult result = vm_execute(vm);
+    InterpretResult result = execute_call(vm);
     vm->collect_returns = previous_collect;
 
     /* yield_values holds the results; keep a rooted copy while queued tasks
@@ -8686,7 +8890,7 @@ InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
     vm->native_arg_roots = &produced_root;
 
     close_upvalues(vm, vm->stack);
-    clear_stack_range(vm, 0, vm->stack_top);
+    clear_stack_range(vm, 0, vm->stack_size > vm->stack_top ? vm->stack_size : vm->stack_top);
     vm->stack_size = 0;
     vm->stack_top = 0;
     vm->frame_count = 0;
@@ -8695,7 +8899,16 @@ InterpretResult vm_call(VM *vm, Value callable, int argc, const Value *args,
     vm->native_return_count = 0;
 
     if (nested) {
-        free(vm->stack);
+        /* Kept for the next host call, unless this one grew them a lot. */
+        slot->stack = vm->stack;
+        slot->stack_capacity = vm->stack_capacity;
+        slot->frames = vm->frames;
+        slot->frame_capacity = vm->frame_capacity;
+        if (slot->stack_capacity > 16 * HOST_CALL_STACK) {
+            free(slot->stack);
+            slot->stack = NULL;
+            slot->stack_capacity = 0;
+        }
         vm->host_call_depth--;
         vm->saved_contexts = slot->saved.next;
         restore_vm_context(vm, &slot->saved);

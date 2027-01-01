@@ -21,6 +21,8 @@ end
 
 `add` is private. `multiply` is public.
 
+`export` works for functions, `let` and `const`, structs and enums. `export let a, b = 1, 2` exports both names. The methods of an exported struct come with it.
+
 ## Import
 
 **`main.mg`**:
@@ -54,7 +56,7 @@ Looks for `lib/network.mg` and `utils/helpers.mg`. A relative path is tried in t
 2. the module directories the host application added (see [Embedding](../reference/embedding.md#module-paths));
 3. the working directory the program was started in.
 
-In each place the path is tried as written, then with `.mg` added. An absolute path is used as is. Separate directories with `/`, also on Windows; a backslash in an import path is a compile error.
+In each place the path is tried as written, then with `.mg` added. An absolute path is used as is. Separate directories with `/`, also on Windows; a backslash in an import path is a compile error. Write names as they are spelled on disk: Windows also finds them in another case, but Linux does not.
 
 Prefer paths relative to the importing file, without the `.mg` suffix:
 
@@ -103,6 +105,16 @@ end
 ```
 
 Other files can call `public_value`, but cannot access `secret` or `helper`.
+
+An exported struct, enum or `type` can also be written as a type, with the name of the import:
+
+```magnesium
+import "geo"
+
+fn describe(point: geo.Point): string
+    return _"{point.x}, {point.y}"
+end
+```
 
 ## Host APIs and FFI
 

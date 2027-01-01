@@ -1,0 +1,142 @@
+error: "modules/exports" does not export the type 'Pont'.
+ --> tests/test_error_types_named.mg:6:15
+  |
+6 | let a: shapes.Pont = shapes.make()
+  |               ^^^^ not exported
+  = hint: The closest type is 'Point'.
+
+error: There is no import named 'shape'.
+ --> tests/test_error_types_named.mg:7:8
+  |
+7 | let b: shape.Point = shapes.make()
+  |        ^^^^^
+
+error: "modules/shipping" does not export the type 'Hidden'.
+ --> tests/test_error_types_named.mg:8:17
+  |
+8 | let c: shipping.Hidden = null
+  |                 ^^^^^^ not exported
+
+error: This value is a string, but the variable is declared as a Point.
+ --> tests/test_error_types_named.mg:9:23
+  |
+9 | let d: shapes.Point = "text"
+  |                       ^^^^^^ this is a string
+
+error: This dict is missing the field 'height'.
+  --> tests/test_error_types_named.mg:10:15
+   |
+10 | let e: Size = &< width = 1 >
+   |               ^^
+
+error: This value is a number, but the variable is declared as a string or null.
+  --> tests/test_error_types_named.mg:13:21
+   |
+13 | let name: string? = 5
+   |                     ^ this is a number
+
+error: This function returns a number or null, but this value is a string.
+  --> tests/test_error_types_named.mg:14:42
+   |
+14 | fn length(text: string?): number? return text end
+   |                                          ^^^^ this is a string
+
+error: 'port' is declared as a number or null, but this value is a string.
+  --> tests/test_error_types_named.mg:16:32
+   |
+16 | let config: Config = &< port = "80" >
+   |                                ^^^^ this is a string
+
+error: This dict is missing the field 'host'.
+  --> tests/test_error_types_named.mg:16:22
+   |
+16 | let config: Config = &< port = "80" >
+   |                      ^^
+
+error: This value is a string, but the variable is declared as a Color.
+  --> tests/test_error_types_named.mg:20:20
+   |
+20 | let color: Color = "red"
+   |                    ^^^^^ this is a string
+
+error: This value is a dict, but the variable is declared as an array.
+  --> tests/test_error_types_named.mg:21:20
+   |
+21 | let items: array = &< >
+   |                    ^^ this is a dict
+
+error: This value is an array, but the variable is declared as a dict.
+  --> tests/test_error_types_named.mg:22:22
+   |
+22 | let settings: dict = []
+   |                      ^ this is an array
+
+error: This value is a number, but the variable is declared as a function.
+  --> tests/test_error_types_named.mg:23:24
+   |
+23 | let action: function = 5
+   |                        ^ this is a number
+
+error: error has no field 'knd'.
+  --> tests/test_error_types_named.mg:25:15
+   |
+25 | print(problem.knd)
+   |               ^^^ not a field of error
+   = hint: The closest field is 'kind'.
+
+error: This function returns a number, but this value is null.
+  --> tests/test_error_types_named.mg:28:30
+   |
+28 | fn no_error(): number return null, "text" end
+   |                              ^^^^ this is null
+
+error: This function returns a number, but this value is a string.
+  --> tests/test_error_types_named.mg:29:29
+   |
+29 | fn no_null(): number return "x", Err("KeyError", "No such key") end
+   |                             ^^^ this is a string
+
+error: This function returns a number, but this value is null.
+  --> tests/test_error_types_named.mg:30:27
+   |
+30 | fn alone(): number return null end
+   |                           ^^^^ this is null
+
+error: 'total' is declared as a number, but this value is a string.
+  --> tests/test_error_types_named.mg:34:9
+   |
+34 | total = "five"
+   |         ^^^^^^ this is a string
+
+error: This call passes 1 argument, but the function takes 2.
+  --> tests/test_error_types_named.mg:41:1
+   |
+41 | add(3)
+   | ^^^
+
+error: This argument is a string, but the function expects a number.
+  --> tests/test_error_types_named.mg:42:15
+   |
+42 | add(Point(1), "3")
+   |               ^^^ this is a string
+
+error: Point has no field 'y'.
+  --> tests/test_error_types_named.mg:43:15
+   |
+43 | print(Point(1)["y"], Point(1)["x"] + "!")
+   |               ^^^^^ not a field of Point
+   = hint: Its fields are x, add.
+
+error: '+' needs two numbers or two strings, but these are a number and a string.
+  --> tests/test_error_types_named.mg:43:36
+   |
+43 | print(Point(1)["y"], Point(1)["x"] + "!")
+   |                                    ^
+   = hint: Turn the number into text first: tostring(n) + " items".
+
+error: Cannot set an index on a Point.
+  --> tests/test_error_types_named.mg:44:9
+   |
+44 | Point(1)["x"] = 2
+   |         ^^^^^
+   = hint: Only arrays and dicts can be changed by index.

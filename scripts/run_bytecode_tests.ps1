@@ -213,7 +213,7 @@ OP_MOVE = OPCODES["MOVE"]
 # byte 1 and a 16-bit offset in bytes 2-3.
 OFFSET_JUMPS = {OPCODES[name] for name in ("JMP", "LOOP")}
 REGISTER_JUMPS = {OPCODES[name] for name in (
-    "FORLOOP", "FORLOOP_INC", "FORLOOP_NUM", "FORLOOP_INC_NUM", "FORPREP_STEP",
+    "FORLOOP", "FORLOOP_INC", "FORPREP_STEP",
     "FORLOOP_STEP", "TESTJMP", "TESTERRJMP")}
 OP_TESTJMP = OPCODES["TESTJMP"]
 # Fused tests, each followed by a JMP word it takes or skips itself.

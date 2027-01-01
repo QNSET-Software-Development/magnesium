@@ -94,7 +94,7 @@ print(math.max(3, 1, 4, 1, 5))  // 5
 
 ## math.random(low?, high?)
 
-Return a random number. With no arguments, returns a fraction in `[0, 1)`. With one argument `n`, returns a whole number in `[1, n]`. With two arguments, returns a whole number in `[low, high]`. An empty range, such as `math.random(0)` or `math.random(5, 1)`, is a runtime error.
+Return a random number. With no arguments, returns a fraction in `[0, 1)`. With one argument `n`, returns a whole number in `[1, n]`. With two arguments, returns a whole number in `[low, high]`. An empty range, such as `math.random(0)` or `math.random(5, 1)`, is a runtime error, and so is a bound that is not a whole number.
 
 ```magnesium
 print(math.random())          // 0.0 .. 1.0

@@ -478,6 +478,13 @@ static int do_install_extension_from_source(const char *lsp_dir) {
 
     int installed = 0;
     if (packaged) {
+        /* Before version 3.9.0 the extension had another ID, and both cannot
+           run at once. */
+#ifdef _WIN32
+        run_cmd("code --uninstall-extension temporary.magnesium-vscode >NUL 2>NUL");
+#else
+        run_cmd("code --uninstall-extension temporary.magnesium-vscode >/dev/null 2>&1");
+#endif
 #ifdef _WIN32
         sprintf(cmd, "cd /d %s && code --install-extension magnesium.vsix 2>&1", quoted_dir);
 #else

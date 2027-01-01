@@ -49,6 +49,8 @@ if command -v code &>/dev/null && command -v npm &>/dev/null; then
         fi
         VSIX=$(ls -t "$LSP_DIR"/*.vsix 2>/dev/null | head -1)
         if [ -n "$VSIX" ]; then
+            # Before version 3.9.0 the extension had another ID, and both cannot run at once.
+            code --uninstall-extension temporary.magnesium-vscode &>/dev/null || true
             code --install-extension "$VSIX" 2>&1
             mkdir -p "$PREFIX/share/magnesium"
             echo "1" > "$PREFIX/share/magnesium/extension-installed"

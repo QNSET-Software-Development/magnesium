@@ -63,6 +63,7 @@ const char *mg_sys_c_enum_name(const char *type, int value) {
     if (strcmp(type, "MgTypeKind") == 0) {
         switch ((MgTypeKind)value) {
             MG_KIND(NAME) MG_KIND(ARRAY) MG_KIND(DICT) MG_KIND(FUNCTION) MG_KIND(SHAPE)
+            MG_KIND(OPTIONAL)
         }
     }
 #undef MG_KIND
@@ -135,10 +136,8 @@ size_t mg_sys_c_sizeof(const char *name) {
     MG_SIZEOF(ObjError);
     MG_SIZEOF(ObjVMTask);
     MG_SIZEOF(ObjCoroutine);
-    MG_SIZEOF(GlobalICEntry);
     MG_SIZEOF(FieldICEntry);
     MG_SIZEOF(MethodICEntry);
-    MG_SIZEOF(DictICEntry);
     MG_SIZEOF(VMRoot);
     MG_SIZEOF(MgHookInfo);
     MG_SIZEOF(NodeList);
@@ -155,6 +154,7 @@ size_t mg_sys_c_sizeof(const char *name) {
     if (strcmp(name, #type) == 0) return sizeof(((owner *)0)->as.member)
     MG_SIZEOF_AS(MgTypeName, MgTypeRef, name);
     MG_SIZEOF_AS(MgTypeArray, MgTypeRef, array);
+    MG_SIZEOF_AS(MgTypeOptional, MgTypeRef, optional);
     MG_SIZEOF_AS(MgTypeDict, MgTypeRef, dict);
     MG_SIZEOF_AS(MgTypeFunction, MgTypeRef, function);
     MG_SIZEOF_AS(MgTypeShape, MgTypeRef, shape);

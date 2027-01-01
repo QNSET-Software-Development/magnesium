@@ -39,8 +39,8 @@
  *                | '&<' [(NAME | STRING) '=' expression, ...] '>'
  *                | 'fn' '(' [param, ...] ')' [':' type] block 'end'
  *                | 'try' block 'end'
- *   type        -> NAME | 'null' | '[' type ']' | '&<' type ',' type '>'
- *                | '&<' NAME ':' type, ... '>' | 'fn' '(' [type, ...] ')' [':' type]
+ *   type        -> (NAME ['.' NAME] | 'null' | '[' type ']' | '&<' type ',' type '>'
+ *                | '&<' NAME ':' type, ... '>' | 'fn' '(' [type, ...] ')' [':' type]) ['?']
  *
  * A 'for' over a '..' or '..=' range counts through numbers; any other
  * iterable walks an array or dict. A lookup key is a single operand, and
@@ -84,6 +84,8 @@ typedef struct {
        x end`; the text after its ')'; and whether it was reported. */
     Token function_word;
     const char *function_body;
+    /* Tokens read ahead to tell a lookup from a comparison. */
+    int looked_ahead;
     bool function_reported;
     /* Levels of nesting being read now (see MG_MAX_NESTING). */
     int nesting;
@@ -177,6 +179,9 @@ void type_ref_free(MgTypeRef *type) {
     switch (type->kind) {
         case MG_TYPE_ARRAY:
             type_ref_free(type->as.array.element);
+            break;
+        case MG_TYPE_OPTIONAL:
+            type_ref_free(type->as.optional.element);
             break;
         case MG_TYPE_DICT:
             type_ref_free(type->as.dict.key);
@@ -562,6 +567,46 @@ static bool begin_error(void) {
     return true;
 }
 
+static int compare_names(const void *left, const void *right) {
+    const Token *a = *(const Token *const *)left;
+    const Token *b = *(const Token *const *)right;
+    if (a->length != b->length) return a->length < b->length ? -1 : 1;
+    int order = memcmp(a->start, b->start, (size_t)a->length);
+    if (order != 0) return order;
+    return a->start < b->start ? -1 : a->start > b->start;
+}
+
+/* Reports the first name that a list holds twice. The names are `count`
+   Tokens, `stride` bytes apart. `what` is as in "The parameter 'a' is
+   declared twice." */
+static void check_repeated_names(const Token *names, size_t stride, int count,
+                                 const char *what, const char *repeated) {
+    if (count < 2 || ps.panic_mode || ps.stopped) return;
+    const Token **sorted = (const Token **)mg_xmalloc(sizeof(Token *) * (size_t)count);
+    for (int i = 0; i < count; i++) {
+        sorted[i] = (const Token *)((const char *)names + stride * (size_t)i);
+    }
+    qsort(sorted, (size_t)count, sizeof(Token *), compare_names);
+    const Token *first = NULL;
+    const Token *again = NULL;
+    for (int i = 1; i < count; i++) {
+        const Token *a = sorted[i - 1];
+        const Token *b = sorted[i];
+        if (a->length == b->length && memcmp(a->start, b->start, (size_t)a->length) == 0 &&
+            (!again || b->start < again->start)) {
+            first = a;
+            again = b;
+        }
+    }
+    free(sorted);
+    if (!again) return;
+    ps.had_error = true;
+    mg_diag_error(again->start, again->length, again->line, "The %s '%.*s' is %s twice.", what,
+                  again->length, again->start, repeated);
+    mg_diag_label("the second one");
+    mg_diag_related(first->start, first->length, first->line, "the first one is here");
+}
+
 static void advance_token(void);
 static Token peek_next_token(void);
 static bool skip_bracketed(Scanner *scanner);
@@ -615,6 +660,7 @@ static void wrong_word_error(const Token *token, const char *word) {
     if (!begin_error()) return;
     mg_diag_error(token->start, token->length, token->line, "Use '%s', not '%.*s'.", word,
                   token->length, token->start);
+    mg_diag_replacement(word, (int)strlen(word), token->length);
 }
 
 /* A short description of a token for "found ..." labels. */
@@ -1089,6 +1135,11 @@ static MgTypeRef *parse_type_ref_inner(void);
 static MgTypeRef *parse_named_type_from_previous(void) {
     MgTypeRef *type = type_ref_alloc(MG_TYPE_NAME, ps.previous.line);
     type->as.name.name = ps.previous;
+    if (ps.previous.type == TOKEN_IDENTIFIER && match_token(TOKEN_DOT)) {
+        type->as.name.module = type->as.name.name;
+        consume(TOKEN_IDENTIFIER, "Expected the name of a type after '.'.");
+        type->as.name.name = ps.previous;
+    }
     return type;
 }
 
@@ -1158,6 +1209,13 @@ static MgTypeRef *parse_type_ref(void) {
     }
     MgTypeRef *type = parse_type_ref_inner();
     ps.nesting--;
+    /* T? is T or null. */
+    while (match_token(TOKEN_QUESTION)) {
+        if (type->kind == MG_TYPE_OPTIONAL) continue;
+        MgTypeRef *optional = type_ref_alloc(MG_TYPE_OPTIONAL, type->line);
+        optional->as.optional.element = type;
+        type = optional;
+    }
     return type;
 }
 
@@ -1325,7 +1383,9 @@ static ASTNode *parse_interp_string(void) {
             }
             bool interpolation_error = ps.had_error;
             bool stopped = ps.stopped;
+            int looked_ahead = ps.looked_ahead;
             ps = saved;
+            ps.looked_ahead = looked_ahead;
             if (interpolation_error) ps.had_error = true;
             if (stopped) stop_reading();
 
@@ -1557,6 +1617,16 @@ static ASTNode *parse_primary(void) {
 
             consume_closing(TOKEN_RIGHT_BRACE, &open, "Expected '}' to close the struct value.",
                             "the struct value");
+            int count = node->as.struct_literal.fields.count;
+            if (count > 1) {
+                Token *fields = (Token *)mg_xmalloc(sizeof(Token) * (size_t)count);
+                for (int i = 0; i < count; i++) {
+                    ASTNode *key = node->as.struct_literal.fields.pairs[i].key;
+                    fields[i] = (Token){TOKEN_IDENTIFIER, key->start, key->length, key->line};
+                }
+                check_repeated_names(fields, sizeof(Token), count, "field", "given a value");
+                free(fields);
+            }
             return node;
         }
         if (check(TOKEN_LEFT_PAREN) && token_matches(&ps.previous, "function")) {
@@ -1599,12 +1669,23 @@ typedef enum {
     LESS_IS_UNPARENTHESIZED_LOOKUP
 } LessKind;
 
+/* How far the search for a badly written lookup key reads, and how many
+   tokens all lookups read ahead once the code has an error. Both only affect
+   which error is reported, and keep the time to read bad code linear. */
+#define LOOKUP_KEY_TOKENS 200
+#define LOOK_AHEAD_AFTER_ERROR 100000
+
+static Token look_ahead(Scanner *scanner) {
+    if (ps.looked_ahead < INT_MAX) ps.looked_ahead++;
+    return scan_token(scanner);
+}
+
 /* Consumes tokens up to and including the bracket that closes the one just
  * consumed. Fails at the end of input or on a lexical error. */
 static bool skip_bracketed(Scanner *scanner) {
     int depth = 1;
     for (;;) {
-        Token token = scan_token(scanner);
+        Token token = look_ahead(scanner);
         switch (token.type) {
             case TOKEN_EOF:
             case TOKEN_ERROR:
@@ -1625,12 +1706,14 @@ static bool skip_bracketed(Scanner *scanner) {
     }
 }
 
-/* Scans one lookup operand and leaves the scanner just after it. */
-static bool scan_lookup_operand(Scanner *scanner) {
-    Token token = scan_token(scanner);
+/* Scans one lookup operand and leaves the scanner just after it. `depth`
+   counts the lookups around it, which nest no deeper than other code. */
+static bool scan_lookup_operand(Scanner *scanner, int depth) {
+    if (depth > MG_MAX_NESTING) return false;
+    Token token = look_ahead(scanner);
     switch (token.type) {
         case TOKEN_AT:
-            if (scan_token(scanner).type != TOKEN_IDENTIFIER) return false;
+            if (look_ahead(scanner).type != TOKEN_IDENTIFIER) return false;
             break;
         case TOKEN_LEFT_PAREN:
             if (!skip_bracketed(scanner)) return false;
@@ -1649,14 +1732,15 @@ static bool scan_lookup_operand(Scanner *scanner) {
 
     for (;;) {
         Scanner before = *scanner;
-        token = scan_token(scanner);
+        token = look_ahead(scanner);
         if (token.type == TOKEN_DOT) {
-            if (scan_token(scanner).type != TOKEN_IDENTIFIER) return false;
+            if (look_ahead(scanner).type != TOKEN_IDENTIFIER) return false;
         } else if (token.type == TOKEN_LEFT_BRACKET || token.type == TOKEN_LEFT_PAREN) {
             if (!skip_bracketed(scanner)) return false;
         } else if (token.type == TOKEN_LESS) {
             Scanner nested = *scanner;
-            if (!scan_lookup_operand(&nested) || scan_token(&nested).type != TOKEN_GREATER) {
+            if (!scan_lookup_operand(&nested, depth + 1) ||
+                look_ahead(&nested).type != TOKEN_GREATER) {
                 *scanner = before;
                 return true;
             }
@@ -1695,8 +1779,8 @@ static bool unparenthesized_lookup_key(Scanner scanner, Token after_operand, int
     }
 
     int depth = 0;
-    for (;;) {
-        Token token = scan_token(&scanner);
+    for (int read = 0; read < LOOKUP_KEY_TOKENS; read++) {
+        Token token = look_ahead(&scanner);
         if (token.type == TOKEN_EOF || token.type == TOKEN_ERROR || token.line != line) {
             return false;
         }
@@ -1774,11 +1858,13 @@ static bool unparenthesized_lookup_key(Scanner scanner, Token after_operand, int
                 break;
         }
     }
+    return false;
 }
 
 static LessKind classify_less(void) {
+    if (ps.had_error && ps.looked_ahead > LOOK_AHEAD_AFTER_ERROR) return LESS_IS_COMPARISON;
     Scanner lookahead = ps.scanner;
-    if (!scan_lookup_operand(&lookahead)) return LESS_IS_COMPARISON;
+    if (!scan_lookup_operand(&lookahead, 0)) return LESS_IS_COMPARISON;
     Token after = scan_token(&lookahead);
     if (after.type == TOKEN_GREATER) return LESS_IS_LOOKUP;
     if (unparenthesized_lookup_key(lookahead, after, ps.current.line)) {
@@ -2387,6 +2473,8 @@ static ASTNode *parse_if_rest(Token *opener) {
                 mg_diag_error(else_token.start,
                               (int)(if_token.start + if_token.length - else_token.start),
                               else_token.line, "Use 'elseif', not 'else if'.");
+                mg_diag_replacement("elseif", 6,
+                                    (int)(if_token.start + if_token.length - else_token.start));
                 mg_diag_label("this starts a new 'if' that needs its own 'end'");
                 return first;
             }
@@ -2578,6 +2666,8 @@ static ASTNode *parse_fn_declaration(void) {
 
     consume_closing(TOKEN_RIGHT_PAREN, &params_open, "Expected ')' after the parameters.",
                     "the parameter list");
+    check_repeated_names(&node->as.fn_decl.params[0].name, sizeof(Param),
+                         node->as.fn_decl.param_count, "parameter", "declared");
 
     if (match_token(TOKEN_COLON)) {
         node->as.fn_decl.return_type = parse_type_ref();
@@ -2639,6 +2729,8 @@ static ASTNode *parse_struct_declaration(void) {
     }
 
     consume_end(&opener, "struct");
+    check_repeated_names(&node->as.struct_decl.fields[0].name, sizeof(Param),
+                         node->as.struct_decl.field_count, "field", "declared");
     return node;
 }
 
@@ -2672,6 +2764,8 @@ static ASTNode *parse_enum_declaration(void) {
     }
 
     consume_closing(TOKEN_RIGHT_BRACE, &open, "Expected '}' to close the enum.", "the enum");
+    check_repeated_names(node->as.enum_decl.variants, sizeof(Token),
+                         node->as.enum_decl.variant_count, "enum member", "declared");
     return node;
 }
 
@@ -2772,6 +2866,10 @@ static ASTNode *parse_extern_declaration(void) {
         }
 
         consume(TOKEN_RIGHT_PAREN, "Expected ')' after the parameters.");
+        if (node->as.extern_decl.param_count > 0) {
+            check_repeated_names(&node->as.extern_decl.params[0].name, sizeof(Param),
+                                 node->as.extern_decl.param_count, "parameter", "declared");
+        }
         consume(TOKEN_COLON, "Expected ':' and the return type after ')'.");
         node->as.extern_decl.type = parse_type_ref();
         return node;
@@ -2893,6 +2991,7 @@ static void check_tree_depth(ASTNode *program) {
 ASTNode *parse(const char *source, bool *had_error) {
     scanner_init(&ps.scanner, source);
     ps.had_error = false;
+    ps.looked_ahead = 0;
     ps.panic_mode = false;
     ps.after_lookup = NULL;
     ps.source = source;

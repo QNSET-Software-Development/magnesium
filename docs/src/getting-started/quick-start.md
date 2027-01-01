@@ -14,6 +14,8 @@ Run it with:
 magnesium hello.mg
 ```
 
+To try single lines instead, start `magnesium` without a file. It shows the value of each expression.
+
 ## Variables
 
 Use `let` for normal variables:

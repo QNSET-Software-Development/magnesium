@@ -1,0 +1,21 @@
+[-inf, -1, 1, 1, 2.5, 3, 7, nan]	true
+["", "Fig", "app", "apple", "pear"]
+[]	[5]	[1, 2]
+[3, 2, 1]
+Bo	20
+Di	20
+Ada	36
+Cy	36
+wrong:	0
+stable:	true
+[[0, 5], [1, 2], [1, 9]]
+array.sort() needs all numbers or all strings, but item 1 is a string ("a").
+array.sort() needs all numbers or all strings, but item 1 is null.
+array.sort() needs all numbers or all strings, but item 0 is an array (1 item).
+array.sort() needs an array, but got a string ("text").
+array.sort() needs a function that compares two items, but got a number (5).
+The function given to array.sort() must return true or false, but it returned a number (-1).
+This function takes 1 argument, but this call passes 2.
+This comparison needs two numbers or two strings, but got null.
+The function given to array.sort() changed the length of the array.
+[3, 2, 1]

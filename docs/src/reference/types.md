@@ -203,6 +203,68 @@ error: This value is a string, but the variable is declared as a number.
   |                     ^^^^^ this is a string
 ```
 
+A variable without a written type has the type of the value it got last. When a branch, a loop or a function gives it a value of another type, the checker cannot know which one it holds, so the variable counts as `any` from there on:
+
+```mg
+!strict
+
+let best = null
+for score in [3, 9, 4]
+    if best == null or score > best then best = score end
+end
+print(best + 1)
+```
+
+An array or dict literal in such a variable can get items of any type later, so its items count as `any`:
+
+```mg
+!strict
+
+let scores = &< Ada = 3 >
+scores.Grace = "none yet"
+let names = []
+push(names, "Ada")
+print(names[0] + "!", scores.Grace)
+```
+
+A variable with a written type only takes values of that type, wherever they are set. Without a value, as in `let total: number`, it is `null` until it gets its first one.
+
+A return type is the type of the first value that a function returns. A function that fails returns `null` and an error instead, whatever its return type is:
+
+```mg
+!strict
+
+fn divide(a: number, b: number): number
+    if b == 0 then return null, Err("MathError", "Division by zero") end
+    return a / b
+end
+
+let result, err = divide(1, 0)
+print(result, err.kind)
+```
+
+`!strict` also checks what a file imports:
+
+```mg,fragment
+!strict
+import "geo"
+
+geo.area(2, 3)      // checked against the declaration in geo.mg
+geo.aera(2, 3)      // error: "geo" does not export 'aera'.
+math.sqroot(4)      // error: The module 'math' has no 'sqroot'.
+```
+
+The types come from the annotations in the imported file, whichever mode that file uses. A constant has the type of its value. An exported `let` without a type counts as `any`, since it can change. A module is a dict, so a script can add a name to it with `geo.extra = 1`, and the file that does so can use that name.
+
+## Warnings
+
+A file that compiles can still contain mistakes. `magnesium --check` and the language server warn about them in every mode except `!nocheck`:
+
+- a name that an imported file does not export, or that a library module does not have;
+- a call that passes more or fewer arguments than the function takes;
+- a variable, a function or an import that nothing uses. Start a name with `_` when that is intended;
+- code after `return`, `break` or `continue`, which never runs.
+
 ## Static Type Syntax
 
 Primitive static types:
@@ -214,6 +276,17 @@ bool
 null
 any
 unknown
+array
+dict
+function
+error
+```
+
+`array`, `dict` and `function` take every array, dict or function, whatever it holds or takes. `error` is what `Err` makes. The name of an enum is a type too, and its values are numbers:
+
+```mg
+enum Color { Red, Green }
+let color: Color = Color.Red
 ```
 
 Array types:
@@ -238,6 +311,42 @@ type ScoreCallback = fn(number): null
 ```
 
 `null` is the return type for functions with no useful result.
+
+`T?` is a type for `T` or `null`:
+
+```mg
+!strict
+
+struct Node
+    value: number
+    next: Node?
+end
+
+fn last(node: Node): number
+    while node.next != null
+        node = node.next
+    end
+    return node.value
+end
+
+print(last(Node(1, Node(2, null))))
+```
+
+The checker does not follow which values the code has compared with `null`, so a `T?` can be used like a `T` everywhere. In a data shape, a field of such a type can be missing. `fn(): string?` is a function that returns a string or `null`. For a function that can itself be `null`, name its type first: `type Callback = fn(): null` and then `Callback?`.
+
+A struct, an enum or a `type` that another file exports is written with the name of the import:
+
+```mg,fragment
+!strict
+import "geo"
+
+let start: geo.Point = geo.make()
+fn length(point: geo.Point): number
+    return point.x + point.y
+end
+```
+
+`Point` alone means the same when this file has no type of that name.
 
 ## `any` And `unknown`
 
@@ -275,6 +384,61 @@ let player: PlayerData = &<
 ```
 
 Shapes are open by default. Required fields must exist, but a value may carry extra fields. This matches dynamic data from config files, parsed payloads, and host APIs. In `!strict`, reading a field the shape does not declare, such as `player.level` above, is a type error.
+
+A `type` can stand inside a function or another block, as a struct can. Its name then ends with that block.
+
+The fields of a dict literal are checked one by one wherever its type is known: after `let`, in an assignment, in a `return`, as an argument, and inside another literal. The items of an array literal are checked the same way, so `[]` fits every array type.
+
+```mg
+!strict
+
+type PlayerData = &< name: string, score: number >
+
+fn new_player(name: string): PlayerData
+    return &< name = name, score = 0 >
+end
+
+fn top_scores(players: [PlayerData]): [number]
+    let scores: [number] = []
+    for player in players
+        push(scores, player.score)
+    end
+    return scores
+end
+
+print(len(top_scores([new_player("Ada"), &< name = "Grace", score = 5 >])))
+```
+
+A type can name itself, and structs and types can name each other in any order:
+
+```mg
+!strict
+
+struct Folder
+    files: [File]
+    folders: [Folder]
+end
+
+struct File
+    name: string
+    size: number
+end
+
+fn total_size(folder: Folder): number
+    let sum = 0
+    for file in folder.files
+        sum += file.size
+    end
+    for inner in folder.folders
+        sum += total_size(inner)
+    end
+    return sum
+end
+
+print(total_size(Folder([File("a.txt", 3)], [Folder([File("b.txt", 4)], [])])))
+```
+
+A literal in a variable without a written type is only known to be a dict or an array. Write the type, as in `let player: PlayerData = ...` above, when a dict is returned or passed on as a data shape. Writing it for an array, as in `let scores: [number] = []`, makes the checker look at its items.
 
 Use a struct instead when Magnesium owns the fixed runtime record:
 

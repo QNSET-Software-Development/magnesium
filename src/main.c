@@ -1,7 +1,8 @@
 /* ========================================================================
  * The magnesium command: runs a script (.mg), a bytecode file (.mgc) or
  * standard input (-); `build` compiles to .mgc, --check compiles without
- * running, and --lsp starts the language server.
+ * running, and --lsp starts the language server. The other commands are in
+ * commands.c.
  * ======================================================================== */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,137 +12,38 @@
 #include "magnesium.h"
 #include "lsp.h"
 
-#ifdef _WIN32
-  #define WIN32_LEAN_AND_MEAN
-  #include <windows.h>
-#else
-  #include <unistd.h>
-#endif
+#include "commands.h"
 
-/* Whether errors on stderr can be colored: stderr is a console or terminal
-   and NO_COLOR (no-color.org) is not set. On Windows this also turns on
-   the console's handling of ANSI colors. */
-static bool errors_in_color(void) {
-    const char *no_color = getenv("NO_COLOR");
-    if (no_color && no_color[0]) return false;
 #ifdef _WIN32
-    HANDLE handle = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD mode = 0;
-    if (handle == INVALID_HANDLE_VALUE || !GetConsoleMode(handle, &mode)) return false;
-    if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) return true;
-    return SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
-#else
-    const char *term = getenv("TERM");
-    if (term && strcmp(term, "dumb") == 0) return false;
-    return isatty(STDERR_FILENO) != 0;
+  #include <process.h>
 #endif
-}
 
 static void print_usage(void) {
-    printf("Magnesium v%s\n", MG_VERSION_STRING);
-    printf("Usage: magnesium [options] <script.mg> | <script.mgc> | -\n");
-    printf("Options:\n");
-    printf("  -v, --version    Print version info\n");
-    printf("  -c, --check      Syntax check (compile without executing)\n");
-    printf("  -t, --time       Time the execution\n");
-    printf("  --timeout <ms>   Stop the script with a DeadlineError after <ms> milliseconds\n");
-    printf("  --memory-limit <MB>\n");
-    printf("                   Stop the script with a MemoryError past <MB> megabytes\n");
-    printf("  --lsp            Start language server (LSP protocol over stdio)\n");
-    printf("  build <script>   Compile to bytecode (.mgc)\n");
-}
-
-static char *read_file(const char *path) {
-    FILE *file = fopen(path, "rb");
-    if (!file) {
-        fprintf(stderr, "error: Cannot open \"%s\".\n", path);
-        exit(74);
-    }
-
-    if (fseek(file, 0L, SEEK_END) != 0) {
-        fprintf(stderr, "error: Cannot read \"%s\".\n", path);
-        fclose(file);
-        exit(74);
-    }
-    long end = ftell(file);
-    if (end < 0 || (unsigned long)end > (unsigned long)(SIZE_MAX - 1)) {
-        fprintf(stderr, "error: Cannot read the size of \"%s\".\n", path);
-        fclose(file);
-        exit(74);
-    }
-    size_t file_size = (size_t)end;
-    if (fseek(file, 0L, SEEK_SET) != 0) {
-        fprintf(stderr, "error: Cannot read \"%s\".\n", path);
-        fclose(file);
-        exit(74);
-    }
-
-    char *buffer = (char *)malloc(file_size + 1);
-    if (!buffer) {
-        fprintf(stderr, "error: Out of memory reading \"%s\".\n", path);
-        fclose(file);
-        exit(74);
-    }
-
-    size_t bytes_read = fread(buffer, sizeof(char), file_size, file);
-    if (bytes_read < file_size) {
-        fprintf(stderr, "error: Cannot read \"%s\".\n", path);
-        fclose(file);
-        free(buffer);
-        exit(74);
-    }
-    if (memchr(buffer, '\0', file_size) != NULL) {
-        fprintf(stderr, "error: \"%s\" contains a NUL byte.\n", path);
-        fclose(file);
-        free(buffer);
-        exit(65);
-    }
-
-    buffer[bytes_read] = '\0';
-    if (fclose(file) != 0) {
-        fprintf(stderr, "error: Cannot close \"%s\".\n", path);
-        free(buffer);
-        exit(74);
-    }
-    return buffer;
-}
-
-static char *read_stdin(bool *contains_nul) {
-    size_t capacity = 1024;
-    size_t count = 0;
-    char *buffer = malloc(capacity);
-    if (!buffer) return NULL;
-    if (contains_nul) *contains_nul = false;
-
-    int c;
-    while ((c = getchar()) != EOF) {
-        if (count + 1 >= capacity) {
-            if (capacity > SIZE_MAX / 2) {
-                free(buffer);
-                return NULL;
-            }
-            capacity *= 2;
-            char *new_buf = realloc(buffer, capacity);
-            if (!new_buf) { free(buffer); return NULL; }
-            buffer = new_buf;
-        }
-        if (c == '\0' && contains_nul) *contains_nul = true;
-        buffer[count++] = (char)c;
-    }
-    if (ferror(stdin)) {
-        free(buffer);
-        return NULL;
-    }
-    buffer[count] = '\0';
-    return buffer;
-}
-
-static bool ends_with(const char *str, const char *suffix) {
-    if (!str || !suffix) return false;
-    size_t len_str = strlen(str);
-    size_t len_suffix = strlen(suffix);
-    if (len_suffix > len_str) return false;
-    return strncmp(str + len_str - len_suffix, suffix, len_suffix) == 0;
+    printf("Magnesium v%s\n"
+           "\n"
+           "Usage:\n"
+           "  magnesium [options] <script>   Run a .mg or .mgc file, or - for standard input\n"
+           "  magnesium build <script>       Compile a script to bytecode (.mgc)\n"
+           "  magnesium fmt <path>...        Indent scripts, or all scripts in a folder\n"
+           "  magnesium test [path]...       Run the test_*.mg files of a folder\n"
+           "  magnesium repl                 Run what is typed, line by line\n"
+           "\n"
+           "Options:\n"
+           "  -c, --check            Compile without running, and show errors and warnings\n"
+           "  -t, --time             Show how long the script ran\n"
+           "  --timeout <ms>         Stop the script after <ms> milliseconds\n"
+           "  --memory-limit <MB>    Stop the script when it needs more than <MB> megabytes\n"
+           "  --lsp                  Start the language server\n"
+           "  -v, --version          Show the version\n"
+           "  -h, --help             Show this help\n"
+           "\n"
+           "fmt:\n"
+           "  -c, --check            Name the files that are not formatted, and change none\n"
+           "\n"
+           "test:\n"
+           "  -v, --verbose          Name the tests that pass too\n"
+           "  --timeout <ms>         Stop a test after <ms> milliseconds instead of 60000\n",
+           MG_VERSION_STRING);
 }
 
 static char *build_output_path(const char *source_path) {
@@ -156,8 +58,7 @@ static char *build_output_path(const char *source_path) {
     return output;
 }
 
-/* Parses a whole number that fits in 32 bits. */
-static bool parse_whole_number(const char *text, uint32_t *out) {
+bool parse_whole_number(const char *text, uint32_t *out) {
     if (!text || !*text) return false;
     uint64_t value = 0;
     for (const char *p = text; *p; p++) {
@@ -169,9 +70,42 @@ static bool parse_whole_number(const char *text, uint32_t *out) {
     return true;
 }
 
+#ifdef _WIN32
+/* The arguments main() gets are in the system code page, which cannot hold
+   every file name. These are the same ones as UTF-8, kept until the program
+   ends. NULL when out of memory. They come from the C runtime, since
+   CommandLineToArgvW would load SHELL32.dll and make every launch slower. */
+static char **utf8_arguments(int *argc) {
+    if (_configure_wide_argv(_crt_argv_unexpanded_arguments) != 0) return NULL;
+    int count = __argc;
+    wchar_t **wide = __wargv;
+    if (!wide) return NULL;
+    char **argv = (char **)calloc((size_t)count + 1, sizeof(char *));
+    for (int i = 0; argv && i < count; i++) {
+        argv[i] = mg_from_wide(wide[i]);
+        if (!argv[i]) argv = NULL;
+    }
+    if (argv) *argc = count;
+    return argv;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    char **utf8 = utf8_arguments(&argc);
+    if (utf8) argv = utf8;
+#endif
     if (argc < 2) {
+        if (input_is_terminal()) return repl_command();
         print_usage();
+        return 1;
+    }
+    const char *command = argv[1];
+    if (strcmp(command, "fmt") == 0) return fmt_command(argc - 2, argv + 2);
+    if (strcmp(command, "test") == 0) return test_command(argc - 2, argv + 2);
+    if (strcmp(command, "repl") == 0) {
+        if (argc == 2) return repl_command();
+        fprintf(stderr, "error: repl takes no arguments.\n");
         return 1;
     }
 
@@ -185,6 +119,9 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "version") == 0) {
             printf("Magnesium v%s\n", MG_VERSION_STRING);
+            return 0;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "help") == 0) {
+            print_usage();
             return 0;
         } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--check") == 0) {
             check_only = true;
@@ -220,7 +157,12 @@ int main(int argc, char **argv) {
                     return 1;
                 }
 
-                char *source = read_file(src_path);
+                int read_error = 0;
+                char *source = read_script(src_path, &read_error);
+                if (!source) {
+                    free(out_path);
+                    return read_error;
+                }
                 VM *vm = vm_new();
                 if (!vm) {
                     fprintf(stderr, "error: Out of memory.\n");
@@ -271,6 +213,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    bool is_bytecode = ends_with(script_path, ".mgc");
+    const char *name = strcmp(script_path, "-") == 0 ? "<stdin>" : script_path;
+    char *source = NULL;
+    if (!is_bytecode) {
+        int read_error = 0;
+        source = read_script(script_path, &read_error);
+        if (!source) return read_error;
+    }
     VM *vm = vm_new();
     if (!vm) {
         fprintf(stderr, "error: Out of memory.\n");
@@ -281,72 +231,33 @@ int main(int argc, char **argv) {
     if (memory_limit_mb != 0) {
         vm_set_memory_limit(vm, (size_t)memory_limit_mb * 1024 * 1024);
     }
-    InterpretResult result;
 
-    if (strcmp(script_path, "-") == 0) {
-        bool contains_nul = false;
-        char *source = read_stdin(&contains_nul);
-        if (!source) {
-            fprintf(stderr, "error: Cannot read standard input.\n");
-            vm_delete(vm);
-            return 74;
-        }
-        if (contains_nul) {
-            fprintf(stderr, "error: Standard input contains a NUL byte.\n");
-            free(source);
-            vm_delete(vm);
-            return 65;
-        }
-        if (check_only) {
-            ObjFunction *func = vm_compile_named(vm, source, "<stdin>");
-            result = func ? INTERPRET_OK : INTERPRET_COMPILE_ERROR;
-            if (result == INTERPRET_OK) printf("Syntax OK\n");
-        } else if (time_execution) {
-            clock_t start = clock();
-            result = vm_interpret_named(vm, source, "<stdin>");
-            clock_t end = clock();
-            printf("\nExecution time: %.4f seconds\n",
-                   ((double)(end - start)) / CLOCKS_PER_SEC);
-        } else {
-            result = vm_interpret_named(vm, source, "<stdin>");
-        }
-        free(source);
-    } else if (ends_with(script_path, ".mgc")) {
-        ObjFunction *func = vm_load_bytecode(vm, script_path);
-        if (!func) {
-            fprintf(stderr, "error: Cannot load %s: %s\n", script_path,
-                    vm_last_error(vm));
+    ObjFunction *function = NULL;
+    if (is_bytecode) {
+        function = vm_load_bytecode(vm, script_path);
+        if (!function) {
+            fprintf(stderr, "error: Cannot load %s: %s\n", script_path, vm_last_error(vm));
             vm_delete(vm);
             return 1;
         }
-        if (check_only) {
-            result = INTERPRET_OK;
-            printf("Bytecode OK\n");
-        } else if (time_execution) {
-            clock_t start = clock();
-            result = vm_run_function(vm, func);
-            clock_t end = clock();
-            printf("\nExecution time: %.4f seconds\n", ((double)(end - start)) / CLOCKS_PER_SEC);
-        } else {
-            result = vm_run_function(vm, func);
-        }
-    } else {
-        char *source = read_file(script_path);
-        if (check_only) {
-            ObjFunction *func = vm_compile_named(vm, source, script_path);
-            result = func ? INTERPRET_OK : INTERPRET_COMPILE_ERROR;
-            if (result == INTERPRET_OK) printf("Syntax OK\n");
-        } else if (time_execution) {
-            clock_t start = clock();
-            result = vm_interpret_named(vm, source, script_path);
-            clock_t end = clock();
-            printf("\nExecution time: %.4f seconds\n", ((double)(end - start)) / CLOCKS_PER_SEC);
-        } else {
-            result = vm_interpret_named(vm, source, script_path);
-        }
-        free(source);
     }
-
+    InterpretResult result;
+    if (check_only) {
+        if (!is_bytecode) function = mg_check_file(vm, source, name);
+        result = function ? INTERPRET_OK : INTERPRET_COMPILE_ERROR;
+        if (function && !is_bytecode) mg_print_warnings(source, name, vm->color_errors);
+        if (function) printf(is_bytecode ? "Bytecode OK\n" : "Syntax OK\n");
+    } else {
+        clock_t start = clock();
+        result = is_bytecode ? vm_run_function(vm, function)
+                             : vm_interpret_named(vm, source, name);
+        clock_t end = clock();
+        if (time_execution) {
+            printf("\nExecution time: %.4f seconds\n",
+                   (double)(end - start) / CLOCKS_PER_SEC);
+        }
+    }
+    free(source);
     vm_delete(vm);
 
     switch (result) {

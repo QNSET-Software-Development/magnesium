@@ -8,6 +8,15 @@
    1 without one. */
 int mg_lsp_run(void);
 
+/* Prints the warnings about a script that compiles, such as a variable that
+   nothing uses, to stderr. `path` is its file. Returns how many there are. */
+int mg_print_warnings(const char *source, const char *path, bool color);
+
+/* The source with each line indented by the blocks around it, or NULL when out
+   of memory. The caller frees it. `unfinished`, which may be NULL, tells
+   whether a block, a bracket or a string is still open at the end. */
+char *mg_format_source(const char *source, bool *unfinished);
+
 /* For tests: handles one JSON-RPC message the way the server loop does.
    Returns -1 to go on, or the exit code once the message was `exit`. */
 int mg_lsp_handle_message(const char *message);

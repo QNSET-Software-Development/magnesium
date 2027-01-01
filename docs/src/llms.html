@@ -11,7 +11,7 @@
 
 <p>Magnesium is an embeddable, data-oriented scripting language with a register-based VM. Lua is a reference point for embedding expectations, not a syntax target. Files use the <code>.mg</code> extension. Compiled bytecode uses <code>.mgc</code>.</p>
 
-<p><strong>Version:</strong> 1.3.1. Everything below describes this version.</p>
+<p><strong>Version:</strong> 1.3.2. Everything below describes this version.</p>
 
 <h2>Changes Since 1.2.0</h2>
 
@@ -38,6 +38,20 @@
 <li>Native code that uses the fields of <code>VM</code> must be recompiled. <code>ObjString.hash</code> is <code>0</code> until <code>string_hash(string)</code> computes it, and equal texts can be different objects, so compare strings with <code>values_equal</code> and not by address.</li>
 </ul>
 
+<p>1.3.2 differs from 1.3.1:</p>
+<ul>
+<li><code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code> compare two strings byte by byte, and <code>array.sort(arr, before?)</code> sorts an array.</li>
+<li>Calls nest 10,000 deep instead of 255.</li>
+<li><code>-0</code> prints as <code>0</code>.</li>
+<li>These mistakes used to pass silently and are errors now: <code>len</code>, <code>push</code> or <code>task.run</code> with the wrong kind of value, as in <code>len(null)</code>; more values than fields in <code>Point(1, 2, 3)</code>; the same name twice in a parameter list, an enum, a struct or a struct literal; a position, count or <code>math.random</code> bound that is not a whole number; a range past 2^53 - 1; adding a key to a dict inside a <code>for</code> loop over it. Reading <code>arr[1.5]</code> gives <code>null</code>.</li>
+<li>New types: <code>T?</code> for <code>T</code> or <code>null</code>, <code>geo.Point</code> for a type of an imported file, and <code>array</code>, <code>dict</code>, <code>function</code>, <code>error</code> and the names of enums (see Optional Static Types).</li>
+<li><code>!strict</code> accepts correct code that 1.3.1 rejected, such as <code>return null, Err(...)</code>, <code>_"n: {n}"</code>, types that name each other, and a variable that a loop or branch sets to another type. It also checks what a file imports: a name that a module does not have is an error.</li>
+<li><code>magnesium --check</code> and the language server give warnings for unused names, wrong argument counts, unknown module names and code that never runs.</li>
+<li>On Windows, file names can hold any character, and a module imported in two cases loads once.</li>
+<li><code>magnesium fmt</code>, <code>magnesium test</code> and <code>magnesium repl</code> are new (see CLI Usage).</li>
+<li><code>.mgc</code> files must be rebuilt: the bytecode format is 1.19. Native code must be recompiled, and must never free or resize the memory of a string, array or dict, which can be part of the object.</li>
+</ul>
+
 <p>Code written for 1.2.0 may need these changes:</p>
 <ul>
 <li><code>while</code> is a keyword, so it cannot be a name.</li>
@@ -48,7 +62,7 @@
 <li>In <code>!strict</code>, every assignment is type-checked, not only the first value.</li>
 <li>Messages are reworded, both in printed errors and in <code>err.message</code>. Compare <code>err.kind</code>, whose values did not change.</li>
 <li><code>math.random</code> gives other numbers for the same seed than 1.2.0 did.</li>
-<li><code>.mgc</code> files must be rebuilt: the bytecode format is 1.18.</li>
+<li><code>.mgc</code> files must be rebuilt: the bytecode format is 1.19.</li>
 <li>Native code must be recompiled. <code>IS_ERROR</code> is now <code>IS_ERROR_OBJ</code>, and <code>DictEntry.key</code> is a <code>Value</code>.</li>
 </ul>
 
@@ -72,7 +86,7 @@
 <tr><td>Null</td><td><code>null</code></td><td>Missing value</td></tr>
 <tr><td>Array</td><td><code>[1, 2, 3]</code></td><td>Zero-indexed, mutable. Setting an index past the end fills the gap with <code>null</code></td></tr>
 <tr><td>Dict</td><td><code>&amp;&lt; key = val &gt;</code></td><td>Keys of any value except <code>null</code> and <code>nan</code>, insertion order. Lookup: <code>d["key"]</code> or <code>d.key</code></td></tr>
-<tr><td>Struct</td><td><code>Point { x = 1, y = 2 }</code> or <code>Point(1, 2)</code></td><td>Fixed-shape named fields. Faster than dicts. A field left out is <code>null</code>. Writing an undeclared field is a runtime error; reading one gives <code>null</code></td></tr>
+<tr><td>Struct</td><td><code>Point { x = 1, y = 2 }</code> or <code>Point(1, 2)</code></td><td>Fixed-shape named fields. Faster than dicts. A field left out is <code>null</code>, and more values than fields is an error. Writing an undeclared field is a runtime error; reading one gives <code>null</code></td></tr>
 <tr><td>Function</td><td><code>fn(x) return x end</code></td><td>First-class. Supports multi-return</td></tr>
 <tr><td>Error</td><td><code>Err("Kind", "msg")</code></td><td>Has <code>.kind</code>, <code>.message</code>, <code>.hint</code>, <code>.file</code>, <code>.line</code>, <code>.function</code>, <code>.report</code></td></tr>
 </table>
@@ -121,9 +135,15 @@ let tags: &amp;&lt;string, bool&gt; = &amp;&lt; boss = true &gt;
 
 <p>In <code>!strict</code> files:</p>
 <ul>
-<li>Every assignment is checked: variables, fields, indexes and each target of <code>a, b = b, a</code>. A variable without an annotation may change type.</li>
+<li>Every assignment is checked: variables, fields, indexes and each target of <code>a, b = b, a</code>. A variable without an annotation may change type. When a branch, a loop or a function changes it, it counts as <code>any</code> from there on.</li>
 <li>A data shape such as <code>PlayerData</code> is open: the dict may hold more fields than it declares. Reading or setting an undeclared one is a type error, as <code>p.level</code> and as <code>p["level"]</code>.</li>
-<li>A dict literal's key type comes from its keys: <code>&amp;&lt; 1 = "a" &gt;</code> is a <code>&amp;&lt;number, string&gt;</code>. An index of another key type is a type error.</li>
+<li>Array and dict literals are checked item by item wherever the type is known: after <code>let</code>, in assignments, <code>return</code>, arguments and other literals. In a variable without a written type they are only a dict or an array whose items count as <code>any</code>. Write the type, as in <code>let player: PlayerData = ...</code>, before a dict is returned or passed as a data shape.</li>
+<li>A <code>struct</code>, <code>enum</code> or <code>type</code> inside a function or block ends with that block. Types can name themselves and each other in any order.</li>
+<li>Type names: <code>number</code>, <code>string</code>, <code>bool</code>, <code>null</code>, <code>any</code>, <code>unknown</code>, <code>array</code>, <code>dict</code>, <code>function</code>, <code>error</code>, and those of structs, enums (their values are numbers) and <code>type</code> aliases. Composite types: <code>[T]</code>, <code>&amp;&lt;K, V&gt;</code>, <code>&amp;&lt; name: T &gt;</code>, <code>fn(T): R</code>.</li>
+<li><code>T?</code> is <code>T</code> or <code>null</code>, as in <code>next: Node?</code>. It can be used like a <code>T</code> without a check. A field of such a type can be missing in a data shape.</li>
+<li><code>geo.Point</code> is the type <code>Point</code> that the imported file <code>geo</code> exports.</li>
+<li>A return type is that of the first value. <code>return null, Err(...)</code> fits every return type.</li>
+<li><code>let total: number</code> without a value is <code>null</code> until it gets one.</li>
 </ul>
 
 <h2>Operators</h2>
@@ -152,7 +172,7 @@ step  // on the range's line: 0..10 step 3 -> 0,3,6,9
 <ul>
 <li><code>%</code> is truncated modulo: the result has the dividend's sign (<code>-7 % 3 == -1</code>, unlike Lua and Python).</li>
 <li>Division by zero is not an error: <code>1 / 0</code> is <code>inf</code>, <code>0 / 0</code> and <code>x % 0</code> are <code>nan</code>.</li>
-<li><code>==</code> and <code>!=</code> compare any values; arrays, dicts and structs are equal only to themselves. <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code> need numbers, so strings cannot be ordered with them.</li>
+<li><code>==</code> and <code>!=</code> compare any values; arrays, dicts and structs are equal only to themselves. <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code> and <code>&gt;=</code> need two numbers or two strings, which are compared byte by byte (<code>"Z" &lt; "a"</code>).</li>
 <li>Only <code>false</code> and <code>null</code> are falsey; <code>0</code> and <code>""</code> are truthy. <code>and</code>/<code>or</code> return an operand.</li>
 <li>No bitwise, exponent or integer-division operators; <code>//</code> always starts a comment. Bitwise operations are in the <code>bit</code> module.</li>
 <li>Every list in brackets may end with a comma: literals, call arguments, parameters, enum variants and type lists.</li>
@@ -212,7 +232,7 @@ for key, value in settings
 end
 </code></pre>
 
-<p><code>break</code> and <code>continue</code> work inside loops. A <code>for ... in</code> over anything but an array or dict is a runtime error. A range that goes the other way from its step, such as <code>5..0</code>, runs no times; counting down needs a negative step. A step of <code>0</code> or <code>nan</code> is a runtime error, and so is setting a range's variable to a non-number. <code>step</code> is an ordinary name anywhere but on the range's line. A fractional step computes each value as start plus a whole number of steps, so <code>0..=1 step 0.1</code> runs 11 times and ends at exactly <code>1</code>. Each iteration has its own variables, so a closure made in a loop body keeps that iteration's values.</p>
+<p><code>break</code> and <code>continue</code> work inside loops. A <code>for ... in</code> over anything but an array or dict is a runtime error. A range that goes the other way from its step, such as <code>5..0</code>, runs no times; counting down needs a negative step. A step of <code>0</code> or <code>nan</code> is a runtime error, and so is setting a range's variable to a non-number. The numbers of a range must be within 2^53 - 1 of 0, but it may end at <code>math.huge</code>. In a loop over a dict, values can change and keys can be deleted, but adding a key is a runtime error; loop over <code>dict.keys(d)</code> to add some. <code>step</code> is an ordinary name anywhere but on the range's line. A fractional step computes each value as start plus a whole number of steps, so <code>0..=1 step 0.1</code> runs 11 times and ends at exactly <code>1</code>. Each iteration has its own variables, so a closure made in a loop body keeps that iteration's values.</p>
 
 <h2>Functions</h2>
 
@@ -367,6 +387,7 @@ end
 arr[0]          // 1 (0-based indexing)
 arr[5]          // null (out of range)
 arr[-1]         // null: only array.get and array.at count from the end
+arr[1.5]        // null; setting it, or arr[1.5]?, is an error
 arr[0]?         // fallible: an IndexError when out of range
 push(arr, 4)    // append
 arr[5] = 6      // [1, 2, 3, 4, null, 6]; a negative index is a runtime error
@@ -420,7 +441,7 @@ print(math_utils.square(5))
 <table>
 <tr><th>Function</th><th>Args</th><th>Returns</th><th>Description</th></tr>
 <tr><td><code>print(...)</code></td><td><code>any...</code></td><td>-</td><td>Print to stdout with newline</td></tr>
-<tr><td><code>len(x)</code></td><td><code>array/string/dict</code></td><td><code>number/null</code></td><td>Length (strings in bytes); null for other values</td></tr>
+<tr><td><code>len(x)</code></td><td><code>array/string/dict</code></td><td><code>number</code></td><td>Length (strings in bytes); any other value, also null, is a runtime error</td></tr>
 <tr><td><code>push(arr, val)</code></td><td><code>array, any</code></td><td>-</td><td>Append to array</td></tr>
 <tr><td><code>type(x)</code></td><td><code>any</code></td><td><code>string</code></td><td>Type name</td></tr>
 <tr><td><code>tostring(x)</code></td><td><code>any</code></td><td><code>string</code></td><td>Convert to string</td></tr>
@@ -448,7 +469,7 @@ print(math_utils.square(5))
 <tr><td><code>math.pow(x, y)</code></td><td><code>number, number</code></td><td><code>number</code></td><td>Exponentiation</td></tr>
 <tr><td><code>math.min(...)</code></td><td><code>number...</code></td><td><code>number</code></td><td>Smallest argument</td></tr>
 <tr><td><code>math.max(...)</code></td><td><code>number...</code></td><td><code>number</code></td><td>Largest argument</td></tr>
-<tr><td><code>math.random(low?, high?)</code></td><td><code>number...</code></td><td><code>number</code></td><td>[0, 1); or whole number in [1, n] / [low, high]</td></tr>
+<tr><td><code>math.random(low?, high?)</code></td><td><code>number...</code></td><td><code>number</code></td><td>[0, 1); or whole number in [1, n] / [low, high], whose bounds must be whole numbers</td></tr>
 <tr><td><code>math.randomseed(x)</code></td><td><code>number</code></td><td>-</td><td>Seed this VM's generator (xoshiro256**; same sequence on every platform)</td></tr>
 <tr><td><code>math.round(x)</code></td><td><code>number</code></td><td><code>number</code></td><td>Round to nearest; halves away from zero</td></tr>
 <tr><td><code>math.clamp(x, min, max)</code></td><td><code>number, number, number</code></td><td><code>number</code></td><td>Clamp to range; max &lt; min is a runtime error</td></tr>
@@ -507,6 +528,7 @@ print(math_utils.square(5))
 <tr><td><code>array.last(arr)</code></td><td><code>array</code></td><td><code>any/null</code></td><td>Last element</td></tr>
 <tr><td><code>array.extend(arr, other)</code></td><td><code>array, array</code></td><td><code>array</code></td><td>Append all from other</td></tr>
 <tr><td><code>array.slice(arr, start, end?)</code></td><td><code>array, number, number?</code></td><td><code>array</code></td><td>Sub-array (0-based, end exclusive, negative start from end)</td></tr>
+<tr><td><code>array.sort(arr, before?)</code></td><td><code>array, function?</code></td><td><code>array</code></td><td>Sort in place: numbers low to high, or strings byte by byte; <code>before(a, b)</code> returns true when <code>a</code> goes first. Equal items keep their order</td></tr>
 </table>
 
 <h3>dict</h3>
@@ -863,21 +885,25 @@ end
 </ul>
 
 <h2>Limits</h2>
-<p>Per function: 256 registers, 256 captured variables, 65,536 constants; 255 call arguments (254 for methods), 255 return values, 255 struct fields; 255 nested calls, then a stack overflow runtime error; 100 coroutines resumed inside each other; code nested 200 levels deep; about 250 operands in one chain such as <code>a + b + c</code>; imports 200 files deep; an <code>if</code>, loop or error check can jump over at most 32,767 instructions. Exceeding a compile-time limit is a compile error.</p>
+<p>Per function: 256 registers, 256 captured variables, 65,536 constants; 255 call arguments (254 for methods), 255 return values, 255 struct fields; 10,000 nested calls, then a stack overflow runtime error; 100 coroutines resumed inside each other; code nested 200 levels deep; about 250 operands in one chain such as <code>a + b + c</code>; imports 200 files deep; an <code>if</code>, loop or error check can jump over at most 32,767 instructions. Exceeding a compile-time limit is a compile error.</p>
 
 <h2>CLI Usage</h2>
 <pre><code>magnesium script.mg                    # Run a script
 magnesium script.mgc                   # Run compiled bytecode
 magnesium build script.mg              # Compile to script.mgc
-magnesium -c script.mg                 # Syntax check only
+magnesium -c script.mg                 # Compile only: errors and warnings
 magnesium -                            # Run from stdin
 magnesium --version                    # Print version
 magnesium --time script.mg             # Time execution
 magnesium --timeout 500 script.mg      # DeadlineError after 500 ms
 magnesium --memory-limit 64 script.mg  # MemoryError past 64 MB
 magnesium --lsp                        # Language server over stdio
+magnesium fmt .                        # Indent every .mg file of a folder; --check only names them
+magnesium test                         # Run the test_*.mg files in tests/, or in the paths given
+magnesium repl                         # Interactive mode; also without arguments on a terminal
 </code></pre>
-<p>Exit codes: 0 finished, 65 compile error, 70 runtime error, 74 file not readable, 1 bad arguments or a <code>.mgc</code> file that cannot be loaded. The command line's own errors start with <code>error:</code>. A <code>.mgc</code> file runs only in a runtime with the same bytecode format, which is 1.18 in 1.3.1.</p>
+<p>A test passes when it ends without an error, or, when <code>name.expected</code> is beside it or in <code>expected/</code> there, when it prints exactly that text. In the interactive mode each entry can use what earlier ones declared, and the value of an expression is shown.</p>
+<p>Exit codes: 0 finished, 65 compile error, 70 runtime error, 74 file not readable, 1 bad arguments or a <code>.mgc</code> file that cannot be loaded. The command line's own errors start with <code>error:</code>. A <code>.mgc</code> file runs only in a runtime with the same bytecode format, which is 1.19 in 1.3.2.</p>
 
 </body>
 </html>

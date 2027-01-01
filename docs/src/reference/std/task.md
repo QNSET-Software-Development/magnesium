@@ -4,7 +4,7 @@ Same-VM task queue.
 
 ## task.run(fn)
 
-Queue `fn` for execution on the same VM's event loop. It is not an isolated VM and not a native thread.
+Queue `fn`, a function made with `fn`, for execution on the same VM's event loop. It is not an isolated VM and not a native thread.
 
 ```magnesium
 task.run(fn()

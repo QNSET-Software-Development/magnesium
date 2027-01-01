@@ -4,7 +4,7 @@ String manipulation functions. Strings are immutable - all functions return new 
 
 `string.sub`, `string.find`, and `string.byte` use Lua-style one-based positions. `string.at` uses Magnesium's normal zero-based indexing and returns an error object when used as `string.at(text, index)?`.
 
-Strings are sequences of bytes. Lengths and positions count bytes, so a character that takes two bytes in UTF-8, such as an accented letter, counts twice.
+Strings are sequences of bytes. Lengths and positions count bytes, so a character that takes two bytes in UTF-8, such as an accented letter, counts twice. A position or a count that is not a whole number is an error.
 
 ## string.len(s)
 

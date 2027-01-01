@@ -1,11 +1,12 @@
-/* Heap objects and their allocation: the slab allocator, strings (interned,
- * with ropes for concatenation), arrays, dicts, functions, closures,
+/* Heap objects and their allocation: the slab allocator, strings (some of
+ * them interned, with ropes for +), arrays, dicts, functions, closures,
  * upvalues, natives, structs, instances, errors, VM tasks and coroutines.
  * Also the value formatter behind print and tostring, and the hash table
  * used for globals, string interning and struct field indexes. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <errno.h>
@@ -222,21 +223,77 @@ static int with_decimal_dot(char *buffer, int length) {
     return length - (int)(point_length - 1);
 }
 
+/* Writes the digits of `value`, with a '.' before the last `places` of them. */
+static int write_digits(char *out, bool negative, uint64_t value, int places) {
+    char digits[24];
+    int count = 0;
+    /* Dividing 32 bits is faster, and most numbers have no more. */
+    while (value > UINT32_MAX) {
+        digits[count++] = (char)('0' + value % 10);
+        value /= 10;
+    }
+    uint32_t low = (uint32_t)value;
+    do {
+        digits[count++] = (char)('0' + low % 10);
+        low /= 10;
+    } while (low != 0);
+    while (count <= places) digits[count++] = '0';
+    int length = 0;
+    if (negative) out[length++] = '-';
+    while (count > 0) {
+        if (count == places) out[length++] = '.';
+        out[length++] = digits[--count];
+    }
+    out[length] = '\0';
+    return length;
+}
+
+/* Writes a fraction that has at most 15 digits, such as 0.1 or 12.25, and
+   returns its length, or 0 for any other number. Such a fraction is a whole
+   number divided by a power of ten. Both are exact, so when their quotient is
+   `number`, reading the text back gives `number` too. */
+static int write_short_fraction(char *out, double number) {
+    static const double powers[] = {
+        1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,
+        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19
+    };
+    double size = fabs(number);
+    if (size < 1e-4) return 0;
+    for (int places = 1; places <= 19; places++) {
+        double scaled = size * powers[places];
+        if (scaled >= 1e15) return 0;
+        double whole = floor(scaled + 0.5);
+        if (whole / powers[places] == size) {
+            return write_digits(out, number < 0, (uint64_t)whole, places);
+        }
+    }
+    return 0;
+}
+
 int format_number(char *buffer, size_t capacity, double number) {
     if (!buffer || capacity == 0) return -1;
-    if (isfinite(number) && trunc(number) == number &&
-        number >= -9007199254740991.0 && number <= 9007199254740991.0) {
-        return snprintf(buffer, capacity, "%.0f", number);
+    char text[32];
+    char *out = capacity >= sizeof(text) ? buffer : text;
+    int written = 0;
+    /* 0 and -0 are equal, so they print the same. */
+    if (number >= -9007199254740991.0 && number <= 9007199254740991.0) {
+        int64_t whole = (int64_t)number;
+        written = (double)whole == number
+            ? write_digits(out, whole < 0, (uint64_t)(whole < 0 ? -whole : whole), 0)
+            : write_short_fraction(out, number);
+    }
+    if (written > 0) {
+        return out == buffer ? written : snprintf(buffer, capacity, "%s", text);
     }
     /* Spelled out, since C runtimes print NaN differently (Windows prints
        0 / 0 as "-nan(ind)"). */
     if (isnan(number)) return snprintf(buffer, capacity, "nan");
     if (isinf(number)) return snprintf(buffer, capacity, number < 0 ? "-inf" : "inf");
 
-    /* Pick the shortest %g representation that parses back to the same
-       double. This keeps output readable without the six-digit truncation
-       of bare %g. */
-    for (int precision = 1; precision <= 17; precision++) {
+    /* The shortest text that reads back as the same number has at most 17
+       digits. %g drops zeros at the end, so 15 digits also find anything
+       shorter, except for numbers so close to 0 that they have fewer bits. */
+    for (int precision = fabs(number) < DBL_MIN ? 1 : 15; precision <= 17; precision++) {
         int length = snprintf(buffer, capacity, "%.*g", precision, number);
         if (length < 0 || (size_t)length >= capacity) return length;
         char *end = NULL;
@@ -607,8 +664,6 @@ const char *string_chars(VM *vm, ObjString *string) {
     string->chars = chars;
     string->capacity = string->length;
     string->is_rope = false;
-    string->left = NULL;
-    string->right = NULL;
     vm_track_allocation(vm, (size_t)string->length + 1);
     return string->chars;
 }
@@ -653,50 +708,59 @@ bool values_equal(Value a, Value b) {
  * Slab allocator for small heap objects
  * ======================================================================== */
 static const size_t SLAB_CLASS_SIZES[SLAB_CLASS_COUNT] = {
-    16, 24, 32, 48, 64, 80, 96, 128, 192, 256, 384, 512, 768, 1024
+    16, 24, 32, 40, 48, 56, 64, 80, 96, 128, 192, 256, 384, 512, 768, 1024
 };
 
-static uint8_t size_class_for_size(size_t size) {
-    if (size <= 16) return 0;
-    if (size <= 24) return 1;
-    if (size <= 32) return 2;
-    if (size <= 48) return 3;
-    if (size <= 64) return 4;
-    if (size <= 80) return 5;
-    if (size <= 96) return 6;
-    if (size <= 128) return 7;
-    if (size <= 192) return 8;
-    if (size <= 256) return 9;
-    if (size <= 384) return 10;
-    if (size <= 512) return 11;
-    if (size <= 768) return 12;
-    if (size <= 1024) return 13;
-    return 255; /* larger than max slab size */
+size_t slab_slot_size(int class_index) {
+    return SLAB_CLASS_SIZES[class_index];
 }
 
-static void slab_refill(VM *vm, uint8_t class_idx) {
-    size_t chunk_size = SLAB_CLASS_SIZES[class_idx];
-    size_t usable = SLAB_SIZE / chunk_size * chunk_size;
+size_t object_size(const Obj *object) {
+    if (object->size_class != 0) return SLAB_CLASS_SIZES[object->size_class - 1];
+    return ((const LargeObject *)object)[-1].size;
+}
 
-    uint8_t *memory = (uint8_t *)malloc(SLAB_SIZE);
-    if (!memory) {
-        mg_fatal("Out of memory allocating slab.");
-    }
+/* The smallest class with room for `size` bytes, up to MAX_SLAB_SIZE. */
+static int size_class_for_size(size_t size) {
+    if (size <= 64) return size <= 16 ? 0 : (int)((size + 7) / 8) - 2;
+    int class_index = 7;
+    while (SLAB_CLASS_SIZES[class_index] < size) class_index++;
+    return class_index;
+}
 
-    Slab *slab = (Slab *)malloc(sizeof(Slab));
-    if (!slab) {
-        mg_fatal("Out of memory allocating slab header.");
-    }
-    slab->memory = memory;
+static MG_NOINLINE void slab_refill(VM *vm, int class_index) {
+    size_t slot_size = SLAB_CLASS_SIZES[class_index];
+    Slab *slab = (Slab *)mg_xmalloc(sizeof(Slab));
+    slab->memory = (uint8_t *)mg_xmalloc(SLAB_SIZE);
+    slab->class_index = class_index;
     slab->next = vm->slab_blocks;
     vm->slab_blocks = slab;
 
-    for (size_t offset = 0; offset + chunk_size <= usable; offset += chunk_size) {
-        Obj *obj = (Obj *)(memory + offset);
-        obj->size_class = class_idx + 1; /* pre-stamp for later reuse */
-        obj->next = vm->slab_free_lists[class_idx];
-        vm->slab_free_lists[class_idx] = obj;
+    /* The list goes up through the slab, the order memory is read best in. */
+    FreeSlot *next = vm->slab_free_lists[class_index];
+    for (size_t i = SLAB_SIZE / slot_size; i > 0; i--) {
+        FreeSlot *slot = (FreeSlot *)(slab->memory + (i - 1) * slot_size);
+        slot->obj.size_class = 0;
+        slot->next = next;
+        next = slot;
     }
+    vm->slab_free_lists[class_index] = next;
+}
+
+static MG_NOINLINE Obj *allocate_large(VM *vm, size_t size) {
+    LargeObject *large = (LargeObject *)malloc(sizeof(LargeObject) + size);
+    if (!large) mg_fatal("Out of memory.");
+    large->size = size;
+    large->previous = NULL;
+    large->next = vm->large_objects;
+    if (large->next) large->next->previous = large;
+    vm->large_objects = large;
+    return (Obj *)(large + 1);
+}
+
+static MG_NOINLINE void grow_young(VM *vm) {
+    vm->young_capacity = vm->young_capacity < 256 ? 256 : vm->young_capacity * 2;
+    vm->young = (Obj **)mg_xrealloc(vm->young, sizeof(Obj *) * (size_t)vm->young_capacity);
 }
 
 Obj *allocate_object(VM *vm, size_t size, ObjType type) {
@@ -727,19 +791,20 @@ Obj *allocate_object(VM *vm, size_t size, ObjType type) {
     if (over_limit) gc_memory_limit_reached(vm, size);
 
     Obj *obj;
-    uint8_t class_idx = size_class_for_size(size);
-
-    if (class_idx < SLAB_CLASS_COUNT) {
-        if (__builtin_expect(vm->slab_free_lists[class_idx] == NULL, 0)) {
-            slab_refill(vm, class_idx);
+    size_t taken = size;
+    if (__builtin_expect(size <= MAX_SLAB_SIZE, 1)) {
+        int class_index = size_class_for_size(size);
+        FreeSlot *slot = vm->slab_free_lists[class_index];
+        if (__builtin_expect(slot == NULL, 0)) {
+            slab_refill(vm, class_index);
+            slot = vm->slab_free_lists[class_index];
         }
-        obj = vm->slab_free_lists[class_idx];
-        vm->slab_free_lists[class_idx] = obj->next;
+        vm->slab_free_lists[class_index] = slot->next;
+        obj = &slot->obj;
+        obj->size_class = (uint8_t)(class_index + 1);
+        taken = SLAB_CLASS_SIZES[class_index];
     } else {
-        obj = (Obj *)malloc(size);
-        if (!obj) {
-            mg_fatal("Out of memory.");
-        }
+        obj = allocate_large(vm, size);
         obj->size_class = 0;
     }
 
@@ -747,16 +812,18 @@ Obj *allocate_object(VM *vm, size_t size, ObjType type) {
     obj->is_marked = false;
     obj->is_old = false;
     obj->gc_age = 0;
-    obj->alloc_size = size;
-    obj->next = vm->young_objects;
-    vm->young_objects = obj;
-    vm->bytes_allocated += size;
+    if (__builtin_expect(vm->young_count == vm->young_capacity, 0)) grow_young(vm);
+    vm->young[vm->young_count++] = obj;
+    vm->bytes_allocated += taken;
     vm->young_bytes += size;
     return obj;
 }
 
 /* ========================================================================
- * Strings (interned via hash table)
+ * Strings
+ *
+ * copy_string and take_string intern: they keep one ObjString for each text
+ * in the VM's string table. new_text, take_text and concat_strings do not.
  * ======================================================================== */
 static uint32_t hash_bytes_continue(uint32_t hash, const char *key, int length) {
     for (int i = 0; i < length; i++) {
@@ -867,19 +934,58 @@ bool strings_equal(ObjString *a, ObjString *b) {
     return equal;
 }
 
-static ObjString *allocate_flat_string(VM *vm, char *chars, int length, uint32_t hash) {
+/* Text up to this long is kept inside its ObjString, in one allocation. */
+#define MAX_INLINE_TEXT 127
+
+/* A string that is not a rope. `chars` is a NUL-terminated heap block it takes
+   over. */
+static ObjString *heap_string(VM *vm, char *chars, int length, uint32_t hash) {
     ObjString *string = (ObjString *)allocate_object(vm, sizeof(ObjString), OBJ_STRING);
     string->length = length;
     string->capacity = length;
     string->hash = hash;
     string->is_rope = false;
-    string->is_interned = true;
+    string->is_interned = false;
+    string->global_slot = 0;
     string->chars = chars;
-    string->left = NULL;
-    string->right = NULL;
     vm_track_allocation(vm, (size_t)length + 1);
+    return string;
+}
+
+/* The same with up to MAX_INLINE_TEXT bytes of text, which are copied after the
+   allocation, so they must not belong to an object. */
+static ObjString *inline_string(VM *vm, const char *text, int length, uint32_t hash) {
+    ObjString *string = (ObjString *)allocate_object(
+        vm, offsetof(ObjString, right) + (size_t)length + 1, OBJ_STRING);
+    string->length = length;
+    string->capacity = length;
+    string->hash = hash;
+    string->is_rope = false;
+    string->is_interned = false;
+    string->global_slot = 0;
+    char *own = string_inline_text(string);
+    memcpy(own, text, (size_t)length);
+    own[length] = '\0';
+    string->chars = own;
+    return string;
+}
+
+static ObjString *string_from(VM *vm, const char *chars, int length, uint32_t hash) {
+    if (length > MAX_INLINE_TEXT) {
+        char *copy = (char *)mg_xmalloc((size_t)length + 1);
+        memcpy(copy, chars, (size_t)length);
+        copy[length] = '\0';
+        return heap_string(vm, copy, length, hash);
+    }
+    /* The allocation can free the object that `chars` belongs to. */
+    char text[MAX_INLINE_TEXT + 1];
+    memcpy(text, chars, (size_t)length);
+    return inline_string(vm, text, length, hash);
+}
+
+static ObjString *intern(VM *vm, ObjString *string) {
+    string->is_interned = true;
     table_set(&vm->strings, string, NULL_VAL);
-    vm->strings_interned_since_minor++;
     return string;
 }
 
@@ -887,14 +993,7 @@ ObjString *copy_string(VM *vm, const char *chars, int length) {
     uint32_t hash = hash_string(chars, length);
     ObjString *interned = table_find_string(&vm->strings, chars, length, hash);
     if (interned) return interned;
-
-    char *heap = (char *)malloc(length + 1);
-    if (!heap) {
-        mg_fatal("Out of memory allocating string.");
-    }
-    memcpy(heap, chars, length);
-    heap[length] = '\0';
-    return allocate_flat_string(vm, heap, length, hash);
+    return intern(vm, string_from(vm, chars, length, hash));
 }
 
 ObjString *take_string(VM *vm, char *chars, int length) {
@@ -904,51 +1003,67 @@ ObjString *take_string(VM *vm, char *chars, int length) {
         free(chars);
         return interned;
     }
-    return allocate_flat_string(vm, chars, length, hash);
+    return intern(vm, heap_string(vm, chars, length, hash));
 }
 
-/* Text up to this long is kept right after its ObjString, in one allocation. */
-#define MAX_INLINE_TEXT 127
+ObjString *new_text(VM *vm, const char *chars, int length) {
+    return string_from(vm, chars, length, 0);
+}
 
-static ObjString *init_text(ObjString *string, char *chars, int length) {
+ObjString *take_text(VM *vm, char *chars, int length) {
+    if (length <= MAX_INLINE_TEXT) {
+        ObjString *string = inline_string(vm, chars, length, 0);
+        free(chars);
+        return string;
+    }
+    return heap_string(vm, chars, length, 0);
+}
+
+ObjString *number_text(VM *vm, double number) {
+    char text[64];
+    int length = format_number(text, sizeof(text), number);
+    return inline_string(vm, text, length, 0);
+}
+
+/* Two flat strings that are no longer than this together are copied at once,
+   which takes no more memory than keeping both. */
+#define SHORT_JOIN 23
+
+static inline void copy_short_text(char *to, const char *from, int length) {
+    if (length >= 8) {
+        uint64_t start, end;
+        memcpy(&start, from, 8);
+        memcpy(&end, from + length - 8, 8);
+        if (length > 16) memcpy(to + 8, from + 8, 8);
+        memcpy(to, &start, 8);
+        memcpy(to + length - 8, &end, 8);
+    } else if (length >= 4) {
+        uint32_t start, end;
+        memcpy(&start, from, 4);
+        memcpy(&end, from + length - 4, 4);
+        memcpy(to, &start, 4);
+        memcpy(to + length - 4, &end, 4);
+    } else if (length > 0) {
+        to[0] = from[0];
+        to[length / 2] = from[length / 2];
+        to[length - 1] = from[length - 1];
+    }
+}
+
+static ObjString *join_short(VM *vm, ObjString *a, ObjString *b, int length) {
+    ObjString *string = (ObjString *)allocate_object(
+        vm, offsetof(ObjString, right) + (size_t)length + 1, OBJ_STRING);
     string->length = length;
     string->capacity = length;
     string->hash = 0;
     string->is_rope = false;
     string->is_interned = false;
-    string->chars = chars;
-    string->left = NULL;
-    string->right = NULL;
-    return string;
-}
-
-ObjString *new_text(VM *vm, const char *chars, int length) {
-    if (length > MAX_INLINE_TEXT) {
-        char *copy = (char *)mg_xmalloc((size_t)length + 1);
-        memcpy(copy, chars, (size_t)length);
-        copy[length] = '\0';
-        return take_text(vm, copy, length);
-    }
-    /* The allocation can free the object that `chars` belongs to. */
-    char text[MAX_INLINE_TEXT + 1];
-    memcpy(text, chars, (size_t)length);
-    text[length] = '\0';
-    ObjString *string = (ObjString *)allocate_object(
-        vm, sizeof(ObjString) + (size_t)length + 1, OBJ_STRING);
-    char *own = (char *)(string + 1);
-    memcpy(own, text, (size_t)length + 1);
-    return init_text(string, own, length);
-}
-
-ObjString *take_text(VM *vm, char *chars, int length) {
-    if (length <= MAX_INLINE_TEXT) {
-        ObjString *string = new_text(vm, chars, length);
-        free(chars);
-        return string;
-    }
-    ObjString *string = init_text(
-        (ObjString *)allocate_object(vm, sizeof(ObjString), OBJ_STRING), chars, length);
-    vm_track_allocation(vm, (size_t)length + 1);
+    string->global_slot = 0;
+    char *own = string_inline_text(string);
+    copy_short_text(own, a->chars, a->length);
+    copy_short_text(own + a->length, b->chars, b->length);
+    own[length] = '\0';
+    string->chars = own;
     return string;
 }
 
@@ -965,13 +1080,18 @@ ObjString *concat_strings(VM *vm, ObjString *a, ObjString *b) {
         gc_memory_limit_reached(vm, (size_t)length + 1);
         return NULL;
     }
-    ObjString *string = (ObjString *)allocate_object(vm, sizeof(ObjString), OBJ_STRING);
+    ObjString *string;
+    if (length <= SHORT_JOIN && !a->is_rope && !b->is_rope) {
+        string = join_short(vm, a, b, length);
+        return vm->memory_limit_reported ? NULL : string;
+    }
+    string = (ObjString *)allocate_object(vm, sizeof(ObjString), OBJ_STRING);
     string->length = length;
     string->capacity = 0;
     string->hash = 0;
     string->is_rope = true;
     string->is_interned = false;
-    string->chars = NULL;
+    string->global_slot = 0;
     string->left = a;
     string->right = b;
     /* The dispatch loop checks for NULL here, so it stops at once. */
@@ -996,32 +1116,7 @@ ObjFunction *new_function(VM *vm) {
 ObjClosure *new_closure(VM *vm, ObjFunction *function) {
     int uv_count = function->upvalue_count;
     size_t size = sizeof(ObjClosure) + sizeof(ObjUpvalue *) * uv_count;
-
-    /* Try free-list first for closures with matching upvalue count */
-    ObjClosure *closure = NULL;
-    ObjClosure **prev = &vm->closure_free_list;
-    for (ObjClosure *c = vm->closure_free_list; c != NULL; c = (ObjClosure *)c->obj.next) {
-        if (c->upvalue_count == uv_count) {
-            *prev = (ObjClosure *)c->obj.next;
-            vm->closure_free_list_count--;
-            /* Re-link into live objects list */
-            c->obj.next = vm->young_objects;
-            vm->young_objects = (Obj *)c;
-            c->obj.is_marked = false;
-            c->obj.is_old = false;
-            c->obj.gc_age = 0;
-            c->obj.alloc_size = size;
-            closure = c;
-            vm->young_bytes += size;
-            break;
-        }
-        prev = (ObjClosure **)&c->obj.next;
-    }
-
-    if (!closure) {
-        closure = (ObjClosure *)allocate_object(vm, size, OBJ_CLOSURE);
-    }
-
+    ObjClosure *closure = (ObjClosure *)allocate_object(vm, size, OBJ_CLOSURE);
     closure->function = function;
     closure->upvalue_count = uv_count;
     for (int i = 0; i < uv_count; i++) {
@@ -1031,25 +1126,7 @@ ObjClosure *new_closure(VM *vm, ObjFunction *function) {
 }
 
 ObjUpvalue *new_upvalue(VM *vm, Value *slot) {
-    ObjUpvalue *upvalue = NULL;
-
-    /* Try free-list first */
-    if (vm->upvalue_free_list) {
-        upvalue = vm->upvalue_free_list;
-        vm->upvalue_free_list = upvalue->next;
-        vm->upvalue_free_list_count--;
-        /* Re-link into live objects list */
-        upvalue->obj.next = vm->young_objects;
-        vm->young_objects = (Obj *)upvalue;
-        upvalue->obj.is_marked = false;
-        upvalue->obj.is_old = false;
-        upvalue->obj.gc_age = 0;
-        upvalue->obj.alloc_size = sizeof(ObjUpvalue);
-        vm->young_bytes += sizeof(ObjUpvalue);
-    } else {
-        upvalue = (ObjUpvalue *)allocate_object(vm, sizeof(ObjUpvalue), OBJ_UPVALUE);
-    }
-
+    ObjUpvalue *upvalue = (ObjUpvalue *)allocate_object(vm, sizeof(ObjUpvalue), OBJ_UPVALUE);
     upvalue->location = slot;
     upvalue->closed = NULL_VAL;
     upvalue->next = NULL;
@@ -1094,12 +1171,29 @@ ObjNativeHandle *new_native_handle(VM *vm, ObjString *type_name, void *data,
 /* ========================================================================
  * Arrays
  * ======================================================================== */
-ObjArray *new_array(VM *vm) {
-    ObjArray *array = (ObjArray *)allocate_object(vm, sizeof(ObjArray), OBJ_ARRAY);
+ObjArray *new_array_with_room(VM *vm, int room) {
+    bool is_inline = room > 0 && room <= MAX_INLINE_ITEMS;
+    size_t items_size = sizeof(Value) * (size_t)(room > 0 ? room : 0);
+    ObjArray *array = (ObjArray *)allocate_object(
+        vm, sizeof(ObjArray) + (is_inline ? items_size : 0), OBJ_ARRAY);
     array->count = 0;
     array->capacity = 0;
     array->items = NULL;
+    if (is_inline) {
+        /* The slot can be larger than what was asked for. */
+        array->capacity = (int)((object_size((Obj *)array) - sizeof(ObjArray)) / sizeof(Value));
+        array->items = (Value *)(array + 1);
+    } else if (room > 0) {
+        array->items = (Value *)malloc(items_size);
+        if (!array->items) mg_fatal("Out of memory allocating an array.");
+        array->capacity = room;
+        vm_track_allocation(vm, items_size);
+    }
     return array;
+}
+
+ObjArray *new_array(VM *vm) {
+    return new_array_with_room(vm, 0);
 }
 
 void array_push(VM *vm, ObjArray *array, Value value) {
@@ -1116,16 +1210,22 @@ void array_push(VM *vm, ObjArray *array, Value value) {
         if ((size_t)new_cap > SIZE_MAX / sizeof(Value)) {
             mg_fatal("Array is too large.");
         }
-        Value *items = realloc(array->items, sizeof(Value) * new_cap);
+        bool was_inline = array_is_inline(array);
+        Value *items = (Value *)realloc(was_inline ? NULL : array->items,
+                                        sizeof(Value) * (size_t)new_cap);
         if (!items) {
             mg_fatal("Out of memory growing array.");
         }
+        if (was_inline) {
+            memcpy(items, array->items, sizeof(Value) * (size_t)array->count);
+            old_cap = 0;
+        }
         array->items = items;
         array->capacity = new_cap;
-        vm_track_allocation(vm, sizeof(Value) * (new_cap - old_cap));
+        vm_track_allocation(vm, sizeof(Value) * (size_t)(new_cap - old_cap));
     }
     array->items[array->count++] = value;
-    if (((Obj *)array)->is_old && IS_OBJ(value)) gc_write_barrier(vm, (Obj *)array, value);
+    gc_write_barrier_slot(vm, (Obj *)array, array->count, array->count - 1, value);
 }
 
 Value array_get(ObjArray *array, int index) {
@@ -1137,24 +1237,40 @@ void array_set(VM *vm, ObjArray *array, int index, Value value) {
     if (!vm || !array) return;
     if (index < 0 || index >= array->count) return;
     array->items[index] = value;
-    gc_write_barrier(vm, (Obj *)array, value);
+    gc_write_barrier_slot(vm, (Obj *)array, array->count, index, value);
 }
 
 /* ========================================================================
  * Dictionaries
  * ======================================================================== */
-ObjDict *new_dict(VM *vm) {
-    ObjDict *dict = (ObjDict *)allocate_object(vm, sizeof(ObjDict), OBJ_DICT);
+/* An entry past entry_count never matches a key, for the sake of `recent`. */
+static void dict_start_recent(ObjDict *dict) {
+    dict->recent[0] = 0;
+    dict->recent[1] = 1;
+    for (int i = dict->entry_count; i < 2; i++) dict->entries[i].key = DICT_DELETED_KEY;
+}
+
+ObjDict *new_dict_with_room(VM *vm, int room) {
+    int inline_room = room < 2 ? 2 : room > SMALL_DICT_ENTRIES ? 2 : room;
+    ObjDict *dict = (ObjDict *)allocate_object(
+        vm, sizeof(ObjDict) + sizeof(DictEntry) * (size_t)inline_room, OBJ_DICT);
     dict->count = 0;
+    dict->entry_count = 0;
+    /* The slot can be larger than what was asked for. */
+    dict->entry_capacity =
+        (int)((object_size((Obj *)dict) - sizeof(ObjDict)) / sizeof(DictEntry));
     dict->capacity = 0;
     dict->version = 1;
+    dict->keys_added = 0;
     dict->read_only = false;
-    dict_forget_recent(dict);
-    dict->indices = NULL;
-    dict->entry_count = 0;
-    dict->entry_capacity = 0;
-    dict->entries = NULL;
+    dict->entries = (DictEntry *)(dict + 1);
+    dict_start_recent(dict);
+    if (room > dict->entry_capacity) dict_adjust_capacity(vm, dict, room);
     return dict;
+}
+
+ObjDict *new_dict(VM *vm) {
+    return new_dict_with_room(vm, 0);
 }
 
 /* The form a dict stores `key` in, or false when it cannot be a key: null,
@@ -1199,88 +1315,102 @@ bool dict_key_is_valid(Value key) {
     return dict_normalize_key(key, &normalized);
 }
 
-/* Probe the index table for a stored (normalized) key and return the
-   matching entry, or NULL. On return, *indices_slot is always set to the
-   index-table position where the key belongs (empty, tombstone, or
-   matching slot). */
+/* The entry of a stored (normalized) key, or NULL. *index_slot becomes the
+   place in the index table where the key is or belongs, if there is a table. */
 static DictEntry *dict_find_entry_value(ObjDict *dict, Value key, uint32_t key_hash,
-                                        int *entry_index, int *indices_slot) {
+                                        int *index_slot) {
     if (dict->capacity == 0) {
-        *entry_index = -1;
-        *indices_slot = -1;
+        DictEntry *end = dict->entries + dict->entry_count;
+        for (DictEntry *entry = dict->entries; entry < end; entry++) {
+            if (entry->key == key ||
+                (entry->hash == key_hash && dict_keys_equal(entry->key, key))) return entry;
+        }
         return NULL;
     }
-    uint32_t idx = key_hash & (dict->capacity - 1);
+    const int32_t *index = dict_index(dict);
+    uint32_t mask = (uint32_t)dict->capacity - 1;
+    uint32_t at = key_hash & mask;
     int tombstone_slot = -1;
     for (;;) {
-        int32_t slot = dict->indices[idx];
+        int32_t slot = index[at];
         if (slot == 0) {
-            *indices_slot = (tombstone_slot >= 0) ? tombstone_slot : (int)idx;
-            *entry_index = -1;
+            *index_slot = (tombstone_slot >= 0) ? tombstone_slot : (int)at;
             return NULL;
         } else if (slot == TOMBSTONE_IDX) {
-            if (tombstone_slot < 0) tombstone_slot = (int)idx;
+            if (tombstone_slot < 0) tombstone_slot = (int)at;
         } else {
             DictEntry *entry = &dict->entries[slot - 1];
             if (entry->key == key || (entry->hash == key_hash && dict_keys_equal(entry->key, key))) {
-                *entry_index = slot - 1;
-                *indices_slot = (int)idx;
+                *index_slot = (int)at;
                 return entry;
             }
         }
-        idx = (idx + 1) & (dict->capacity - 1);
+        at = (at + 1) & mask;
     }
 }
 
-DictEntry *dict_find_entry(ObjDict *dict, ObjString *key, int *entry_index, int *indices_slot) {
-    return dict_find_entry_value(dict, OBJ_VAL(key), string_hash(key), entry_index,
-                                 indices_slot);
+DictEntry *dict_find_entry(ObjDict *dict, ObjString *key) {
+    int index_slot;
+    return dict_find_entry_value(dict, OBJ_VAL(key), string_hash(key), &index_slot);
 }
 
-void dict_adjust_capacity(VM *vm, ObjDict *dict, int capacity) {
-    size_t old_indices_size = sizeof(int32_t) * dict->capacity;
-    size_t old_entries_size = sizeof(DictEntry) * dict->entry_capacity;
-    size_t new_indices_size = sizeof(int32_t) * capacity;
-    size_t new_entries_size = sizeof(DictEntry) * capacity;
-
-    int32_t *indices = (int32_t *)calloc(capacity, sizeof(int32_t));
-    if (!indices) {
-        mg_fatal("Out of memory growing dictionary indices.");
+/* Moves the active entries to a new block with room for `room` of them, and
+   drops the deleted ones. */
+void dict_adjust_capacity(VM *vm, ObjDict *dict, int room) {
+    if (room < dict->count) room = dict->count;
+    if (room < SMALL_DICT_ENTRIES) room = SMALL_DICT_ENTRIES;
+    int capacity = 0;
+    if (room > SMALL_DICT_ENTRIES) {
+        capacity = 16;
+        while (capacity / 4 * 3 < room) {
+            if (capacity > INT_MAX / 2) mg_fatal("Dictionary is too large.");
+            capacity *= 2;
+        }
+        room = capacity / 4 * 3;
     }
-    DictEntry *entries = (DictEntry *)malloc(new_entries_size);
-    if (!entries) {
-        mg_fatal("Out of memory growing dictionary entries.");
-    }
+    size_t old_size = dict_block_size(dict);
+    size_t entries_size = sizeof(DictEntry) * (size_t)room;
+    size_t index_size = sizeof(int32_t) * (size_t)capacity;
+    DictEntry *entries = (DictEntry *)malloc(entries_size + index_size);
+    if (!entries) mg_fatal("Out of memory growing dictionary.");
+    int32_t *index = (int32_t *)(entries + room);
+    if (capacity != 0) memset(index, 0, index_size);
 
     int new_count = 0;
     for (int i = 0; i < dict->entry_count; i++) {
         DictEntry *entry = &dict->entries[i];
         if (entry->key == DICT_DELETED_KEY) continue;
-        uint32_t idx = entry->hash & (capacity - 1);
-        while (indices[idx] != 0) idx = (idx + 1) & (capacity - 1);
-        entries[new_count] = *entry;
-        indices[idx] = new_count + 1;
-        new_count++;
+        entries[new_count++] = *entry;
+        if (capacity == 0) continue;
+        uint32_t at = entry->hash & (uint32_t)(capacity - 1);
+        while (index[at] != 0) at = (at + 1) & (uint32_t)(capacity - 1);
+        index[at] = new_count;
     }
 
-    free(dict->indices);
-    free(dict->entries);
-    dict->indices = indices;
+    if (new_count != dict->entry_count) gc_slots_moved(vm, (Obj *)dict);
+    if (!dict_is_inline(dict)) free(dict->entries);
     dict->entries = entries;
-    dict->capacity = capacity;
     dict->entry_count = new_count;
-    dict->entry_capacity = capacity;
-    dict->count = new_count;
+    dict->entry_capacity = room;
+    dict->capacity = capacity;
     dict->version++;
-    dict_forget_recent(dict);
-    /* Unsigned wrap-around makes a smaller table subtract. */
-    vm_track_allocation(vm, (new_indices_size + new_entries_size) -
-                            (old_indices_size + old_entries_size));
+    dict_start_recent(dict);
+    /* Unsigned wrap-around makes a smaller block subtract. */
+    vm_track_allocation(vm, entries_size + index_size - old_size);
+}
+
+void dict_clear(ObjDict *dict) {
+    if (dict->capacity != 0) {
+        memset(dict_index(dict), 0, sizeof(int32_t) * (size_t)dict->capacity);
+    }
+    dict->count = 0;
+    dict->entry_count = 0;
+    dict->version++;
+    dict_start_recent(dict);
 }
 
 bool dict_get(ObjDict *dict, ObjString *key, Value *value) {
-    int entry_index, indices_slot;
-    DictEntry *entry = dict_find_entry(dict, key, &entry_index, &indices_slot);
+    DictEntry *entry = dict_find_entry(dict, key);
     if (!entry) return false;
     *value = entry->value;
     return true;
@@ -1289,9 +1419,8 @@ bool dict_get(ObjDict *dict, ObjString *key, Value *value) {
 bool dict_get_value(ObjDict *dict, Value key, Value *value) {
     Value stored;
     if (!dict_normalize_key(key, &stored)) return false;
-    int entry_index, indices_slot;
-    DictEntry *entry = dict_find_entry_value(dict, stored, dict_key_hash(stored),
-                                             &entry_index, &indices_slot);
+    int index_slot;
+    DictEntry *entry = dict_find_entry_value(dict, stored, dict_key_hash(stored), &index_slot);
     if (!entry) return false;
     *value = entry->value;
     return true;
@@ -1300,44 +1429,32 @@ bool dict_get_value(ObjDict *dict, Value key, Value *value) {
 /* Sets a stored (normalized) key. Returns whether the key is new. */
 static bool dict_set_entry(VM *vm, ObjDict *dict, Value key, uint32_t key_hash, Value value) {
     if (dict->read_only) return false;
-    int entry_index, indices_slot;
-    DictEntry *entry = dict_find_entry_value(dict, key, key_hash, &entry_index, &indices_slot);
+    int index_slot;
+    DictEntry *entry = dict_find_entry_value(dict, key, key_hash, &index_slot);
     bool is_new = (entry == NULL);
     if (is_new) {
-        /* Make room when too many slots are taken. Deleted entries take slots
-           too, and a lookup ends at an empty one, so one always stays empty.
-           Rebuilding drops the deleted entries, and the dict only grows when
-           the others need the room. */
-        if (dict->count + 1 > dict->capacity * 3 / 4 ||
-            dict->entry_count + 2 > dict->capacity) {
-            int capacity = dict->capacity < 8 ? 8 : dict->capacity;
-            if (dict->count + 1 > capacity / 2) capacity *= 2;
-            dict_adjust_capacity(vm, dict, capacity);
-            dict_find_entry_value(dict, key, key_hash, &entry_index, &indices_slot);
+        if (dict->entry_count == dict->entry_capacity) {
+            /* Rebuilding drops the deleted entries, and the dict only grows
+               when the others need the room. */
+            int room = dict->entry_capacity;
+            if (dict->count + 1 > room / 3 * 2) room *= 2;
+            dict_adjust_capacity(vm, dict, room);
+            dict_find_entry_value(dict, key, key_hash, &index_slot);
         }
-        /* Append a new entry. entry_capacity always equals capacity. */
-        entry_index = dict->entry_count++;
-        dict->indices[indices_slot] = entry_index + 1;
+        entry = &dict->entries[dict->entry_count++];
+        if (dict->capacity != 0) dict_index(dict)[index_slot] = dict->entry_count;
         dict->count++;
         dict->version++;
-        entry = &dict->entries[entry_index];
+        dict->keys_added++;
         entry->key = key;
         entry->hash = key_hash;
     }
     entry->value = value;
-    /*
-     * Cache the dictionary-owned key, not an equal temporary lookup key such
-     * as a rope. Only string keys are cached. Cache pointers are weak and
-     * are not traced by GC.
-     */
     Value stored_key = entry->key;
-    if (IS_STRING(stored_key)) dict_remember(dict, AS_STRING(stored_key), value);
-    if (((Obj *)dict)->is_old) {
-        if (IS_OBJ(value)) gc_write_barrier(vm, (Obj *)dict, value);
-        if (IS_OBJ(stored_key) && !AS_OBJ(stored_key)->is_old) {
-            gc_write_barrier(vm, (Obj *)dict, stored_key);
-        }
-    }
+    int slot = (int)(entry - dict->entries);
+    if (IS_STRING(stored_key)) dict_remember(dict, slot);
+    gc_write_barrier_slot(vm, (Obj *)dict, dict->entry_count, slot, value);
+    if (is_new) gc_write_barrier_slot(vm, (Obj *)dict, dict->entry_count, slot, stored_key);
     return is_new;
 }
 
@@ -1353,16 +1470,15 @@ bool dict_set_value(VM *vm, ObjDict *dict, Value key, Value value) {
 
 static bool dict_delete_entry(ObjDict *dict, Value key, uint32_t key_hash) {
     if (dict->read_only || dict->count == 0) return false;
-    int entry_index, indices_slot;
-    DictEntry *entry = dict_find_entry_value(dict, key, key_hash, &entry_index, &indices_slot);
+    int index_slot;
+    DictEntry *entry = dict_find_entry_value(dict, key, key_hash, &index_slot);
     if (!entry) return false;
-    dict->indices[indices_slot] = TOMBSTONE_IDX;
+    if (dict->capacity != 0) dict_index(dict)[index_slot] = TOMBSTONE_IDX;
     entry->key = DICT_DELETED_KEY;
     entry->hash = 0;
     entry->value = TRUE_VAL;
     dict->count--;
     dict->version++;
-    dict_forget_recent(dict);
     return true;
 }
 
@@ -1549,6 +1665,16 @@ bool table_get(Table *table, ObjString *key, Value *value) {
     if (entry->key == NULL || entry->key == TOMBSTONE_KEY) return false;
     *value = entry->value;
     return true;
+}
+
+/* The entry of a global, or NULL when there is none. The name remembers where
+   its entry is (see global_entry in vm.c). */
+TableEntry *table_find_global(Table *globals, ObjString *name) {
+    if (globals->count == 0) return NULL;
+    TableEntry *entry = table_find(globals->entries, globals->capacity, name);
+    if (entry->key != name) return NULL;
+    name->global_slot = (uint16_t)(entry - globals->entries);
+    return entry;
 }
 
 bool table_set(Table *table, ObjString *key, Value value) {

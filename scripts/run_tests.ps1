@@ -32,7 +32,8 @@ function Invoke-TestProcess {
         [string]$FilePath,
         [string[]]$Argument,
         [string]$WorkingDirectory,
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+        [string]$InputText = ""
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -45,6 +46,7 @@ function Invoke-TestProcess {
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
+    $startInfo.RedirectStandardInput = $true
 
     # Normalize case-insensitive Windows environment names. Some parent
     # processes expose both Path and PATH, which Start-Process rejects.
@@ -71,6 +73,8 @@ function Invoke-TestProcess {
     }
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
+    $process.StandardInput.Write($InputText)
+    $process.StandardInput.Close()
     $exited = $process.WaitForExit($TimeoutSeconds * 1000)
     if (-not $exited) {
         try { $process.Kill($true) } catch { try { $process.Kill() } catch { } }
@@ -280,6 +284,58 @@ if (-not $Filter -or $cliChurnTest -like "*$Filter*") {
             Write-Host "    Stderr: $([string]$run.Stderr)"
         }
     }
+}
+
+# The commands that work on scripts instead of running one, on files of their own.
+function Test-Command {
+    param(
+        [string]$Name,
+        [string[]]$Argument,
+        [int]$ExitCode,
+        [string]$Output,
+        [string]$InputText = ""
+    )
+    if ($Filter -and $Name -notlike "*$Filter*") { return }
+    $run = Invoke-TestProcess -FilePath $Binary -Argument $Argument `
+        -WorkingDirectory $commandDir -TimeoutSeconds $Timeout -InputText $InputText
+    $actual = ([string]$run.Stdout + [string]$run.Stderr).Replace("`r`n", "`n").TrimEnd()
+    $expected = $Output.Replace("`r`n", "`n").TrimEnd()
+    if ($run.Exited -and $run.ExitCode -eq $ExitCode -and $actual -eq $expected) {
+        Write-Host "  PASS  $Name" -ForegroundColor Green
+        $script:Passed++
+    } else {
+        Write-Host "  FAIL  $Name" -ForegroundColor Red
+        $script:Failed++
+        $script:Errors += "  - $Name : expected exit $ExitCode and another output"
+        if ($Verbose) {
+            Write-Host "    Exit code: $($run.ExitCode)"
+            $actual -split "`n" | ForEach-Object { Write-Host "    | $_" }
+        }
+    }
+}
+
+$commandDir = Join-Path ([System.IO.Path]::GetTempPath()) "magnesium-test-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path (Join-Path $commandDir "more/expected") -Force | Out-Null
+try {
+    $files = @{
+        "test_ok.mg" = "assert(true)`n"
+        "more/test_wrong.mg" = "if true then`nprint(1)`nend`n"
+        "more/expected/test_wrong.expected" = "2`n"
+    }
+    foreach ($file in $files.GetEnumerator()) {
+        [System.IO.File]::WriteAllText((Join-Path $commandDir $file.Key), $file.Value)
+    }
+    $wrong = "FAIL  more/test_wrong.mg: printed something else`n    Line 1 differs.`n" +
+        "      expected: 2`n      printed:  1`n1 passed, 1 failed"
+    Test-Command "test_cli_test" @("test") 1 $wrong
+    Test-Command "test_cli_test_one" @("test", "-v", "test_ok.mg") 0 "ok    test_ok.mg`n1 passed"
+    Test-Command "test_cli_fmt_check" @("fmt", "--check", ".") 1 "Not formatted: more/test_wrong.mg"
+    Test-Command "test_cli_fmt" @("fmt", ".") 0 "Formatted more/test_wrong.mg"
+    Test-Command "test_cli_fmt_done" @("fmt", "--check", ".") 0 ""
+    Test-Command "test_cli_fmt_stdin" @("fmt", "-") 0 "loop`n    f()`nend" "loop`nf()`nend`n"
+    Test-Command "test_cli_repl" @("repl") 0 "42`n`"ab`"" "let x = 2`nfn f(n)`n  return n * x`nend`nf(21)`n`"ab`"`nexit`n1`n"
+} finally {
+    Remove-Item -LiteralPath $commandDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $total = $Passed + $Failed + $Skipped

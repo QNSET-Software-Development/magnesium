@@ -119,6 +119,7 @@ pub enum MgTypeKind {
     Dict,
     Function,
     Shape,
+    Optional,
 }
 
 #[repr(C)]
@@ -139,11 +140,18 @@ pub struct MgTypeField {
 #[derive(Debug, Clone, Copy)]
 pub struct MgTypeName {
     pub name: Token,
+    pub module: Token,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MgTypeArray {
+    pub element: *mut MgTypeRef,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MgTypeOptional {
     pub element: *mut MgTypeRef,
 }
 
@@ -174,6 +182,7 @@ pub struct MgTypeShape {
 pub union MgTypeRefAs {
     pub name: MgTypeName,
     pub array: MgTypeArray,
+    pub optional: MgTypeOptional,
     pub dict: MgTypeDict,
     pub function: MgTypeFunction,
     pub shape: MgTypeShape,
@@ -215,8 +224,6 @@ pub struct Obj {
     pub is_old: bool,
     pub size_class: u8,
     pub gc_age: u8,
-    pub next: *mut Obj,
-    pub alloc_size: size_t,
 }
 
 // String
@@ -229,8 +236,10 @@ pub struct ObjString {
     pub hash: u32,
     pub is_rope: bool,
     pub is_interned: bool,
+    pub global_slot: u16,
+    /// The text, unless `is_rope`: then this is the left one of the two strings
+    /// it consists of, and C calls it `left`.
     pub chars: *mut c_char,
-    pub left: *mut ObjString,
     pub right: *mut ObjString,
 }
 
@@ -258,14 +267,13 @@ pub struct DictEntry {
 pub struct ObjDict {
     pub obj: Obj,
     pub count: c_int,
-    pub capacity: c_int,
-    pub version: u32,
-    pub read_only: bool,
-    pub recent_keys: [*mut ObjString; 2],
-    pub recent_values: [Value; 2],
-    pub indices: *mut i32,
     pub entry_count: c_int,
     pub entry_capacity: c_int,
+    pub capacity: c_int,
+    pub version: u32,
+    pub keys_added: u32,
+    pub recent: [u16; 2],
+    pub read_only: bool,
     pub entries: *mut DictEntry,
 }
 
@@ -355,7 +363,6 @@ pub struct CallFrame {
     pub closure: *mut ObjClosure,
     pub ip: *mut Instruction,
     pub slots: *mut Value,
-    pub call_dest: c_int,
     pub expected_returns: c_int,
     pub caller_stack_top: c_int,
 }
@@ -368,8 +375,9 @@ pub struct SavedVMContext {
     pub stack_capacity: c_int,
     pub stack_size: c_int,
     pub stack_top: c_int,
-    pub frames: [CallFrame; 256],
+    pub frames: *mut CallFrame,
     pub frame_count: c_int,
+    pub frame_capacity: c_int,
     pub open_upvalues: *mut ObjUpvalue,
     pub current_coroutine: *mut ObjCoroutine,
     pub yield_requested: bool,
@@ -549,13 +557,6 @@ pub struct ObjCoroutine {
 // Inline Cache Structs
 #[repr(C)]
 #[derive(Debug)]
-pub struct GlobalICEntry {
-    pub name: *mut ObjString,
-    pub value: Value,
-}
-
-#[repr(C)]
-#[derive(Debug)]
 pub struct FieldICEntry {
     pub klass: *mut ObjStruct,
     pub name: *mut ObjString,
@@ -568,16 +569,6 @@ pub struct MethodICEntry {
     pub klass: *mut ObjStruct,
     pub name: *mut ObjString,
     pub method: Value,
-}
-
-#[repr(C)]
-#[derive(Debug)]
-pub struct DictICEntry {
-    pub dict: *mut ObjDict,
-    pub key: *mut ObjString,
-    pub version: u32,
-    pub entry: *mut DictEntry,
-    pub index: c_int,
 }
 
 // Layouts of the VM's internal dynamic arrays. The VM itself is opaque
@@ -702,11 +693,9 @@ pub enum OpCode {
     Jmp,
     Loop,
     Forprep,
-    ForprepNum,
     Forloop,
     ForloopInc,
-    ForloopNum,
-    ForloopIncNum,
+    JmpForloop,
     ForprepStep,
     ForloopStep,
     Closure,
